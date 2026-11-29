@@ -91,6 +91,48 @@ class ReportOverview(unittest.TestCase):
         cls.input_back = back
         cls.summary = next(cls.out.glob("perf_summary_*.xlsx"))
 
+    def test_unsorted_counters_follow_time_order(self):
+        """Counter rows written out of time order still sum to last-minus-first."""
+        root = self.out.parent / "unsorted"
+        perf = root / "front/logs/intra-web/mid/task-unsorted/perf"
+        perf.mkdir(parents=True)
+        # File order 30, 10, 20. Time order yields (50-10)+(100-50) = 90, not the reset-inflated total.
+        write_csv(perf / "cli_undertow.csv", "epoch,server,listener_type,listener,request-count", [
+            (1792800030, "main", "http", "http", 100),
+            (1792800010, "main", "http", "http", 10),
+            (1792800020, "main", "http", "http", 50),
+        ])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
+        book = next(out.glob("perf_report_*.xlsx"))
+        with ZipFile(book) as archive:
+            metrics = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)["metrics"]
+        self.assertEqual(90, metrics["req"])
+
+    def test_full_gc_cause_ignores_mixed_interval(self):
+        """LGCC is the last GC in the interval, so a mixed Young+Full interval is not System.gc()."""
+        root = self.out.parent / "fullgc"
+        perf = root / "front/logs/intra-web/mid/task-fullgc/perf"
+        perf.mkdir(parents=True)
+        header = "epoch,YGC,FGC,YGCT,FGCT,GCT,LGCC,EU,EC,S0U,S1U,S0C,S1C,OU,OC,MU,MC"
+        rows = [
+            (1792800000, 0, 0, 0, 0, 0, "", 10, 20, 0, 0, 1, 1, 30, 40, 8, 16),
+            (1792800010, 1, 1, 0.01, 0.2, 0.21, "System.gc()", 10, 20, 0, 0, 1, 1, 30, 40, 8, 16),
+            (1792800020, 1, 2, 0.01, 0.4, 0.41, "System.gc()", 10, 20, 0, 0, 1, 1, 30, 40, 8, 16),
+        ]
+        write_csv(perf / "jvm_jstat_gc.csv", header, rows)
+        write_csv(perf / "cli_jvm.csv", "epoch,heap_max,heap_used", [
+            (1792800000, 256 * 1048576, 40 * 1048576),
+            (1792800020, 256 * 1048576, 40 * 1048576),
+        ])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
+        book = next(out.glob("perf_report_*.xlsx"))
+        summary = read_sheets(book)["サマリー"]
+        text = "\n".join(summary.values())
+        self.assertIn("System.gc() による Full GC が 1 回", text)
+        self.assertNotIn("System.gc() による Full GC が 2 回", text)
+
     def test_container_report(self):
         sheet = read_sheets(self.front)["サマリー"]
         self.assertIn(TITLE, sheet["A5"])

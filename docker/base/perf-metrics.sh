@@ -1963,7 +1963,7 @@ END {
   memt = MI["MemTotal"] + 0
   if (mode == "top") {
     for (i = 1; i <= NP; i++) { s = PS[PIDS[i]]; ta++; if (s == "R") tr++; else if (s == "T" || s == "t") tt++; else if (s == "Z") tz++; else tsl++ }
-    tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; tot += d[k] }
+    tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; if (d[k] < 0) d[k] = 0; tot += d[k] }
     if (el > 0 && tot > 0) {
       printf "%s,%s,%s,%s,%s,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", ts, epoch, L1, L5, L15, ta, tr, tsl, tt, tz, \
         d[2] * 100 / tot, d[4] * 100 / tot, d[3] * 100 / tot, d[5] * 100 / tot, d[6] * 100 / tot, d[7] * 100 / tot, d[8] * 100 / tot, d[9] * 100 / tot, \
@@ -2205,7 +2205,7 @@ END {
       topports(OUTP), topports(IN) >> procf
   }
   # ---- ④ CPU の待ち・steal・スロットリング ----
-  tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; tot += d[k] }
+  tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; if (d[k] < 0) d[k] = 0; tot += d[k] }
   if (el > 0 && tot > 0) {
     app = GT["http-task"] + GT["http-io"] + GT["ee-ejb"] + GT["other"]
     dct = (NCT + 0) - (PCT + 0); if (dct < 0) dct = 0

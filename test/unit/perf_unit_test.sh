@@ -200,6 +200,16 @@ EOF
   check "プロセスの FD・TCP の行・列数" 'wellformed "$T/os_jboss_proc.csv" && [ "$(rows "$T/os_jboss_proc.csv")" = 3 ] && [ "$(col "$T/os_jboss_proc.csv" 2 fd_count)" -gt 0 ]'
   check "CPU の待ち・steal は 2 回目から (区間の差分)" 'wellformed "$T/cpu_sched.csv" && [ "$(rows "$T/cpu_sched.csv")" = 2 ] && [ -n "$(col "$T/cpu_sched.csv" 2 cpu_steal_pct)" ]'
   check "JBoss PID 変化時に負の jboss_cpu_cores を出さない" '[ -z "$(col "$T/cpu_sched.csv" 3 jboss_cpu_cores)" ]'
+  # /proc/stat の 1 項目だけが戻っても、割合が負や 100% 超にならない (欠けた項目は 0 として除く)
+  mkdir -p "$T/neg"
+  printf 'ms 1000\ncpu 100 0 50 1000 10 5 5 0\nctxt 10\n' > "$T/neg/prev"
+  printf 'cpu 200 0 80 900 12 6 6 1\nctxt 30\n' > "$T/neg/stat"
+  printf '0.1 0.1 0.1 1/1 1\n' > "$T/neg/load"
+  printf 'prev %s\nstat %s\nloadavg %s\n' "$T/neg/prev" "$T/neg/stat" "$T/neg/load" > "$T/neg/list"
+  printf '%s\n' "$PM_SCHED_H" > "$T/neg/cpu_sched.csv"
+  $AWK -v ts=t -v epoch=9 -v nowms=2000 -v hz=100 -v cpus=4 -v jpid="" -v thf=/dev/null -v procf=/dev/null \
+      -v schedf="$T/neg/cpu_sched.csv" -v newstate="$T/neg/new" "$PM_PROC_AWK" "$T/neg/list"
+  check "CPU カウンターが戻った項目は 0 にし、割合が負にならない" '[ "$(col "$T/neg/cpu_sched.csv" 2 cpu_idle_pct)" = 0.0 ] && ! grep -q "-" "$T/neg/cpu_sched.csv"'
 
   echo "  [8] JFR の起動オプション・cpu-check・pack"
   PM_JFR_DIR=/mnt/logs/front/logs/intra-web/mid/x/perf/jfr; PERF_JFR_INTERVAL=10; PERF_JFR_SETTINGS=default; PERF_JFR_MAXAGE=24h; PERF_JFR_MAXSIZE=1g

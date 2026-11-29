@@ -761,7 +761,43 @@ public class PerfRpt {
         if (invalidTime > 0) {
             PendingWarning = string.Format(Inv, "{0}: timestamp/epoch を解釈できない {1} 行をスキップしました", path, invalidTime);
         }
+        SortByEpoch(t);
         return t;
+    }
+
+    // 区間の増分・同じ時刻の横持ちは、行が epoch の昇順で、同じ時刻が隣り合っている必要がある。
+    // 追記や結合で順が崩れていても、昇順（同じ epoch は元の並び）に戻す。時刻の無い行は末尾に残す。
+    public static void SortByEpoch(PerfRptTable t) {
+        if (t == null || t.Rows == null || t.Rows.Count < 2) return;
+        int ei = Col(t, "epoch");
+        if (ei < 0) return;
+        int n = t.Rows.Count;
+        int[] order = new int[n];
+        double[] key = new double[n];
+        bool moved = false;
+        double prev = double.NegativeInfinity;
+        for (int i = 0; i < n; i++) {
+            order[i] = i;
+            double e = double.PositiveInfinity;
+            string[] row = t.Rows[i];
+            if (row != null && ei < row.Length) {
+                object v = D(row[ei]);
+                if (v != null) e = (double)v;
+            }
+            key[i] = e;
+            if (e < prev) moved = true;
+            else prev = e;
+        }
+        if (!moved) return;
+        Array.Sort(order, delegate(int a, int b) {
+            int c = key[a].CompareTo(key[b]);
+            if (c != 0) return c;
+            return a.CompareTo(b);
+        });
+        List<string[]> rows = new List<string[]>(n);
+        for (int i = 0; i < n; i++) rows.Add(t.Rows[order[i]]);
+        t.Rows.Clear();
+        for (int i = 0; i < n; i++) t.Rows.Add(rows[i]);
     }
 
     static int Col(PerfRptTable t, string name) {
@@ -3452,7 +3488,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $sh = $SM['js']
     if ($null -ne $sh) {
         $fgc = Z (ColSum $sh 'fn'); $fgt = Z (ColSum $sh 'ft'); $gt = Z (ColSum $sh 'gt'); $spt = Z (ColSum $sh 'spt')
-        $t = $TB['jvm_jstat_gc']; $el = [double]($PerfRpt::GD($t, $t.Rows[$t.Rows.Count - 1], 'epoch')) - [double]($PerfRpt::GD($t, $t.Rows[0], 'epoch'))
+        $el = 0.0
+        if ($spanByFile.ContainsKey('jvm_jstat_gc.csv')) { $el = [double]$spanByFile['jvm_jstat_gc.csv'] }
         $op = ColStat $sh 'op'; $opm = ColStat $sh 'opm'; $ya = ColStat $sh 'ya'
         if ($fgc -gt 0) { AddF 3 'GC' ('Full GC が ' + (N0 $fgc) + ' 回発生しました (合計 ' + (N0 $fgt) + ' ms)。ヒープ不足・メタスペース不足・System.gc() の呼び出しを確認してください。') }
         if ($null -ne $opm) {
@@ -3883,6 +3920,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     if ($null -ne $aAll) {
         $b = $aBusy; if ($null -eq $b) { $b = $aAll }
         $t2 = '負荷中 (JBoss の CPU が期間中の最大の 25% 以上だった ' + $b.N + ' 回の取得) の平均 ' + (N2 $b.Avg) + '・95% 値 ' + (N2 $b.P95) + '・最大 ' + (N2 $b.Max) + ' コア (' + $aUseSrc + ')。'
+        if ($b.N -lt 20) { $t2 += '取得が 20 回未満のため、この実装の 95% 値（小さい方から数えて ceil(件数×0.95) 番目）は最大値と同じ点です。単発のピークが推奨コア数にそのまま入ります。' }
         if ($null -ne $aRatio) {
             $t2 += '取り分 ' + (N2 $aShare) + ' vCPU に対して 95% 値で ' + (P0 $aRatio) + ' です。'
             if ($aRatio -gt 1) { $t2 += '取り分を超えて使えたのは、同じタスクのほかのコンテナが CPU を使っていなかったためです。Fargate は CPU を上限ではなくシェア (取り分の比率) で配分するため、ほかのコンテナも忙しくなると取り分まで下がります。' }
@@ -4017,15 +4055,22 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # GC (jstat の区間の値の合計。JFR があれば Full GC は GC の名前で数え直す)
     $gYn = Z (ColSum $shJs 'yn'); $gYt = Z (ColSum $shJs 'yt'); $gFn = Z (ColSum $shJs 'fn'); $gCn = Z (ColSum $shJs 'cn'); $gGt = Z (ColSum $shJs 'gt')
     $gEl = $null
-    if ($TB.ContainsKey('jvm_jstat_gc')) { $t = $TB['jvm_jstat_gc']; $gEl = [double]($PerfRpt::GD($t, $t.Rows[$t.Rows.Count - 1], 'epoch')) - [double]($PerfRpt::GD($t, $t.Rows[0], 'epoch')) }
+    if ($spanByFile.ContainsKey('jvm_jstat_gc.csv')) { $gEl = [double]$spanByFile['jvm_jstat_gc.csv'] }
     $gRate = $null; if ($null -ne $shJs -and $null -ne $gEl -and $gEl -gt 0) { $gRate = $gGt / 1000.0 / $gEl }
     $gRateS = ColStat $shJs 'gr'; $gYa = ColStat $shJs 'ya'; $gLp = ColStat $shJg 'lp'
     $gFullSys = 0.0; $gFullOther = 0.0
     if ($null -ne $shJs -and $shJs.C.ContainsKey('fn')) {
-        $qcf = [int]$shJs.C['fn'] - 1; $qcc = $(if ($shJs.C.ContainsKey('lc')) { [int]$shJs.C['lc'] - 1 } else { -1 })
+        $qcf = [int]$shJs.C['fn'] - 1
+        $qcc = $(if ($shJs.C.ContainsKey('lc')) { [int]$shJs.C['lc'] - 1 } else { -1 })
+        $qyn = $(if ($shJs.C.ContainsKey('yn')) { [int]$shJs.C['yn'] - 1 } else { -1 })
         foreach ($r in $shJs.Rows) {
             $v = $r[$qcf]
-            if ($null -ne $v -and $v -isnot [string] -and [double]$v -gt 0) { $c0 = $(if ($qcc -ge 0) { [string]$r[$qcc] } else { '' }); if ($c0 -like '*System.gc*') { $gFullSys += [double]$v } else { $gFullOther += [double]$v } }
+            if ($null -eq $v -or $v -is [string] -or [double]$v -le 0) { continue }
+            # LGCC は区間で最後に起きた GC の原因。Young GC が同じ区間にあると、Full GC の原因とは限らない。
+            $young = 0.0
+            if ($qyn -ge 0) { $yv = $r[$qyn]; if ($null -ne $yv -and $yv -isnot [string]) { $young = [double]$yv } }
+            $c0 = $(if ($qcc -ge 0) { [string]$r[$qcc] } else { '' })
+            if ($young -le 0 -and $c0 -like '*System.gc*') { $gFullSys += [double]$v } else { $gFullOther += [double]$v }
         }
     }
     if ($null -ne $shJg -and $shJg.C.ContainsKey('nm')) {
@@ -4738,7 +4783,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Add-Chart 'ヒープ使用量（MB）' 'MB' '#,##0' @((Sr '使用（合計）' $sh 'hu'), (Sr 'Old 使用' $sh 'ou'), (Sr 'Eden 使用' $sh 'eu'), (Sr '容量（合計）' $sh 'hc')) -desc $t1
         $xyn = Z (ColSum $sh 'yn'); $xfn = Z (ColSum $sh 'fn'); $xcn = Z (ColSum $sh 'cn')
         $t2 = 'Young GC は期間中 ' + (N0 $xyn) + ' 回 (1 区間の最大 ' + (N0 (ColMax $sh 'yn')) + ' 回)' + $(if ($sh.C.ContainsKey('cn')) { '、Concurrent (G1 の並行マーキングなど) は ' + (N0 $xcn) + ' 回' } else { '' }) + '、Full GC は ' + (N0 $xfn) + ' 回でした。'
-        $t2 += $(if ($xfn -gt 0) { 'Full GC はアプリ全体を長く止めるため要対応です (原因は「②ヒープ・GC（jstat）」の「最後の GC の原因」の列)。' } else { 'Full GC は起きていません。Young GC が負荷に合わせて増えるのは正常です。' })
+        $t2 += $(if ($xfn -gt 0) { 'Full GC はアプリ全体を長く止めるため要対応です。「最後の GC の原因」は、その区間で最後に起きた GC の原因です。同じ区間に Young GC があると Full GC の原因とは限りません。JFR があるときは GC ごとの原因で数えます。' } else { 'Full GC は起きていません。Young GC が負荷に合わせて増えるのは正常です。' })
         Add-Chart 'GC 回数（区間）' '回' '#,##0' @((Sr 'Young' $sh 'yn'), (Sr 'Full' $sh 'fn'), (Sr 'Concurrent' $sh 'cn')) -desc $t2
         $t3 = SD '1 区間の GC 時間' $sh 'gt' $null ' ms'
         if ($t3 -ne '') {
@@ -5378,6 +5423,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $dq.Add('詳細分析の判断の確度は ' + ($qs -join '・') + ' です' + $(if ($qLow + $qMid -gt 0) { ' (中・低の理由は各詳細分析の「判断の確度」の行' + $(if ($needOn -and $AnaNeed.Count -gt 0) { '、集めるとよいデータは「追加を推奨するメトリクス」' } else { '' }) + ')' } else { '' }) + '。')
         }
         if ($null -ne $durSec -and $durSec -lt 600) { $dq.Add('試験時間が 10 分未満のため、定常状態の評価としては短めです (結果は傾向として扱ってください)。'); $dqLv = [Math]::Min($dqLv, 2); $dqWhy.Add('試験時間が短い') }
+        $busyN = $(if ($null -ne $aBusy) { [int]$aBusy.N } elseif ($null -ne $aAll) { [int]$aAll.N } else { 0 })
+        if ($busyN -gt 0 -and $busyN -lt 20) { $dq.Add('CPU の推奨に使った負荷中の取得は ' + $busyN + ' 回です。20 回未満では 95% 値が最大値と同じ点になるため、単発のピークで推奨コア数が変わります。'); $dqLv = [Math]::Min($dqLv, 2); $dqWhy.Add('負荷中の標本が少ない') }
         if ($null -ne $lp -and $null -eq $lp.SFrom) { $dqWhy.Add('定常の時間帯が無い'); $dqLv = [Math]::Min($dqLv, 2) }
         $jitR0 = $null; if ($null -ne $bJc -and $bJc -gt 0.05 -and $null -ne $bJit) { $jitR0 = $bJit / $bJc }
         if ($null -ne $jitR0 -and $jitR0 -ge 0.2) { $dq.Add('負荷中の CPU の ' + (P0 $jitR0) + ' を JIT コンパイルが使っており、ウォームアップ中の値を含んでいます。'); $dqLv = [Math]::Min($dqLv, 2); $dqWhy.Add('ウォームアップを含む') }
@@ -7551,7 +7598,7 @@ EE・EJB のスレッドプール：実行中||プールごと (実行中・キ�
 処理中のリクエスト|||同時に処理していたリクエストの数 (request-controller の active-requests)。|「①IOワーカー」のタスクスレッドの上限に近い → HTTP の処理スレッドが足りません。
 jboss-cli の応答時間（ミリ秒）|||収集の jboss-cli 1 回にかかった時間。負荷中も短いままなら、管理インターフェースは応答しています。|5 秒以上・応答なし (「①JVM（CLI）」の応答が 0) → JBoss の高負荷・長い GC の停止 (▲ 注意)。
 ヒープ使用量（MB）|||使用 (合計)・Old 使用・Eden 使用・容量 (合計)。Eden は Young GC のたびに 0 近くまで下がります。Old の谷 (回収後の値) が、使われ続けているデータの量の目安です。|Old の谷が期間の後半に上がり続ける → リーク・ヒープ不足の疑い。Old ÷ 最大ヒープ 85% 以上 → ▲ 注意。
-GC 回数（区間）|||区間の Young・Full・Concurrent (G1 の並行マーキングなど) の GC の回数。Young GC が負荷に合わせて増えるのは正常です。|Full GC が 1 回以上 → ■ 要対応 (原因は「②ヒープ・GC（jstat）」の「最後の GC の原因」の列)。
+GC 回数（区間）|||区間の Young・Full・Concurrent (G1 の並行マーキングなど) の GC の回数。Young GC が負荷に合わせて増えるのは正常です。|Full GC が 1 回以上 → ■ 要対応。「最後の GC の原因」は区間の最後の GC のもので、同じ区間に Young GC があると Full GC の原因とは限りません。JFR があるときは GC ごとの原因を使います。
 GC 時間（区間、ミリ秒）|||区間の GC の時間。期間全体の GC 時間率 (GC 時間 ÷ 経過時間) は概況に載せます。|GC 時間率 5% 以上 → ▲ 注意 (2% 以上はやや高め)。
 メタスペース（MB）|||使用・容量・CCS (圧縮クラス空間) 使用。起動後のクラスのロードが終わると横ばいになるのが正常です。|期間中も増え続ける → 再デプロイ・動的なクラスの生成 (メタスペースのリーク) を確認します。
 セーフポイント停止（区間、ミリ秒）|||停止 = JVM が全スレッドを止めた時間 (GC の停止を含む)、同期待ち = 全スレッドが止まるまでの時間。|停止が GC 時間より大きく多い → GC 以外の停止 (スレッドダンプ・最適化の取り消しなど)。同期待ちが長い → 止まるまでに時間のかかる処理 (長いループなど) があります。
@@ -7986,7 +8033,7 @@ cn|区間の Concurrent GC (G1 の並行マーキングなど) の回数。
 ct|区間の Concurrent GC の時間 (アプリと並行して動く時間を含む)。
 gt|区間の GC の時間の合計。
 gr|区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安)。
-lc|最後の GC の原因 (G1 Evacuation Pause・Allocation Failure・System.gc() など)。
+lc|区間で最後に起きた GC の原因 (G1 Evacuation Pause・Allocation Failure・System.gc() など)。同じ区間に Young GC があると、Full GC の原因とは限りません。
 spn|区間のセーフポイント (JVM が全スレッドを止める点) の回数。
 spt|区間のセーフポイントでの停止時間 (GC 以外の停止も含む)。
 sps|区間のセーフポイントの同期待ち (全スレッドが止まるまで) の時間。
