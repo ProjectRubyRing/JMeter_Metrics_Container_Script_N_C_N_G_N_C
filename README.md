@@ -153,7 +153,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\report\New-PerfMetricsRepo
 # pack の tar、JMeter の実行時間帯に絞る、作成後に開く
 .\report\New-PerfMetricsReport.ps1 .\perf_20261024141140-6jlezcax_20261024_231417.tar -From "2026-10-24 23:12" -To "2026-10-24 23:14" -Open
 
-# perf/ の zip をまとめた zip (下記の形)。ECS サービスごとに、開始日時の新しいものから 6 件だけ作成する
+# perf/ の zip をまとめた zip (下記の形)。ECS サービスごとに、最終日時 (cpu_sched.csv 最終行) の新しいものから 6 件だけ作成する
 .\report\New-PerfMetricsReport.ps1 C:\tools\JMeter_Container_Metrics_Report_Tool\input\20261106\front_perf_all.zip `
     -OutputPath C:\tools\JMeter_Container_Metrics_Report_Tool\output\20261106 -LatestPerService 6
 
@@ -203,7 +203,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 
 オフセットなしの旧形式 `yyyy-MM-dd HH:mm:ss` / `yyyy-MM-ddTHH:mm:ss` は `perf_meta.csv` の `perf.utc_offset`（未設定なら UTC）で解釈します。日時を解釈できない行は件数付きの警告を出して除外します。表示時刻は従来どおり PC のタイムゾーン、`-UseRecordedTime` 指定時は `perf.utc_offset` に従います。
 
-**ファイル名** は `perf_report_<コンテナ>_<サービス>_<開始日時>_<LOG_ID>.xlsx` です。
+**ファイル名** は `perf_report_<コンテナ>_<サービス>_<1行目の日時>-<最終行の日時>_<LOG_ID>.xlsx` です。
 
 - コンテナとサービス: ログの出力先 `/mnt/logs/<コンポーネント>/logs/<サービス>/mid/...` (perf_meta.csv の出力先、無ければ perf/ のパス) から決めます。
 
@@ -212,17 +212,17 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
   | `front` / `back` (`intra-web-front`・`interapi-back` のように末尾が front / back のものも) | `フロントコンテナ` / `バックコンテナ` |
   | `intra-web` / `intra-api` / `inter-api` / `sf-api` (`interapi`・`sfapi`・`sf_api` などの表記ゆれも) | `intra-webサービス` / `intra-apiサービス` / `inter-apiサービス` / `sf-apiサービス` |
 
-- 開始日時: perf/ の **cpu_sched.csv の最初のデータ行の timestamp (1 列目)** を `yyyyMMdd_HHmmss` にしたもの
-  (コンテナで記録した時刻のまま。`2026-11-06 10:15:30` → `20261106_101530`)。cpu_sched.csv が無いときは perf_meta.csv の収集開始時刻を使います。
+- 日時 (`1行目の日時-最終行の日時`): perf/ の **cpu_sched.csv の最初と最後のデータ行の timestamp (1 列目)** をそれぞれ `yyyyMMdd_HHmmss` にして `-` でつないだもの
+  (コンテナで記録した時刻のまま。`2026-11-06 10:15:30` ～ `2026-11-06 11:30:45` → `20261106_101530-20261106_113045`)。cpu_sched.csv が無いときは perf_meta.csv の収集開始時刻のみを使います。
 - LOG_ID: タスク専用ディレクトリの名前 (`LOG_ID_SOURCE=taskid` なら ECS タスク ID)。同じ秒に起動したタスクも別のファイルになります。
 
-例: `perf_report_フロントコンテナ_sf-apiサービス_20261106_101530_f2304907bc3421c9f3caf8fa55ac926.xlsx`
+例: `perf_report_フロントコンテナ_sf-apiサービス_20261106_101530-20261106_113045_f2304907bc3421c9f3caf8fa55ac926.xlsx`
 
 | パラメーター | 内容 |
 |---|---|
 | `-InputPath` | 省略時は対話モード (同階層の `input\` 配下の出力可能な `.zip` を自動認識してダイアログ表示)。指定時は perf/ ディレクトリ、その親 (mid/・logs/ など)、`.tar` / `.tar.gz` / `.zip`、perf/ の zip をまとめた zip、それらを置いたディレクトリ |
 | `-OutputPath` | 出力先ディレクトリ (無ければ作成。省略時は同階層の `output\`)。`.xlsx` で終わるパスならそのファイル名 (perf/ が 1 つのとき) |
-| `-LatestPerService` | ECS サービスごと (フロントコンテナ / バックコンテナは別に数える) に、開始日時の新しいものからこの件数だけ作成する (例: `6`・`12`)。CLI 直接実行時の `0` または省略ですべて (対話モードの出力条件画面ではサービスごとのタスク数が 6 のため既定 `6` 件)。比較サマリーも、作成したこの件数のタスクが対象 |
+| `-LatestPerService` | ECS サービスごと (フロントコンテナ / バックコンテナは別に数える) に、最終日時 (cpu_sched.csv の最後のデータ行の timestamp (1 列目)。無ければ perf_meta.csv の開始時刻) の新しいものからこの件数だけ作成する (例: `6`・`12`)。CLI 直接実行時の `0` または省略ですべて (対話モードの出力条件画面ではサービスごとのタスク数が 6 のため既定 `6` 件)。比較サマリーも、作成したこの件数のタスクが対象 |
 | `-Service` | ブックを作成する ECS サービス (`intra-web` / `intra-api` / `inter-api` / `sf-api`)。カンマ区切りで複数指定できる (例: `-Service intra-api,sf-api`)。指定したサービスの perf/ だけを対象にし、比較サマリー・項目説明書もそのタスクだけ。省略ですべてのサービス。`-LatestPerService` と合わせて指定できる (3.6.0) |
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
@@ -248,7 +248,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 - 「定常の時間帯」は、負荷中の中央値に近い観測値が 3 回以上続いた最も長い区間です。HTTP の毎秒値を優先し、無ければ JBoss の CPU 使用量を使います。収集間隔の 2.5 倍以上かつ 5 秒以上の空白と、その直後の区間平均は定常判定から除きます。行数制限でデータを打ち切った場合は「データの確からしさ」に対象シートを表示します。
 
 **比較サマリー (別のブック、3.5.0)**: タスクのブックを 2 つ以上作成したときは、それらを比べる
-`perf_summary_<コンテナ>_<最も新しい開始日時>.xlsx` も作ります (フロントとバックの両方を処理したときは `perf_summary_<開始日時>.xlsx`。
+`perf_summary_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx` も作ります (フロントとバックの両方を処理したときは `perf_summary_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx`。
 タスクのブックと同じフォルダー)。全サービス・全タスクについて、タスクごとに期間全体の値を 1 つずつ求め
 (JBoss の CPU 使用量の平均・95% 値、CPU 使用率 ÷ 取り分、1 リクエストあたりの CPU、ヒープ使用量、Old ÷ 最大ヒープ、ライブデータ量、GC 時間率、
 Young GC の平均停止、DB 接続プールの使用中・使用率・待ち、HTTP の処理スレッド、リクエスト毎秒、所見の件数など 47 指標)、次のように比べます。
@@ -280,7 +280,7 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 ```powershell
 .\report\New-PerfMetricsReport.ps1 -SummaryFrom D:\reports\20261106
 .\report\New-PerfMetricsReport.ps1 -SummaryFrom D:\reports\20261106 -SummaryAll
-.\report\New-PerfMetricsReport.ps1 -SummaryFrom D:\reports\20261106 -SummaryFiles perf_report_フロントコンテナ_sf-apiサービス_20261106_101530_abc.xlsx
+.\report\New-PerfMetricsReport.ps1 -SummaryFrom D:\reports\20261106 -SummaryFiles perf_report_フロントコンテナ_sf-apiサービス_20261106_101530-20261106_113045_abc.xlsx
 ```
 
 **追加を推奨するメトリクスの優先度・シートとの整合・出力の制御、ECS サービスの指定 (3.6.0)**:
@@ -350,8 +350,8 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 
 どのシート・列・グラフができるかは入力の CSV で変わるため、レポートを作るときに、その実行で作成したブックに
 **実際に出力したシート・列・グラフ・セクションだけ** を一覧で説明する項目説明書
-`perf_item_guide_<コンテナ>_<最も新しい開始日時>.xlsx` も作ります (タスクのブックと同じフォルダー。名前の規則は比較サマリーと同じで、
-フロントとバックの両方を処理したときは `perf_item_guide_<開始日時>.xlsx`。`-NoItemGuide` で省略)。
+`perf_item_guide_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx` も作ります (タスクのブックと同じフォルダー。名前の規則は比較サマリーと同じで、
+フロントとバックの両方を処理したときは `perf_item_guide_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx`。`-NoItemGuide` で省略)。
 書式は Meiryo UI、文字は濃いグレー #333333、見出しと表の見出しはミッドナイトネイビー #1A2B4C、警告・注意はバーガンディ #800020、
 塗りと罫線はグレーのモノトーンです (列幅・折り返し・行の高さ・見出しの固定・オートフィルター・印刷の設定 (A4・幅を 1 ページ・見出しの行を各ページに) 付き)。
 

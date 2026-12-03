@@ -254,6 +254,8 @@ try {
     Ok ($zBack.DisplayName.Contains('[20261106]') -and $zBack.DisplayName.Contains($BACK) -and $zBack.DisplayName.Contains('sf-api(1)') -and $zBack.DisplayName.Contains('intra-api(1)') -and $zBack.DisplayName.Contains('back_perf_all.zip')) ('back display name is clear: ' + $zBack.DisplayName)
     $uniqNames = @($scan.Reportable | ForEach-Object { $_.DisplayName } | Select-Object -Unique)
     Ok ($uniqNames.Count -eq $scan.Reportable.Count) 'all display names are unique'
+    $zTsOnly = @($scan.Reportable | Where-Object { $_.RelPath -eq 'root_tsonly.zip' } | Select-Object -First 1)
+    Ok ($zTsOnly.Count -eq 1 -and $zTsOnly[0].Tasks.Count -eq 1 -and $zTsOnly[0].Tasks[0].Who.Stamp -eq '20261024_231145-20261024_231245' -and $zTsOnly[0].Tasks[0].Who.End -eq [DateTime]::new(2026, 10, 24, 23, 12, 45)) 'zip inspection populates Who.End and start-end Stamp from cpu_sched.csv'
 
     Write-Host '== 3. Multi-zip aggregation (front + back)'
     $agg = Get-SelectionAggregate @($zFront, $zBack) $false
