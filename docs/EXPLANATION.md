@@ -432,6 +432,8 @@ perf_report_バックコンテナ_sf-apiサービス_20261106_101530-20261106_11
 
 ### 10-1. 試験したこと (すべて合格)
 
+2026 年 10 月時点の件数です。その後の再確認 (試験の追加で件数が変わったもの) は README の「これまでの試験記録」にあります。
+
 | 試験 | 結果 |
 |---|---|
 | 元のエントリポイント試験 (dash・bash --posix・busybox sh) | 変更前・変更後とも 333 件合格 |
@@ -446,7 +448,7 @@ perf_report_バックコンテナ_sf-apiサービス_20261106_101530-20261106_11
 - **本物の AWS Fargate** と **JBoss EAP 8.1 の製品版** (結合試験は、EAP 8.1 に近い WildFly 35.0.1 を WSL 上で動かし、ECS のメタデータは偽のサーバーで代用)
 - 本物の UBI イメージへの procps-ng の導入と、top / ps を使う経路 (解析は Ubuntu の procps-ng の出力で試験)
 - Docker の `--read-only` でのコンテナとしての起動
-- PowerShell 7 でのレポート作成 (Windows PowerShell 5.1 で試験)
+- Windows 上の PowerShell 7 でのレポート作成 (Windows PowerShell 5.1 で試験。2026-12-04 に Linux の PowerShell 7.4 で、Excel と WinForms を除くレポートの試験を実施)
 
 ---
 
