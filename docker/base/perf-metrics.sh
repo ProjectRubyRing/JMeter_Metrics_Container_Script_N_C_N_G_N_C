@@ -48,7 +48,8 @@
 #     例) /mnt/logs/front/logs/intra-web/mid/current/perf/
 #         (current はエントリポイントが「最後に起動したタスクの <LOG_ID>」へ張る目印)
 #   current は全タスクが共有して張り替えるリンクなので、書き込みの経路には使わない
-#   (server.log を実体パスへ固定 (pin) しているのと同じ理由。docs/LOG_ROTATION.md)。
+#   (server.log を実体パスへ固定 (pin) しているのと同じ理由。元のプロジェクト
+#   ECS_EFS_Dockerfile_Symboliclink_lite の pin_method/docs/LOG_ROTATION.md)。
 #   エントリポイントが決めた実体パス JBOSS_LOG_DIR (= mid/<LOG_ID>) を使い、取れない
 #   ときだけ起動時点の current を実体パスに解決して使う。
 #   FIFO・PID ファイルなどの作業ファイルはタスクローカルの書き込み可能領域
@@ -121,7 +122,8 @@
 #     ため、トップレベルでは関数と既定値の定義しか行わない。
 # =============================================================================
 
-PERF_METRICS_VERSION="3.0.0"
+# 3.1.0: perf_meta.csv の 1 行目に見出し (category,key,value) を書く (レポート 3.9.0 は見出しの無い 3.0.0 の形も読む)
+PERF_METRICS_VERSION="3.1.0"
 
 # --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 : "${PERF_METRICS_ENABLED:=false}"
@@ -638,6 +640,7 @@ pm_start_body() {
 
     # 収集条件 (レポートの「収集情報」に出る)
     pm_now
+    pm_csv_init "${PM_OUT}/perf_meta.csv" "category,key,value"
     pm_meta perf version "${PERF_METRICS_VERSION}"
     pm_meta perf start_time "${PM_TS}"
     pm_meta perf start_epoch "${PM_EPOCH}"

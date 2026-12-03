@@ -29,6 +29,10 @@ def run_report(*args):
         except UnicodeDecodeError:
             message = result.stdout.decode("mbcs" if os.name == "nt" else "utf-8", "replace")
         raise AssertionError(message)
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return result.stdout.decode("mbcs" if os.name == "nt" else "utf-8", "replace")
 
 
 def read_sheets(path):

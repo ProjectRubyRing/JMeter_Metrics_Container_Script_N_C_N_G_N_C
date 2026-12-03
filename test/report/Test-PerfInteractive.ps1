@@ -189,8 +189,9 @@ try {
     # 1c. Root-level direct CSV zip (no subdirectory inside zip) with timestamp-only CSV (no epoch column)
     $rootStage = Join-Path $work 'build\root_tsonly'
     New-Item -ItemType Directory -Force -Path $rootStage | Out-Null
-    Copy-Item (Join-Path $fixture 'perf_meta.csv') $rootStage
-    $tsCsv = "timestamp,jboss_cpu_cores`n2026-10-24T23:11:45+0900,0.45`n2026-10-24T23:12:45+0900,0.55`n"
+    $metaCsv = "value,info,category,key`nHEADER-ID,,container,log_id`nfront,,container,component_role`nintra-web,,container,service_name`n+0900,,perf,utc_offset`n"
+    [IO.File]::WriteAllText((Join-Path $rootStage 'perf_meta.csv'), $metaCsv, $Utf8NoBom)
+    $tsCsv = "note,jboss_cpu_cores,timestamp`n`"two`nlines`",0.45,2026-10-24T23:11:45+0900`n,0.55,2026-10-24T23:12:45+0900`n"
     [IO.File]::WriteAllText((Join-Path $rootStage 'cpu_sched.csv'), $tsCsv, $Utf8NoBom)
     New-TestZip $rootStage (Join-Path $inDir 'root_tsonly.zip')
 
@@ -255,6 +256,7 @@ try {
     $uniqNames = @($scan.Reportable | ForEach-Object { $_.DisplayName } | Select-Object -Unique)
     Ok ($uniqNames.Count -eq $scan.Reportable.Count) 'all display names are unique'
     $zTsOnly = @($scan.Reportable | Where-Object { $_.RelPath -eq 'root_tsonly.zip' } | Select-Object -First 1)
+    Ok ($zTsOnly[0].Tasks[0].Who.LogId -eq 'HEADER-ID') 'ZIP preview uses named metadata fields'
     Ok ($zTsOnly.Count -eq 1 -and $zTsOnly[0].Tasks.Count -eq 1 -and $zTsOnly[0].Tasks[0].Who.Stamp -eq '20261024_231145-20261024_231245' -and $zTsOnly[0].Tasks[0].Who.End -eq [DateTime]::new(2026, 10, 24, 23, 12, 45)) 'zip inspection populates Who.End and start-end Stamp from cpu_sched.csv'
 
     Write-Host '== 3. Multi-zip aggregation (front + back)'

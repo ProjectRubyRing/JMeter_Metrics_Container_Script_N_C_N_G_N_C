@@ -87,6 +87,7 @@ for SH in "${SHELLS[@]}"; do
   check "JAVA_OPTS は変えない (standalone.conf の既定値を残す)" '[ "$(penv JAVA_OPTS)" = "<unset>" ]'
   check "JFR の変換プログラムを出力先に置く" '[ -s "$D/perf/jfr/PerfJfrCsv.java" ] && grep -q "public class PerfJfrCsv" "$D/perf/jfr/PerfJfrCsv.java"'
   check "JBOSS_LOG_DIR は実体パスのまま" 'grep -qx "JBOSS_LOG_DIR=$D" <<<"$OUT"'
+  check "perf_meta.csv の先頭に収集情報のヘッダ" '[ "$(head -n 1 "$D/perf/perf_meta.csv")" = "category,key,value" ]'
   check "perf_meta.csv に出力先・LOG_ID・JFR の方式" 'grep -q "^perf,output_dir,\"$D/perf\"" "$D/perf/perf_meta.csv" && grep -q "^container,log_id,\"$(basename "$D")\"" "$D/perf/perf_meta.csv" && grep -q "^perf,jfr_mode,\"startup\"" "$D/perf/perf_meta.csv"'
   check "状態ファイル (status / stop 用) を作業ディレクトリに" 'grep -q "PM_OUT=.$D/perf." "$R/work/perf-metrics.state"'
   check "set -eu で止まらない (preflight OK まで進む)" 'grep -q "preflight OK" <<<"$OUT"'
