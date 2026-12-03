@@ -39,6 +39,9 @@ test/                              試験 (単体・エントリポイント・�
 
 `docker/` は元のプロジェクト `ECS_EFS_Dockerfile_Symboliclink_lite/pin_method/docker` (正本・本番と同じ `CMD=eap`) と同じ中身に、
 性能試験用の追加だけをしたものです。追加以外の動作は変えていません (元の試験 333 件が変更前後とも合格)。
+`docker/` のコメントにある `docs/LOG_ROTATION.md`・`docs/TROUBLESHOOTING.md`・`docs/DESIGN.md` は元のプロジェクトの文書で、このリポジトリには含みません
+(元のファイルと差分を小さく保つため、コメントはそのままにしています。GitHub の `ProjectRubyRing/ECS_EFS_Dockerfile_Symboliclink_lite` には
+`docs/TROUBLESHOOTING.md` と、server.log の日付変更時のローテーションを扱う `docs/SERVER_LOG_DATE_ROLLOVER.md` があります。`LOG_ROTATION.md`・`DESIGN.md` は GitHub にはありません)。
 
 ## 2. 使い方
 
