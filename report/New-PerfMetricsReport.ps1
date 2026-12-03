@@ -249,8 +249,8 @@ $DefaultOutputDir = Join-Path $ScriptDir 'output'
 $DefaultMaxRows = 200000
 $DefaultInteractiveLatestPerService = 6
 $ExcelMaxDataRows = 1048570
-# perf-metrics.sh 3.0.0 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
-$JfrJavaFrom = 'perf-metrics.sh 3.0.0'
+# perf-metrics.sh 3.0.0 / 3.1.0 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる。3.1.0 で変更なし)
+$JfrJavaFrom = 'perf-metrics.sh 3.0.0 / 3.1.0'
 $JfrJavaSha256 = @('FF12E2218FF562D8E4F849FF0C749A757FC7E334F068121A845CC4A8BA5CCA7A')
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -2841,7 +2841,7 @@ function Convert-Jfr([string]$dir, [string]$interval) {
     $jd = Join-Path $dir 'jfr'
     $src = Join-Path $jd 'PerfJfrCsv.java'
     if (-not (Test-Path -LiteralPath $src)) { Write-Warning "JFR の変換プログラムがありません: $src"; return $null }
-    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 が書いたものと同じか確かめる
+    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 / 3.1.0 が書いたものと同じか確かめる
     $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
     if ($JfrJavaSha256 -notcontains $hash) {
         Write-Warning ("$src が $JfrJavaFrom の PerfJfrCsv.java と一致しません (SHA-256 $hash)。安全のため変換しません。コンテナで perf-metrics.sh jfr-csv を実行してください")
