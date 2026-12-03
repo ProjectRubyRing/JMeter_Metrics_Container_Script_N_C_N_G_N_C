@@ -715,13 +715,30 @@ public class PerfRpt {
         return fields.ToArray();
     }
 
+    // 読み込み中の物理行の番号と、引用符が閉じないままファイルが終わったレコードの開始行 (0 = なし)。
+    // ReadCsv / ReadMetadata / TimeRange の先頭で ResetReader() で戻す。
+    [ThreadStatic] static int LineNo;
+    [ThreadStatic] static int UnclosedAt;
+    [ThreadStatic] static string HeaderNote;
+
+    static void ResetReader() { LineNo = 0; UnclosedAt = 0; HeaderNote = ""; }
+
+    // ヘッダの補正・引用符の閉じ忘れの警告 (ファイル名付き)。何も無ければ空文字列
+    static string ReaderWarnings(string source) {
+        string w = HeaderNote ?? "";
+        if (UnclosedAt > 0)
+            w += string.Format(Inv, " {0}: {1} 行目から引用符 (\") が閉じていないため、そこからファイルの終わりまでを読み飛ばしました", source, UnclosedAt);
+        return w.Trim();
+    }
+
     // A quoted value can span physical lines. Use the same record boundaries for
     // report generation, metadata and the directory/ZIP selection preview.
     static string[] ReadRecord(TextReader reader) {
         string line;
-        do { line = reader.ReadLine(); } while (line != null && line.Length == 0);
+        do { line = reader.ReadLine(); if (line != null) LineNo++; } while (line != null && line.Length == 0);
         if (line == null) return null;
         if (line.IndexOf('"') < 0) return line.Split(',');
+        int start = LineNo;
         StringBuilder record = null;
         bool open = false;
         for (;;) {
@@ -730,8 +747,23 @@ public class PerfRpt {
             if (!open) return SplitCsv(record == null ? line : record.ToString());
             if (record == null) record = new StringBuilder(line);
             line = reader.ReadLine();
-            if (line == null) return null; // Incomplete final record, e.g. a capture in progress.
+            if (line == null) {
+                // 収集中のファイルの最後の行が途中で切れている場合など。黙って捨てず、警告に出す
+                UnclosedAt = start;
+                return null;
+            }
+            LineNo++;
         }
+    }
+
+    // ヘッダ補正で付けた名前 (見出しが空の列)。値も空なら「CSV 原文」に載せない
+    public const string UnnamedPrefix = "(見出しなし ";
+    public static bool IsUnnamed(string key) { return key != null && key.StartsWith(UnnamedPrefix, StringComparison.Ordinal); }
+    public static bool ColumnEmpty(PerfRptTable t, string key) {
+        int c = Col(t, key);
+        if (c < 0) return true;
+        foreach (string[] r in t.Rows) if (c < r.Length && !string.IsNullOrEmpty(r[c])) return false;
+        return true;
     }
 
     static PerfRptTable FromHeader(string source, string[] header) {
@@ -740,13 +772,20 @@ public class PerfRpt {
         t.H = header;
         t.I = new Hashtable(StringComparer.OrdinalIgnoreCase);
         t.Rows = new List<string[]>();
+        // 見出しが空の列は「(見出しなし N 列目)」、重複した見出しは 2 つ目以降を「名前 (N 列目)」にして読み続ける
+        // (最初の列を正として使う)。どちらも警告に出す。行末のカンマで空の見出しが付いた CSV も読める。
+        int empty = 0;
+        List<string> dup = new List<string>();
         for (int i = 0; i < header.Length; i++) {
-            string key = header[i].Trim();
-            if (key.Length == 0 || t.I.ContainsKey(key))
-                throw new InvalidDataException(string.Format(Inv, "{0}: ヘッダの {1} 列目が空または重複しています ('{2}')", source, i + 1, key));
+            string key = header[i] == null ? "" : header[i].Trim();
+            if (key.Length == 0) { key = UnnamedPrefix + (i + 1).ToString(Inv) + " 列目)"; empty++; }
+            else if (t.I.ContainsKey(key)) { dup.Add(string.Format(Inv, "'{0}' ({1} 列目)", key, i + 1)); key = key + " (" + (i + 1).ToString(Inv) + " 列目)"; }
+            while (t.I.ContainsKey(key)) key = key + "_";
             header[i] = key;
             t.I.Add(key, i);
         }
+        if (empty > 0) HeaderNote += string.Format(Inv, " {0}: 見出しが空の列が {1} 個あります (列番号を見出しにして読み込みました)", source, empty);
+        if (dup.Count > 0) HeaderNote += string.Format(Inv, " {0}: 見出しが重複しています: {1} (最初の列を使い、重複した列は列番号付きの名前にしました)", source, string.Join(", ", dup.ToArray()));
         return t;
     }
 
@@ -762,6 +801,7 @@ public class PerfRpt {
     }
 
     public static PerfCsvRange TimeRange(TextReader reader, string source) {
+        ResetReader();
         string[] header = ReadRecord(reader);
         if (header == null) return null;
         PerfRptTable t = FromHeader(source, header);
@@ -785,6 +825,8 @@ public class PerfRpt {
     }
 
     public static PerfRptTable ReadMetadata(TextReader reader, string source, string[] legacyCategories) {
+        ResetReader();
+        PendingWarning = "";
         string[] first = ReadRecord(reader);
         if (first == null) return null;
         // The original collector starts with a data row (normally perf,version,...).
@@ -803,6 +845,7 @@ public class PerfRpt {
             if (row.Length == t.H.Length) t.Rows.Add(row);
             row = ReadRecord(reader);
         }
+        PendingWarning = ReaderWarnings(source);
         return t;
     }
 
@@ -812,6 +855,7 @@ public class PerfRpt {
 
     public static object ReadCsv(string path, string name, double from, double to, bool useTime) {
         PendingWarning = "";
+        ResetReader();
         if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
         using (StreamReader sr = new StreamReader(path, new UTF8Encoding(false), true, 1048576)) {
             string[] header = ReadRecord(sr);
@@ -843,6 +887,9 @@ public class PerfRpt {
             }
             if (invalidTime > 0) PendingWarning = string.Format(Inv, "{0}: timestamp/epoch を解釈できない {1} 行をスキップしました", path, invalidTime);
             if (invalidWidth > 0) PendingWarning += string.Format(Inv, " {0}: ヘッダと列数が異なる {1} 行をスキップしました", path, invalidWidth);
+            string rw = ReaderWarnings(path);
+            if (rw.Length > 0) PendingWarning += " " + rw;
+            PendingWarning = PendingWarning.Trim();
             if (useTime) SortByEpoch(t);
             return t;
         }
@@ -1794,6 +1841,30 @@ function C([string]$id, [string]$cat, [string]$label, [string]$key, [string]$fmt
 }
 # 時系列の基本列 (日時)
 function CT() { return (C 't' '基本' '日時' 'timestamp' 'dt' 19 'time') }
+# perf-metrics.sh が書く列のうち、データシートに載せないもの (以前の版から表示していない列)。
+# 「CSV 原文」の列は、表示定義が無く、ここにも無い列 (新しい版の収集スクリプトや手で足した列) だけに出す。
+# 横持ちにするシート (NMT・スレッド状態・JBoss スレッド) は、<グループ>.<列> の <列> で判定する。
+$CsvOmit = @{
+    'cli_datasource'    = @('AverageCreationTime', 'AveragePoolTime', 'MaxPoolTime', 'TotalCreationTime', 'TotalPoolTime', 'XACommitAverageTime', 'XAEndAverageTime', 'XAEndCount', 'XAEndMaxTime', 'XAForgetCount', 'XAPrepareAverageTime', 'XAPrepareMaxTime', 'XARecoverCount', 'XARollbackAverageTime', 'XAStartAverageTime', 'XAStartCount', 'XAStartMaxTime')
+    'cli_jvm'           = @('direct_capacity', 'pid', 'total_loaded_classes')
+    'jvm_jstat_gc'      = @('CCSC', 'DTHR', 'PTHR')
+    'jfr_stats'         = @('elapsed_slices', 'nmethod_code_mb')
+    'os_top_summary'    = @('mem_buffcache_mib', 'mem_free_mib', 'swap_free_mib', 'swap_total_mib', 'tasks_stopped')
+    'cpu_sched'         = @('load5', 'load15')
+    'jvm_nmt'           = @('reserved_kb', 'committed_kb')
+    'jvm_thread_states' = @('total', 'runnable', 'blocked', 'waiting', 'timed_waiting', 'busy')
+    'os_jboss_threads'  = @('pid', 'threads', 'running', 'sleeping', 'disk_wait', 'other_state', 'cpu_pct', 'nonvol_ctxsw_per_sec')
+}
+function Test-CsvOmitted([string]$table, [string]$key) {
+    # 表の名前は cli_jvm.csv / os_jboss_threads.csv#pivot / os_top_summary.csv#join の形
+    $pivot = $table.EndsWith('#pivot')
+    $base = ($table -replace '#.*$', '') -replace '\.csv$', ''
+    if (-not $CsvOmit.ContainsKey($base)) { return $false }
+    foreach ($f in $CsvOmit[$base]) {
+        if ($key -eq $f -or ($pivot -and $key.EndsWith('.' + $f, [StringComparison]::OrdinalIgnoreCase))) { return $true }
+    }
+    return $false
+}
 function Get-CsvSpecs($t, [object[]]$specs) {
     $used = @{}
     foreach ($s in $specs) {
@@ -1807,13 +1878,15 @@ function Get-CsvSpecs($t, [object[]]$specs) {
             if ($present.Count -lt $s.Src.Count) { $s.Src = $present; $s.Key = $present -join ' / ' }
         } elseif ($present.Count -ne $s.Src.Count) { continue }
         if ($s.Op -in @('time', 'timems')) { $used['timestamp'] = $true; $used['epoch'] = $true }
-        # A delta, sum or concatenation cannot reproduce the individual input values.
-        if ($s.Op -in @('raw', 'scale', 'timems', 'dflt')) { $used[$s.Src[0]] = $true }
+        # 表示定義のある列 (増分・比率・合計などの計算に使う列を含む) は「CSV 原文」に重ねて載せない。
+        # 原文として載せるのは、どの表示定義も使っていない列 (追加列・新しい版の列) だけ。
+        foreach ($nm in $s.Src) { if ($nm -ne '' -and $t.I.ContainsKey($nm)) { $used[$nm] = $true } }
         if ($s.Src.Count -eq 1 -and $s.Key -eq $s.Src[0]) { $s.Key = $t.H[$t.I[$s.Src[0]]] }
         $s
     }
     foreach ($key in $t.H) {
-        if (-not $used.ContainsKey($key)) {
+        if ([PerfRpt]::IsUnnamed($key) -and [PerfRpt]::ColumnEmpty($t, $key)) { continue }
+        if (-not $used.ContainsKey($key) -and -not (Test-CsvOmitted ([string]$t.Name) $key)) {
             C ('csv:' + $key) 'CSV 原文' $key $key 'text' ([Math]::Max(14, [Math]::Min(40, (Units $key) + 2))) 'raw' $key
         }
     }
@@ -2638,8 +2711,12 @@ function Write-Book([string]$wbPath, $wbBook, [scriptblock]$wbWriter, [string]$w
 #------------------------------------------------------------------------------
 function Read-MetaTable([IO.Stream]$stream) {
     $sr = New-Object IO.StreamReader($stream, $Utf8, $true)
-    try { return [PerfRpt]::ReadMetadata($sr, 'perf_meta.csv', [string[]]@($MetaCat.Keys)) }
-    finally { $sr.Dispose() }
+    try {
+        $t = [PerfRpt]::ReadMetadata($sr, 'perf_meta.csv', [string[]]@($MetaCat.Keys))
+        $wmsg = [string][PerfRpt]::PendingWarning
+        if ($wmsg.Length -gt 0) { Write-Warning $wmsg; [PerfRpt]::PendingWarning = '' }
+        return $t
+    } finally { $sr.Dispose() }
 }
 function Get-PerfMeta($t) {
     $meta = [ordered]@{}

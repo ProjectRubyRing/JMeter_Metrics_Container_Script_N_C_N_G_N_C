@@ -163,13 +163,53 @@ class CsvHeaders(unittest.TestCase):
             for n in charts:
                 self.assertEqual(a.read(n), b.read(n), n)
 
-    def test_ambiguous_header_is_rejected(self):
-        perf = self.root / "ambiguous"
+    def test_blank_and_duplicate_headers_are_read_with_warning(self):
+        # A trailing comma gives an empty header; a duplicated header keeps the first column.
+        cases = [("trailing", ["epoch", "thread_count", ""], [1793846288, 3, ""], "見出しが空"),
+                 ("duplicate", ["epoch", "thread_count", " EPOCH "], [1793846288, 3, 1], "重複")]
+        for label, headers, row, warning in cases:
+            perf = self.root / ("header-" + label)
+            perf.mkdir()
+            csv_file(perf / "cli_jvm.csv", headers, row)
+            path = self.root / ("header-" + label + ".xlsx")
+            with self.subTest(header=label):
+                out = report.run_report("-InputPath", perf, "-OutputPath", path, "-NoItemGuide")
+                self.assertIn("cli_jvm.csv", out)
+                self.assertIn(warning, out)
+                values = [v for sheet in report.read_sheets(path).values() for v in sheet.values()]
+                self.assertFalse(any(v.startswith("(見出しなし") for v in values))
+
+    def test_unclosed_quote_is_reported(self):
+        perf = self.root / "unclosed"
         perf.mkdir()
-        for bad in ("", " EPOCH "):
-            csv_file(perf / "cli_jvm.csv", ["epoch", bad], [1793846288, 3])
-            with self.subTest(header=bad), self.assertRaisesRegex(AssertionError, "cli_jvm.csv"):
-                report.run_report("-InputPath", perf, "-OutputPath", self.root / "invalid.xlsx")
+        with (perf / "cli_jvm.csv").open("w", encoding="utf-8", newline="") as out:
+            out.write("epoch,thread_count,note\n1793846288,3,ok\n1793846298,4,\"cut\n1793846308,5,ok\n")
+        path = self.root / "unclosed.xlsx"
+        out = report.run_report("-InputPath", perf, "-OutputPath", path, "-NoItemGuide")
+        self.assertIn("3 行目から引用符", out)
+
+    def test_standard_collector_output_has_no_raw_columns(self):
+        # Columns that perf-metrics.sh writes are either shown by a definition or intentionally omitted.
+        fixture = report.SCRIPT.parents[1] / "test/fixtures/perf_sample"
+        path = self.root / "standard.xlsx"
+        report.run_report("-InputPath", fixture, "-OutputPath", path, "-NoItemGuide")
+        for name, sheet in report.read_sheets(path).items():
+            with self.subTest(sheet=name):
+                self.assertNotIn("CSV 原文", sheet.values())
+
+    def test_unknown_column_in_pivot_is_shown(self):
+        perf = self.root / "pivot-extra"
+        perf.mkdir()
+        csv_file(perf / "os_jboss_threads.csv",
+                 ["timestamp", "epoch", "pid", "group", "threads", "running", "cpu_pct", "custom_metric"],
+                 ["2026-11-05 00:00:00", 1793846288, 42, "all", 10, 1, 50, "c-all"],
+                 ["2026-11-05 00:00:00", 1793846288, 42, "gc", 2, 0, 5, "c-gc"])
+        path = self.root / "pivot-extra.xlsx"
+        report.run_report("-InputPath", perf, "-OutputPath", path, "-NoItemGuide")
+        values = [v for sheet in report.read_sheets(path).values() for v in sheet.values()]
+        self.assertIn("all.custom_metric", values)
+        self.assertIn("c-gc", values)
+        self.assertNotIn("all.pid", values)
 
     def test_wide_header_and_missing_pivot_key(self):
         perf = self.root / "wide"
