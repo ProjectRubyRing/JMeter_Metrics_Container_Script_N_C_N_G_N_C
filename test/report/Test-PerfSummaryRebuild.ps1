@@ -111,7 +111,7 @@ try {
     Write-Host '== 1. digest JSON round-trip (single-element arrays stay arrays)'
     $who = [pscustomobject]@{
         Comp = 'front'; CompLabel = 'FRONT'; Svc = 'sf-api'; SvcLabel = 'sf-api-svc'; LogId = 'taskfront01'
-        From = ''; Start = [datetime]::new(2026, 10, 24, 23, 11, 45); StartSrc = 'cpu_sched.csv'; Stamp = '20261024_231145'
+        From = ''; Start = [datetime]::new(2026, 10, 24, 23, 11, 45); End = [datetime]::new(2026, 10, 24, 23, 14, 15); StartSrc = 'cpu_sched.csv'; Stamp = '20261024_231145-20261024_231415'
         Input = 'in'; Label = 'L'; FileName = 'perf_report_x.xlsx'; Key = 'front|sf-api|taskfront01'
     }
     $metrics = @{ cpu = 1.25; f3 = 2.0; f2 = 0.0; f1 = 1.0 }
@@ -141,7 +141,7 @@ try {
     Ok ($null -ne $back -and $back.V -is [hashtable] -and $back.V.ContainsKey('cpu') -and [Math]::Abs([double]$back.V['cpu'] - 1.25) -lt 0.000001 -and [double]$back.V['f3'] -eq 2) 'metrics hashtable round-trips (cpu, f3)'
     Ok ($back.T -is [hashtable] -and $back.T['cpuv'] -eq 'ok' -and $back.T['dsv'] -eq 'pool-a') 'eval hashtable round-trips'
     Ok ($back.Find.Count -eq 2 -and [int]$back.Find[0][0] -eq 3 -and [string]$back.Find[0][1] -eq 'cat-a' -and [string]$back.Find[1][2] -eq 'message two') 'two findings stay rows, not a flat list'
-    Ok ($back.Who.LogId -eq 'taskfront01' -and $back.Who.Key -eq 'front|sf-api|taskfront01' -and $back.Who.Start -eq $who.Start) 'who identity and start time round-trip'
+    Ok ($back.Who.LogId -eq 'taskfront01' -and $back.Who.Key -eq 'front|sf-api|taskfront01' -and $back.Who.Start -eq $who.Start -and $back.Who.End -eq $who.End -and $back.Who.Stamp -eq $who.Stamp) 'who identity, start/end times, and stamp round-trip'
     $pools = $back.Ana.Db.Pools
     Ok ($pools -is [System.Array] -and $pools.Count -eq 1 -and $pools[0].Name -eq 'AppDS' -and [double]$pools[0].CurMax -eq 20) 'one DB pool stays a 1-element array'
     $unused = $back.Ana.Db.Unused
@@ -226,11 +226,11 @@ try {
     if ($frontBook.Count -eq 1) { $real = Read-TaskDigest $frontBook[0].FullName }
     $realOk = $false
     if ($null -ne $real) {
-        $realOk = ($real.Who.LogId -eq 'taskfront01' -and $real.V -is [hashtable] -and $real.V.ContainsKey('f3') -and $null -ne $real.Ana -and $null -ne $real.Ana.Heap -and $null -ne $real.Ana.Cpu)
+        $realOk = ($real.Who.LogId -eq 'taskfront01' -and $null -ne $real.Who.Start -and $null -ne $real.Who.End -and $real.Who.Stamp -eq '20261024_231145-20261024_231415' -and $real.V -is [hashtable] -and $real.V.ContainsKey('f3') -and $null -ne $real.Ana -and $null -ne $real.Ana.Heap -and $null -ne $real.Ana.Cpu)
         if ($null -ne $real.Ana.Cpu.Wait -and $real.Ana.Cpu.Wait -is [string]) { $realOk = $false }
         if ($null -ne $real.Ana.Db -and $null -ne $real.Ana.Db.Pools -and $real.Ana.Db.Pools -isnot [System.Array]) { $realOk = $false }
     }
-    Ok $realOk 'digest read back from a real workbook keeps metrics, heap, cpu, and array shapes'
+    Ok $realOk 'digest read back from a real workbook keeps start/end, metrics, heap, cpu, and array shapes'
 
     Write-Host '== 4. -SummaryFrom classifies the directory and rebuilds from the chosen reports'
     $mix = Join-Path $work 'mix'
@@ -263,7 +263,7 @@ try {
         $blob = Sheet-Blob $after[0].FullName
     }
     $made = U 0x518D, 0x4F5C, 0x6210
-    Ok ($all.Code -eq 0 -and $after.Count -eq 1 -and $xmlRe -and $blob.Contains('taskfront01') -and $blob.Contains('taskback01') -and $blob.Contains('sub/kept-back.xlsx') -and $blob.Contains($made)) ('SummaryAll writes one new summary over both reports (' + $(if ($after.Count -eq 1) { $after[0].Name } else { 'none' }) + ')')
+    Ok ($all.Code -eq 0 -and $after.Count -eq 1 -and $after[0].Name -eq 'perf_summary_20261024_231145-20261024_231415.xlsx' -and $xmlRe -and $blob.Contains('taskfront01') -and $blob.Contains('taskback01') -and $blob.Contains('sub/kept-back.xlsx') -and $blob.Contains($made)) ('SummaryAll writes one new summary over both reports (' + $(if ($after.Count -eq 1) { $after[0].Name } else { 'none' }) + ')')
     Ok ($before.Count -eq 1 -and (Test-Path -LiteralPath $before[0])) 'the summary workbook that was already in the folder is left in place'
 
     $onlyFront = Join-Path $work 'onlyfront'

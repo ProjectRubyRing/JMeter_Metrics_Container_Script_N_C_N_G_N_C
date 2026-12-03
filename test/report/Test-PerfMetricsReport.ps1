@@ -1,11 +1,11 @@
-﻿<#
+<#
 .SYNOPSIS
     Regression test for report/New-PerfMetricsReport.ps1 (Windows PowerShell 5.1 / PowerShell 7).
 
 .DESCRIPTION
     Runs the report against test/fixtures/perf_sample in several shapes and checks the results:
       1. a perf/ directory                      -> file name has the container / service names and
-                                                   the start time (first row of cpu_sched.csv)
+                                                   the time range (first row - last row of cpu_sched.csv)
       2. a parent directory with front/back, a duplicate mid/current copy and a pack .tar
                                                 -> two workbooks, the duplicate is skipped, the .tar
                                                    next to perf/ is not extracted again
@@ -66,8 +66,9 @@ $FRONT = -join [char[]](0x30D5, 0x30ED, 0x30F3, 0x30C8, 0x30B3, 0x30F3, 0x30C6, 
 $BACK = -join [char[]](0x30D0, 0x30C3, 0x30AF, 0x30B3, 0x30F3, 0x30C6, 0x30CA)           # back container
 $SVC = -join [char[]](0x30B5, 0x30FC, 0x30D3, 0x30B9)                                     # service
 $LOGID = '20261024141140-6jlezcax'
-$STAMP = '20261024_231145'          # first data row of the fixture's cpu_sched.csv (2026-10-24 23:11:45)
+$STAMP = '20261024_231145-20261024_231415'  # first - last data row of the fixture's cpu_sched.csv (2026-10-24 23:11:45 - 23:14:15)
 $T0 = [DateTime]::new(2026, 10, 24, 23, 11, 45)
+$T1 = [DateTime]::new(2026, 10, 24, 23, 14, 15)
 $Inv = [Globalization.CultureInfo]::InvariantCulture
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $SIX = @('perf_meta.csv', 'jvm_jstat_gc.csv', 'cpu_sched.csv', 'collector.log', 'cli_jvm.csv', 'cli_datasource.csv')
@@ -187,7 +188,7 @@ function New-TaskZip([string]$destDir, [string]$comp, [string]$svc, [string]$id,
 }
 # (the service parameter must not be called $svc: PowerShell variable names ignore case and $SVC is taken)
 function Report-Name([string]$cont, [string]$service, [int]$sec, [string]$id) {
-    return 'perf_report_' + $cont + '_' + $service + $SVC + '_' + $T0.AddSeconds($sec).ToString('yyyyMMdd_HHmmss', $Inv) + '_' + $id + '.xlsx'
+    return 'perf_report_' + $cont + '_' + $service + $SVC + '_' + $T0.AddSeconds($sec).ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $T1.AddSeconds($sec).ToString('yyyyMMdd_HHmmss', $Inv) + '_' + $id + '.xlsx'
 }
 # task workbooks (the comparison summary perf_summary_*.xlsx is checked separately in 12., the item guide perf_item_guide_*.xlsx in 13.)
 function Xlsx-Names([string]$dir) { return @(Get-ChildItem -LiteralPath $dir -Filter '*.xlsx' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'perf_summary_*' -and $_.Name -notlike 'perf_item_guide_*' } | ForEach-Object { $_.Name } | Sort-Object) }
@@ -470,8 +471,8 @@ try {
     Ok ($r.Out.Contains('front_perf_all.zip > front_logs_sf-api_mid_0f2304907bc3421c9f3caf8fa55ac9a1_perf.zip > front/logs/sf-api/mid/0f2304907bc3421c9f3caf8fa55ac9a1/perf')) 'input shown as outer zip > inner zip > perf/'
     $sixBook = Join-Path $o6a (Report-Name $FRONT 'inter-api' -3600 '2b2304907bc3421c9f3caf8fa55ac9c1')
     $created.Add($sixBook)
-    $sum6a = Join-Path $o6a ('perf_summary_' + $FRONT + '_' + $T0.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')
-    Ok (Test-Path -LiteralPath $sum6a) ('7 task workbooks -> comparison summary ' + [IO.Path]::GetFileName($sum6a) + ' (container + latest start)')
+    $sum6a = Join-Path $o6a ('perf_summary_' + $FRONT + '_' + $T0.AddSeconds(-2 * $D).ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $T1.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')
+    Ok (Test-Path -LiteralPath $sum6a) ('7 task workbooks -> comparison summary ' + [IO.Path]::GetFileName($sum6a) + ' (container + earliest start - latest end)')
 
     $o6b = Join-Path $work 'out6b'
     $r = Invoke-Report @((Join-Path $day 'front_perf_all.zip'), '-OutputPath', $o6b, '-LatestPerService', '2')
@@ -487,10 +488,10 @@ try {
     $sfFront = @($files | Where-Object { $_ -like ('perf_report_' + $FRONT + '_sf-api*') })
     Ok ($r.Code -eq 0 -and $files.Count -eq 5) ('work-date directory (front + back zips), -LatestPerService 1 -> 5 workbooks (' + $files.Count + ')')
     Ok (@($expect | Where-Object { $files -notcontains $_ }).Count -eq 0) 'latest per container and service (front intra-web / inter-api, back sf-api / intra-api)'
-    Ok ($sfFront.Count -eq 1 -and $sfFront[0] -match '_20261024_231145_0f2304907bc3421c9f3caf8fa55ac9a[34]\.xlsx$') ('front sf-api: one of the two latest (' + ($sfFront -join ', ') + ')')
+    Ok ($sfFront.Count -eq 1 -and $sfFront[0] -match '_20261024_231145-20261024_231415_0f2304907bc3421c9f3caf8fa55ac9a[34]\.xlsx$') ('front sf-api: one of the two latest (' + ($sfFront -join ', ') + ')')
     $created.Add((Join-Path $o6c (Report-Name $BACK 'intra-api' 120 '4d2304907bc3421c9f3caf8fa55ac9e1')))
     $sum6c = @(Summary-Names $o6c)
-    Ok ($sum6c.Count -eq 1 -and $sum6c[0] -eq ('perf_summary_' + $T0.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')) ('front + back, -LatestPerService 1 -> one comparison summary without the container in the name (' + ($sum6c -join ', ') + ')')
+    Ok ($sum6c.Count -eq 1 -and $sum6c[0] -eq ('perf_summary_' + $T0.AddSeconds(-3600).ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $T1.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')) ('front + back, -LatestPerService 1 -> one comparison summary without the container in the name (' + ($sum6c -join ', ') + ')')
     if ($sum6c.Count -eq 1) {
         $summaries.Add((Join-Path $o6c $sum6c[0]))
         $c6c = Test-Xlsx (Join-Path $o6c $sum6c[0])
@@ -723,7 +724,7 @@ try {
         Ok ($ax.Contains('>' + $GD_JFRTOP + '<') -and $ax.Contains('>' + $GD_CPUJ + '<') -and $ax.Contains('>perf.version<') -and $ax.Contains('>' + (U 0x5224, 0x5B9A) + ' / result<')) 'section sheet items: (2)JFR top, (4)CPU judgement, the perf_meta.csv keys and the cpu_env.csv values'
     }
     # 7 six-file workbooks with a comparison summary (6.)
-    $g6 = Join-Path $o6a ('perf_item_guide_' + $FRONT + '_' + $T0.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')
+    $g6 = Join-Path $o6a ('perf_item_guide_' + $FRONT + '_' + $T0.AddSeconds(-2 * $D).ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $T1.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')
     Ok ((Guide-Names $o6a).Count -eq 1 -and (Test-Path -LiteralPath $g6)) ('7 task workbooks -> one item guide ' + [IO.Path]::GetFileName($g6) + ' (named like the comparison summary)')
     if (Test-Path -LiteralPath $g6) {
         $guides.Add($g6)
@@ -1038,6 +1039,78 @@ try {
         $xgCmp = Sheet-Xml $xgChk $GD_CMP
         Ok ($xgChk.Problems.Count -eq 0 -and $xgCmp.Contains($CROSS) -and -not $rXc.Out.Contains($GD_MISSMSG)) 'item guide explains ECS service cross-cutting evaluation with zero missing descriptions'
     }
+
+    Write-Host '== 17. cpu_sched.csv last-row -LatestPerService selection, start-end filenames, large tail-seek, single-row'
+    $lrSrc = Join-Path $work 'lr_src'
+    # Task LONG0001: started earlier (2026-10-20 08:00:00), ended LATER (2026-10-24 23:30:00)
+    $longDir = Join-Path $lrSrc 'front\logs\sf-api\mid\LONG0001\perf'
+    Copy-Perf $longDir 'front' 'sf-api' 'LONG0001'
+    foreach ($f in (Get-ChildItem -LiteralPath $longDir)) { if ($SIX -notcontains $f.Name) { Remove-Item -LiteralPath $f.FullName -Recurse -Force } }
+    $lp = Join-Path $longDir 'cpu_sched.csv'
+    $ll = [IO.File]::ReadAllLines($lp, $Utf8NoBom)
+    $ll[1] = [regex]::Replace($ll[1], '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d+),', '2026-10-20 08:00:00,1792450800,')
+    $ll[$ll.Length - 1] = [regex]::Replace($ll[$ll.Length - 1], '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d+),', '2026-10-24 23:30:00,1792852200,')
+    [IO.File]::WriteAllText($lp, (($ll -join "`n") + "`n"), $Utf8NoBom)
+
+    # Task SHORT002: started later (2026-10-23 12:00:00), ended EARLIER (2026-10-23 13:00:00)
+    $shortDir = Join-Path $lrSrc 'front\logs\sf-api\mid\SHORT002\perf'
+    Copy-Perf $shortDir 'front' 'sf-api' 'SHORT002'
+    foreach ($f in (Get-ChildItem -LiteralPath $shortDir)) { if ($SIX -notcontains $f.Name) { Remove-Item -LiteralPath $f.FullName -Recurse -Force } }
+    $sp = Join-Path $shortDir 'cpu_sched.csv'
+    $sl = [IO.File]::ReadAllLines($sp, $Utf8NoBom)
+    $sl[1] = [regex]::Replace($sl[1], '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d+),', '2026-10-23 12:00:00,1792724400,')
+    $sl[$sl.Length - 1] = [regex]::Replace($sl[$sl.Length - 1], '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d+),', '2026-10-23 13:00:00,1792728000,')
+    [IO.File]::WriteAllText($sp, (($sl -join "`n") + "`n"), $Utf8NoBom)
+
+    $oLr1 = Join-Path $work 'out_lr1'
+    $rLr1 = Invoke-Report @($lrSrc, '-OutputPath', $oLr1, '-LatestPerService', '1', '-NoItemGuide')
+    $lr1Files = @(Xlsx-Names $oLr1)
+    $expectLong = 'perf_report_' + $FRONT + '_sf-api' + $SVC + '_20261020_080000-20261024_233000_LONG0001.xlsx'
+    Ok ($rLr1.Code -eq 0 -and $lr1Files.Count -eq 1 -and $lr1Files[0] -eq $expectLong) ('-LatestPerService 1 selects earlier-start/later-end LONG0001 by cpu_sched.csv last row (' + ($lr1Files -join ', ') + ')')
+
+    $oLrAll = Join-Path $work 'out_lr_all'
+    $rLrAll = Invoke-Report @($lrSrc, '-OutputPath', $oLrAll)
+    $lrSums = @(Summary-Names $oLrAll)
+    $lrGuides = @(Guide-Names $oLrAll)
+    $expectLrSum = 'perf_summary_' + $FRONT + '_20261020_080000-20261024_233000.xlsx'
+    $expectLrGuide = 'perf_item_guide_' + $FRONT + '_20261020_080000-20261024_233000.xlsx'
+    Ok ($rLrAll.Code -eq 0 -and $lrSums.Count -eq 1 -and $lrSums[0] -eq $expectLrSum -and $lrGuides.Count -eq 1 -and $lrGuides[0] -eq $expectLrGuide) ('summary & item guide span earliest 1st row to latest last row (' + ($lrSums -join ', ') + ' / ' + ($lrGuides -join ', ') + ')')
+
+    # Large cpu_sched.csv (> 65536 bytes, exercising tail-seek) + trailing blank & broken lines
+    $bigDir = Join-Path $work 'big_csv\front\logs\intra-web\mid\BIG00001\perf'
+    Copy-Perf $bigDir 'front' 'intra-web' 'BIG00001'
+    foreach ($f in (Get-ChildItem -LiteralPath $bigDir)) { if ($SIX -notcontains $f.Name) { Remove-Item -LiteralPath $f.FullName -Recurse -Force } }
+    $bp = Join-Path $bigDir 'cpu_sched.csv'
+    $bl0 = [IO.File]::ReadAllLines($bp, $Utf8NoBom)
+    $bTail = [regex]::Replace($bl0[2], '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d+),', '')
+    $bigLines = New-Object System.Collections.Generic.List[string]
+    $bigLines.Add($bl0[0])
+    $bt0 = [DateTime]::new(2026, 10, 24, 0, 0, 0); $be0 = 1792767600L
+    for ($bi = 0; $bi -lt 1000; $bi++) {
+        $off = $bi * 5
+        $bigLines.Add($bt0.AddSeconds($off).ToString('yyyy-MM-dd HH:mm:ss', $Inv) + ',' + ($be0 + $off) + ',' + $bTail)
+    }
+    $bigLines.Add('')
+    $bigLines.Add('broken_partial_tail')
+    [IO.File]::WriteAllText($bp, (($bigLines.ToArray() -join "`n") + "`n"), $Utf8NoBom)
+    $oBig = Join-Path $work 'out_big'
+    $rBig = Invoke-Report @($bigDir, '-OutputPath', $oBig, '-NoItemGuide')
+    $bigFiles = @(Xlsx-Names $oBig)
+    $expectBig = 'perf_report_' + $FRONT + '_intra-web' + $SVC + '_20261024_000000-20261024_012315_BIG00001.xlsx'
+    Ok ($rBig.Code -eq 0 -and (Get-Item -LiteralPath $bp).Length -gt 65536 -and $bigFiles.Count -eq 1 -and $bigFiles[0] -eq $expectBig) ('large cpu_sched.csv (>64KB) with trailing corrupt line -> ' + ($bigFiles -join ', '))
+
+    # Single-row cpu_sched.csv -> start-start filename
+    $oneDir = Join-Path $work 'one_row\back\logs\intra-api\mid\ONE00001\perf'
+    Copy-Perf $oneDir 'back' 'intra-api' 'ONE00001'
+    foreach ($f in (Get-ChildItem -LiteralPath $oneDir)) { if ($SIX -notcontains $f.Name) { Remove-Item -LiteralPath $f.FullName -Recurse -Force } }
+    $op = Join-Path $oneDir 'cpu_sched.csv'
+    $ol0 = [IO.File]::ReadAllLines($op, $Utf8NoBom)
+    [IO.File]::WriteAllText($op, ($ol0[0] + "`n" + $ol0[1] + "`n"), $Utf8NoBom)
+    $oOne = Join-Path $work 'out_one'
+    $rOne = Invoke-Report @($oneDir, '-OutputPath', $oOne, '-NoItemGuide')
+    $oneFiles = @(Xlsx-Names $oOne)
+    $expectOne = 'perf_report_' + $BACK + '_intra-api' + $SVC + '_20261024_231145-20261024_231145_ONE00001.xlsx'
+    Ok ($rOne.Code -eq 0 -and $oneFiles.Count -eq 1 -and $oneFiles[0] -eq $expectOne) ('single-row cpu_sched.csv -> start-start filename (' + ($oneFiles -join ', ') + ')')
 
     if ($Excel) {
         foreach ($f in $guides) { $e = Test-Excel $f; Ok (-not $e.Repaired -and $e.Sheets -gt 0) ([IO.Path]::GetFileName($f) + ' (item guide) opens without repair') }

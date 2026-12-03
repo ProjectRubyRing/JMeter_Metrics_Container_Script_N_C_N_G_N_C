@@ -10,14 +10,15 @@
     ④ -XX:ActiveProcessorCount の要否 (判定結果と根拠・CPU の待ち・steal)
     の CSV を読み込み、サマリー・グラフ・各データのシートを持つブックを作成します。
 
-    ・出力ファイル名は perf_report_<コンテナ>_<サービス>_<開始日時>_<LOG_ID>.xlsx です。
+    ・出力ファイル名は perf_report_<コンテナ>_<サービス>_<1行目の日時>-<最終行の日時>_<LOG_ID>.xlsx です。
       コンテナ・サービスは、ログの出力先 (/mnt/logs/<front|back>/logs/<サービス>/mid/<LOG_ID>/perf) から
       「フロントコンテナ / バックコンテナ」「intra-webサービス / intra-apiサービス / inter-apiサービス / sf-apiサービス」とします。
-      開始日時は、cpu_sched.csv の最初のデータ行の timestamp (1 列目。コンテナの時刻) を yyyyMMdd_HHmmss にしたものです
-      (cpu_sched.csv が無いときは perf_meta.csv の収集開始時刻 perf.start_time)。
-        例: perf_report_フロントコンテナ_sf-apiサービス_20261106_101530_f2304907bc3421c9f3caf8fa55ac926.xlsx
+      日時は、cpu_sched.csv の最初と最後のデータ行の timestamp (1 列目。コンテナの時刻) をそれぞれ yyyyMMdd_HHmmss にして
+      「-」でつないだものです (cpu_sched.csv が無いときは perf_meta.csv の収集開始時刻 perf.start_time のみ)。
+        例: perf_report_フロントコンテナ_sf-apiサービス_20261106_101530-20261106_113045_f2304907bc3421c9f3caf8fa55ac926.xlsx
     ・タスクのブックを 2 つ以上作成したときは、別のブックとして比較サマリー
-      perf_summary_<コンテナ>_<最も新しい開始日時>.xlsx (フロント・バックの両方のときは perf_summary_<開始日時>.xlsx) も作成します。
+      perf_summary_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx
+      (フロント・バックの両方のときは perf_summary_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx) も作成します。
       作成した全タスクについて、タスクごとに期間全体の値 (CPU・ヒープ・GC・DB 接続プール・スレッド・所見の件数など) を 1 つずつ求め、
       サマリーシートに ECS サービス単位で含まれる全タスク・コンテナの JVM ヒープ・DB 接続プール・CPU を横断確認した評価・問題点・
       改善提案をまとめるほか、ECS サービス (intra-web / intra-api / inter-api / sf-api) 内のタスク間の比較と、サービスごとのタスクの
@@ -26,7 +27,7 @@
       後から再出力できます (タスクのブックは作り直しません)。含めるレポートは画面で選びます (既定は対象のレポートをすべて選択。
       比較サマリー自身・項目説明書・比較用の情報を含まないファイルは選択に出ません)。ディレクトリにレポートを追加して選び直すと、
       範囲を変えて再出力できます。タスクのブックと同時に出す従来の比較サマリーはそのままです。
-    ・あわせて項目説明書 perf_item_guide_<コンテナ>_<最も新しい開始日時>.xlsx を作成します (-NoItemGuide で省略)。
+    ・あわせて項目説明書 perf_item_guide_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx を作成します (-NoItemGuide で省略)。
       その実行で作成したブックに実際に出力したシート・列・グラフ・サマリーのセクション・収集情報の項目だけを、
       一覧で説明します (Meiryo UI、文字は濃いグレー #333333、見出しはミッドナイトネイビー #1A2B4C、警告・注意はバーガンディ #800020)。
     ・フォント Meiryo UI、黒・グレーのモノトーン。グラフは線の種類で系列を区別します。
@@ -58,7 +59,7 @@
     ディレクトリの下の .zip / .tar も展開して perf/ を探します (perf/ と同じ場所にある pack の .tar は、同じ内容のため展開しません)。
 
 .PARAMETER OutputPath
-    出力先のディレクトリ (無ければ作成し、その中に perf_report_<コンテナ>_<サービス>_<開始日時>_<LOG_ID>.xlsx を作成)。
+    出力先のディレクトリ (無ければ作成し、その中に perf_report_<コンテナ>_<サービス>_<1行目の日時>-<最終行の日時>_<LOG_ID>.xlsx を作成)。
     パスが .xlsx で終わるときは、そのファイル名で作成します (perf/ が 1 つのときだけ)。
     省略時はこのスクリプトと同階層の output ディレクトリに作成します。
 
@@ -85,8 +86,9 @@
     1 シートの最大行数 (既定: 200000)。超えた分は CSV を参照してください。
 
 .PARAMETER LatestPerService
-    ECS サービスごと (フロントコンテナ / バックコンテナは別に数える) に、開始日時 (ファイル名の日時) の新しいものから
-    この件数だけブックを作成します。例: 6 → サービスごとに最新の 6 件。0 または省略で、見つかった perf/ をすべて作成します
+    ECS サービスごと (フロントコンテナ / バックコンテナは別に数える) に、最終日時 (cpu_sched.csv の最後のデータ行の
+    timestamp (1 列目)。無ければ perf_meta.csv の開始時刻) の新しいものからこの件数だけブックを作成します。
+    例: 6 → サービスごとに最新の 6 件。0 または省略で、見つかった perf/ をすべて作成します
     (対話モードのレポート出力条件画面では、サービスごとのタスク数が 6 のため既定で 6 件を初期選択します)。
     比較サマリーは、作成したブックのタスク (サービスごとに最新の N 件) を対象にします。
 
@@ -101,7 +103,7 @@
     コマンドライン直接実行時の省略時は出力します (対話モードのレポート出力条件画面では既定で「出力しない」です)。
 
 .PARAMETER NoItemGuide
-    項目説明書 (perf_item_guide_<コンテナ>_<開始日時>.xlsx) を作成しません。
+    項目説明書 (perf_item_guide_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx) を作成しません。
     コマンドライン直接実行時の省略時は作成します (対話モードのレポート出力条件画面では既定で「作成しない」です)。
 
 .PARAMETER ChartTimeUnit
@@ -115,7 +117,7 @@
     (タスクのブックは作りません。-InputPath とは同時に指定できません)。
     含めるレポートは画面で選びます (既定は、比較サマリーに含められるレポートをすべて選択)。
     比較サマリー (perf_summary_*.xlsx)・項目説明書 (perf_item_guide_*.xlsx)・比較用の情報を含まないファイルは選択に出ません。
-    比較サマリーは、このディレクトリに perf_summary_<コンテナ>_<最も新しい開始日時>.xlsx として作成します
+    比較サマリーは、このディレクトリに perf_summary_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx として作成します
     (同名があるときは _2、_3 … を付け、既存のファイルは上書きしません)。
     タスクのブックと同時に比較サマリーを出す従来の動作は変わりません。
 
@@ -2503,35 +2505,94 @@ function ConvertTo-StartTime([string]$s) {
     $sec = 0; if ($m.Groups[6].Success) { $sec = [int]$m.Groups[6].Value }
     try { return [DateTime]::new([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, [int]$m.Groups[4].Value, [int]$m.Groups[5].Value, $sec) } catch { return $null }
 }
-# 開始日時 = cpu_sched.csv の最初のデータ行の timestamp (1 列目。コンテナの時刻のまま)。
-# cpu_sched.csv が無い・日時の行が無いときは perf_meta.csv の収集開始時刻 (perf.start_time)
+# 開始日時・最終日時 = cpu_sched.csv の最初と最後のデータ行の timestamp (1 列目。コンテナの時刻のまま)。
+# cpu_sched.csv が無い・日時の行が無いときは perf_meta.csv の収集開始時刻 (perf.start_time。最終日時は $null)
 function Get-StartTime([string]$dir, $meta) {
     $p = Join-Path $dir 'cpu_sched.csv'
     if (Test-Path -LiteralPath $p) {
-        $sr = New-Object IO.StreamReader($p, $Utf8, $true)
+        $fs = [IO.File]::OpenRead($p)
         try {
-            $hl = $sr.ReadLine()
-            if ($null -ne $hl) {
-                $ti = [Array]::IndexOf([string[]](Split-Csv $hl), 'timestamp'); if ($ti -lt 0) { $ti = 0 }
-                for ($n = 0; $n -lt 100; $n++) {
-                    $l = $sr.ReadLine(); if ($null -eq $l) { break }
-                    $fs = Split-Csv $l
-                    if ($fs.Length -le $ti) { continue }
-                    $tm = ConvertTo-StartTime $fs[$ti]
-                    if ($null -ne $tm) { return [pscustomobject]@{ Time = $tm; Text = $fs[$ti]; Src = 'cpu_sched.csv' } }
+            $len = $fs.Length
+            if ($len -gt 0) {
+                $ti = 0
+                $firstTm = $null; $firstTxt = ''
+                $lastTm = $null; $lastTxt = ''
+                $sr = New-Object IO.StreamReader($fs, $Utf8, $true, 4096, $true)
+                try {
+                    $hl = $sr.ReadLine()
+                    if ($null -ne $hl) {
+                        $hdr = Split-Csv $hl
+                        $ti = -1
+                        for ($hi = 0; $hi -lt $hdr.Length; $hi++) {
+                            if ($hdr[$hi].Trim() -eq 'timestamp') { $ti = $hi; break }
+                        }
+                        if ($ti -lt 0) { $ti = 0 }
+                        if ($len -le 65536) {
+                            while ($null -ne ($l = $sr.ReadLine())) {
+                                if ([string]::IsNullOrWhiteSpace($l)) { continue }
+                                $cols = Split-Csv $l
+                                if ($cols.Length -le $ti) { continue }
+                                $tm = ConvertTo-StartTime $cols[$ti]
+                                if ($null -ne $tm) {
+                                    if ($null -eq $firstTm) { $firstTm = $tm; $firstTxt = $cols[$ti] }
+                                    $lastTm = $tm; $lastTxt = $cols[$ti]
+                                }
+                            }
+                        } else {
+                            while ($null -ne ($l = $sr.ReadLine())) {
+                                if ([string]::IsNullOrWhiteSpace($l)) { continue }
+                                $cols = Split-Csv $l
+                                if ($cols.Length -le $ti) { continue }
+                                $tm = ConvertTo-StartTime $cols[$ti]
+                                if ($null -ne $tm) {
+                                    $firstTm = $tm; $firstTxt = $cols[$ti]
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } finally { $sr.Dispose() }
+
+                if ($null -ne $firstTm -and $len -gt 65536) {
+                    $chunk = 65536L
+                    while ($null -eq $lastTm) {
+                        $pos = $(if ($chunk -ge $len) { 0L } else { $len - $chunk })
+                        [void]$fs.Seek($pos, [IO.SeekOrigin]::Begin)
+                        $srTail = New-Object IO.StreamReader($fs, $Utf8, ($pos -eq 0L), 4096, $true)
+                        try {
+                            $tailLines = New-Object System.Collections.Generic.List[string]
+                            [void]$srTail.ReadLine()
+                            while ($null -ne ($l = $srTail.ReadLine())) {
+                                if (-not [string]::IsNullOrWhiteSpace($l)) { $tailLines.Add($l) }
+                            }
+                            for ($k = $tailLines.Count - 1; $k -ge 0; $k--) {
+                                $cols = Split-Csv $tailLines[$k]
+                                if ($cols.Length -le $ti) { continue }
+                                $tm = ConvertTo-StartTime $cols[$ti]
+                                if ($null -ne $tm) { $lastTm = $tm; $lastTxt = $cols[$ti]; break }
+                            }
+                        } finally { $srTail.Dispose() }
+                        if ($pos -eq 0L) { break }
+                        $chunk = $chunk * 4L
+                    }
+                    if ($null -eq $lastTm) { $lastTm = $firstTm; $lastTxt = $firstTxt }
+                }
+
+                if ($null -ne $firstTm) {
+                    return [pscustomobject]@{ Time = $firstTm; Text = $firstTxt; EndTime = $lastTm; EndText = $lastTxt; Src = 'cpu_sched.csv' }
                 }
             }
-        } finally { $sr.Dispose() }
+        } finally { $fs.Dispose() }
     }
     $v = [string]$meta['perf.start_time']
     $tm = ConvertTo-StartTime $v
-    if ($null -ne $tm) { return [pscustomobject]@{ Time = $tm; Text = $v; Src = 'perf_meta.csv の perf.start_time' } }
-    return [pscustomobject]@{ Time = $null; Text = ''; Src = '' }
+    if ($null -ne $tm) { return [pscustomobject]@{ Time = $tm; Text = $v; EndTime = $null; EndText = ''; Src = 'perf_meta.csv の perf.start_time' } }
+    return [pscustomobject]@{ Time = $null; Text = ''; EndTime = $null; EndText = ''; Src = '' }
 }
 # ログの出力先 /mnt/logs/<front|back>/logs/<サービス>/mid/<LOG_ID>/perf から、コンテナ・サービスの名前を決める
 #   front → フロントコンテナ、back → バックコンテナ
 #   intra-web / intra-api / inter-api / sf-api → intra-webサービス / intra-apiサービス / inter-apiサービス / sf-apiサービス
-# ファイル名: perf_report_<コンテナ>_<サービス>_<開始日時 yyyyMMdd_HHmmss>_<LOG_ID>.xlsx
+# ファイル名: perf_report_<コンテナ>_<サービス>_<1行目の日時 yyyyMMdd_HHmmss>-<最終行の日時 yyyyMMdd_HHmmss>_<LOG_ID>.xlsx
 # ECS サービスの名前をそろえる (interapi・sf_api・SF-API → inter-api・sf-api)
 function Normalize-Svc([string]$svc) {
     $s = $svc.Trim().ToLowerInvariant().Replace('_', '-')
@@ -2560,13 +2621,22 @@ function Get-WhoFromData($meta, [string]$dirHint, [string]$fallbackLogId, $st, [
     $sl = $(if ($s -ne '') { $s + 'サービス' } else { '' })
     $lid = [string]$meta['container.log_id']
     if ($lid -eq '') { $lid = $fallbackLogId }
-    $stamp = $(if ($null -ne $st -and $null -ne $st.Time) { $st.Time.ToString('yyyyMMdd_HHmmss', $Inv) } else { '' })
+    $startTm = $(if ($null -ne $st) { $st.Time } else { $null })
+    $endTm = $(if ($null -ne $st -and $st.PSObject.Properties['EndTime']) { $st.EndTime } else { $null })
+    $stamp = ''
+    if ($null -ne $startTm -and $null -ne $endTm) {
+        $stamp = $startTm.ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $endTm.ToString('yyyyMMdd_HHmmss', $Inv)
+    } elseif ($null -ne $startTm) {
+        $stamp = $startTm.ToString('yyyyMMdd_HHmmss', $Inv)
+    } elseif ($null -ne $endTm) {
+        $stamp = $endTm.ToString('yyyyMMdd_HHmmss', $Inv)
+    }
     $bad = '[' + [regex]::Escape(-join [IO.Path]::GetInvalidFileNameChars()) + ']'
     $parts = @('perf_report')
     foreach ($x in @($cl, $sl, $stamp, $lid)) { if ($x -ne '') { $parts += [regex]::Replace($x, $bad, '_') } }
     return [pscustomobject]@{
         Comp = $c; CompLabel = $cl; Svc = $s; SvcLabel = $sl; LogId = $lid; From = $src
-        Start = $(if ($null -ne $st) { $st.Time } else { $null }); StartSrc = $(if ($null -ne $st) { $st.Src } else { '' }); Stamp = $stamp; Input = $(if ($label -ne '') { $label } else { $dirHint })
+        Start = $startTm; End = $endTm; StartSrc = $(if ($null -ne $st) { $st.Src } else { '' }); Stamp = $stamp; Input = $(if ($label -ne '') { $label } else { $dirHint })
         Label = ((@($cl, $sl) | Where-Object { $_ -ne '' }) -join ' / ')
         FileName = ($parts -join '_') + '.xlsx'
         Key = ($c + '|' + $s + '|' + $lid)
@@ -6204,16 +6274,37 @@ function Hi-Lo($pairs) {
     $j = { param($l) $s = (@($l | Select-Object -First 3) -join '・'); if ($l.Count -gt 3) { $s += ' ほか ' + ($l.Count - 3) + ' 個' }; return $s }
     return [pscustomobject]@{ Hi = (& $j $hn); Lo = (& $j $ln); Max = $mx; Min = $mn; Same = ([Math]::Abs($mx - $mn) -le $eps) }
 }
-# 比較サマリーのファイル名: perf_summary_<コンテナ (1 種類のとき)>_<最も新しい開始日時>.xlsx
+# 比較サマリーのファイル名: perf_summary_<コンテナ (1 種類のとき)>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx
 # prefix = perf_summary (比較サマリー) / perf_item_guide (項目説明書)
 function Get-CmpFileName($digests, [string]$prefix = 'perf_summary') {
     $comps = @($digests | ForEach-Object { $_.Who.CompLabel } | Select-Object -Unique)
+    $earliest = $null
     $latest = $null
-    foreach ($d in $digests) { if ($null -ne $d.Who.Start -and ($null -eq $latest -or $d.Who.Start -gt $latest)) { $latest = $d.Who.Start } }
-    if ($null -eq $latest) { $latest = Get-Date }
+    $hasEnd = $false
+    foreach ($d in $digests) {
+        $s = $d.Who.Start
+        $e = $(if ($d.Who.PSObject.Properties['End']) { $d.Who.End } else { $null })
+        if ($null -ne $s -and ($null -eq $earliest -or $s -lt $earliest)) { $earliest = $s }
+        if ($null -ne $e) {
+            $hasEnd = $true
+            if ($null -eq $latest -or $e -gt $latest) { $latest = $e }
+        } elseif ($null -ne $s -and ($null -eq $latest -or $s -gt $latest)) {
+            $latest = $s
+        }
+    }
+    $stamp = ''
+    if ($null -ne $earliest -and $null -ne $latest -and $hasEnd) {
+        $stamp = $earliest.ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $latest.ToString('yyyyMMdd_HHmmss', $Inv)
+    } elseif ($null -ne $latest) {
+        $stamp = $latest.ToString('yyyyMMdd_HHmmss', $Inv)
+    } elseif ($null -ne $earliest) {
+        $stamp = $earliest.ToString('yyyyMMdd_HHmmss', $Inv)
+    } else {
+        $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss', $Inv)
+    }
     $parts = @($prefix)
     if ($comps.Count -eq 1 -and $comps[0] -ne '') { $parts += $comps[0] }
-    $parts += $latest.ToString('yyyyMMdd_HHmmss', $Inv)
+    $parts += $stamp
     $bad = '[' + [regex]::Escape(-join [IO.Path]::GetInvalidFileNameChars()) + ']'
     return [regex]::Replace(($parts -join '_'), $bad, '_') + '.xlsx'
 }
@@ -7155,7 +7246,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     } else {
         $note = 'このとき作成したタスクごとのブック (' + $allT.Count + ' 個) が対象です'
         if ($SvcSel.Count -gt 0) { $note += ' (-Service ' + ($SvcSel -join ',') + ': 指定した ECS サービスのタスクだけ)' }
-        if ($LatestPerService -gt 0) { $note += ' (-LatestPerService ' + $LatestPerService + ': サービスごとに開始の新しいものから ' + $LatestPerService + ' 個)' }
+        if ($LatestPerService -gt 0) { $note += ' (-LatestPerService ' + $LatestPerService + ': サービスごとに最終日時 (cpu_sched.csv 最終行) の新しいものから ' + $LatestPerService + ' 個)' }
         $note += '。タスクごとに期間全体の値を 1 つずつ求め (求め方は「凡例」の指標の一覧)、フロントコンテナとバックコンテナは別々に比べます。'
     }
     if ($missing.Count -gt 0) { $note += 'ブックを作れなかった ' + $missing.Count + ' 個 (' + ($missing -join '・') + ') は含みません。' }
@@ -7318,7 +7409,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     $madeTxt = $(if ($sourceNote -ne '') {
             '・このブックは、出力済みのタスクごとのブック (' + $allT.Count + ' 個) から後で再作成した比較サマリーです。タスクごとに期間全体の値を 1 つずつ求めて (下の「指標の一覧」の求め方)、ECS サービス内のタスク間と、ECS サービス間で比べたものです。ディレクトリにレポートを追加し、含めるファイルを選び直すと、範囲を変えて再出力できます。'
         } else {
-            '・このブックは、New-PerfMetricsReport.ps1 で同時に作成したタスクごとのブック (' + $allT.Count + ' 個) から、タスクごとに期間全体の値を 1 つずつ求めて (下の「指標の一覧」の求め方)、ECS サービス内のタスク間と、ECS サービス間で比べたものです。-LatestPerService を指定したときは、作成したブック (サービスごとに開始の新しいもの) だけが対象です。'
+            '・このブックは、New-PerfMetricsReport.ps1 で同時に作成したタスクごとのブック (' + $allT.Count + ' 個) から、タスクごとに期間全体の値を 1 つずつ求めて (下の「指標の一覧」の求め方)、ECS サービス内のタスク間と、ECS サービス間で比べたものです。-LatestPerService を指定したときは、作成したブック (サービスごとに最終日時の新しいもの) だけが対象です。'
         })
     foreach ($p in @(
             $madeTxt,
@@ -7367,7 +7458,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
 }
 
 #------------------------------------------------------------------------------
-# 項目説明書 (別ブック perf_item_guide_<コンテナ>_<最も新しい開始日時>.xlsx)
+# 項目説明書 (別ブック perf_item_guide_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx)
 #  その実行で作成したブックに実際に出力したシート・列・グラフ・セクションだけを、一覧で説明する。
 #  Build-Report がブックごとに出力した項目を集め (Get-GuideManifest)、全ブックを作った後に Write-GuideBook が 1 つのブックにまとめる。
 #  書式: Meiryo UI。文字は濃いグレー #333333、見出し・表の見出しはミッドナイトネイビー #1A2B4C、警告・注意はバーガンディ #800020、
@@ -9081,9 +9172,19 @@ function Write-GuideBook($gwMans, $gwCmp, [string]$gwPath) {
 #------------------------------------------------------------------------------
 function Start-Key($x) { if ($null -ne $x.Who.Start) { return $x.Who.Start }; return [DateTime]::MinValue }
 function Start-Text($x) { if ($null -ne $x.Who.Start) { return $x.Who.Start.ToString('yyyy/MM/dd HH:mm:ss', $Inv) }; return '日時不明' }
+function Latest-Key($x) {
+    if ($null -ne $x.Who -and $x.Who.PSObject.Properties['End'] -and $null -ne $x.Who.End) { return $x.Who.End }
+    if ($null -ne $x.Who -and $null -ne $x.Who.Start) { return $x.Who.Start }
+    return [DateTime]::MinValue
+}
+function Latest-Text($x) {
+    $t = $(if ($null -ne $x.Who -and $x.Who.PSObject.Properties['End'] -and $null -ne $x.Who.End) { $x.Who.End } elseif ($null -ne $x.Who) { $x.Who.Start } else { $null })
+    if ($null -ne $t) { return $t.ToString('yyyy/MM/dd HH:mm:ss', $Inv) }
+    return '日時不明'
+}
 function Comp-Rank([string]$c) { if ($c -eq 'front') { return 0 }; if ($c -eq 'back') { return 1 }; return 2 }
-# コンテナ (フロント / バック)・ECS サービスの組み合わせごとに、開始日時の新しいものから n 件 (0 = すべて) を選び、
-# 作成する順 (フロント → バック、サービス名、開始日時の古い順) に並べて返す。開始日時が分からないものは最も古い扱い
+# コンテナ (フロント / バック)・ECS サービスの組み合わせごとに、最終日時 (cpu_sched.csv 最終行の timestamp。無ければ perf_meta.csv の開始時刻) の新しいものから n 件 (0 = すべて) を選び、
+# 作成する順 (フロント → バック、サービス名、最終日時の古い順) に並べて返す。日時が分からないものは最も古い扱い
 function Select-Latest($all, [int]$n) {
     $groups = [ordered]@{}
     foreach ($x in $all) {
@@ -9092,17 +9193,17 @@ function Select-Latest($all, [int]$n) {
         $groups[$gk].Add($x)
     }
     $sel = New-Object System.Collections.Generic.List[object]
-    if ($n -gt 0) { Write-Info ("ECS サービスごと (フロント / バックは別) に、開始日時の新しいものから {0} 件ずつ作成します (-LatestPerService {0})" -f $n) }
+    if ($n -gt 0) { Write-Info ("ECS サービスごと (フロント / バックは別) に、最終日時 (cpu_sched.csv 最終行) の新しいものから {0} 件ずつ作成します (-LatestPerService {0})" -f $n) }
     foreach ($gk in $groups.Keys) {
-        $g = @($groups[$gk] | Sort-Object -Property @{ Expression = { Start-Key $_ }; Descending = $true }, @{ Expression = { $_.Label }; Descending = $true })
+        $g = @($groups[$gk] | Sort-Object -Property @{ Expression = { Latest-Key $_ }; Descending = $true }, @{ Expression = { Start-Key $_ }; Descending = $true }, @{ Expression = { $_.Label }; Descending = $true })
         $take = $g.Count; if ($n -gt 0 -and $n -lt $take) { $take = $n }
         for ($i = 0; $i -lt $take; $i++) { $sel.Add($g[$i]) }
         if ($n -gt 0) {
             $gl = $g[0].Who.Label; if ($gl -eq '') { $gl = '(コンテナ・サービス不明)' }
-            Write-Info ("  {0}: {1} 件中 {2} 件 ({3} ～ {4}){5}" -f $gl, $g.Count, $take, (Start-Text $g[$take - 1]), (Start-Text $g[0]), $(if ($take -lt $g.Count) { '。古い ' + ($g.Count - $take) + ' 件は作成しません' } else { '' }))
+            Write-Info ("  {0}: {1} 件中 {2} 件 ({3} ～ {4}){5}" -f $gl, $g.Count, $take, (Latest-Text $g[$take - 1]), (Latest-Text $g[0]), $(if ($take -lt $g.Count) { '。古い ' + ($g.Count - $take) + ' 件は作成しません' } else { '' }))
         }
     }
-    return , @($sel | Sort-Object -Property @{ Expression = { Comp-Rank $_.Who.Comp } }, @{ Expression = { $_.Who.Comp } }, @{ Expression = { $_.Who.Svc } }, @{ Expression = { Start-Key $_ } }, @{ Expression = { $_.Label } })
+    return , @($sel | Sort-Object -Property @{ Expression = { Comp-Rank $_.Who.Comp } }, @{ Expression = { $_.Who.Comp } }, @{ Expression = { $_.Who.Svc } }, @{ Expression = { Latest-Key $_ } }, @{ Expression = { Start-Key $_ } }, @{ Expression = { $_.Label } })
 }
 
 #------------------------------------------------------------------------------
@@ -9170,11 +9271,14 @@ function Get-CsvTimeRangeFromStream([IO.Stream]$stream, [double]$recOffset) {
                 }
             } else {
                 $tail.Enqueue($line)
-                if ($tail.Count -gt 5) { [void]$tail.Dequeue() }
+                if ($tail.Count -gt 20) { [void]$tail.Dequeue() }
             }
         }
         if ($null -eq $firstEp) { return $null }
         $lastEp = $firstEp
+        $lastTs = $firstTs
+        $foundLastEp = $false
+        $foundLastTs = $false
         $tailArr = $tail.ToArray()
         for ($k = $tailArr.Length - 1; $k -ge 0; $k--) {
             $f = Split-Csv $tailArr[$k]
@@ -9182,10 +9286,12 @@ function Get-CsvTimeRangeFromStream([IO.Stream]$stream, [double]$recOffset) {
             $e = $null
             if ($ei -ge 0) { $e = $PerfRpt::D($f[$ei]) }
             if ($null -eq $e -and $ti -ge 0) { $e = $PerfRpt::TimestampEpoch($f[$ti]) }
-            if ($null -ne $e) { $lastEp = [double]$e; break }
+            if (-not $foundLastEp -and $null -ne $e) { $lastEp = [double]$e; $foundLastEp = $true }
+            if (-not $foundLastTs -and $ti -ge 0 -and $null -ne (ConvertTo-StartTime $f[$ti])) { $lastTs = $f[$ti]; $foundLastTs = $true }
+            if ($foundLastEp -and ($ti -lt 0 -or $foundLastTs)) { break }
         }
         return [pscustomobject]@{
-            FirstEp = $firstEp; FirstTs = $firstTs
+            FirstEp = $firstEp; FirstTs = $firstTs; LastTs = $lastTs
             MinEp = [Math]::Min($firstEp, $lastEp); MaxEp = [Math]::Max($firstEp, $lastEp)
         }
     } finally { $sr.Dispose() }
@@ -9212,7 +9318,7 @@ function Inspect-PerfDirEntryMap($fileMap, [string]$dirInZip, [string]$arcLabel,
     }
     $recOffset = Get-RecOffsetFromMeta $meta
 
-    $hasTsData = $false; $minEp = $null; $maxEp = $null; $cpuStart = $null
+    $hasTsData = $false; $minEp = $null; $maxEp = $null; $cpuStart = $null; $cpuEnd = $null
     foreach ($csvName in $InspectTsOrder) {
         if (-not $fileMap.ContainsKey($csvName)) { continue }
         $es = $fileMap[$csvName].Open()
@@ -9220,7 +9326,10 @@ function Inspect-PerfDirEntryMap($fileMap, [string]$dirInZip, [string]$arcLabel,
         if ($null -ne $tr) {
             $hasTsData = $true
             $minEp = $tr.MinEp; $maxEp = $tr.MaxEp
-            if ($csvName -eq 'cpu_sched.csv') { $cpuStart = ConvertTo-StartTime $tr.FirstTs }
+            if ($csvName -eq 'cpu_sched.csv') {
+                $cpuStart = ConvertTo-StartTime $tr.FirstTs
+                $cpuEnd = ConvertTo-StartTime $tr.LastTs
+            }
             break
         }
     }
@@ -9229,12 +9338,12 @@ function Inspect-PerfDirEntryMap($fileMap, [string]$dirInZip, [string]$arcLabel,
     }
 
     $st = $null
-    if ($null -ne $cpuStart) { $st = [pscustomobject]@{ Time = $cpuStart; Text = ''; Src = 'cpu_sched.csv' } }
+    if ($null -ne $cpuStart) { $st = [pscustomobject]@{ Time = $cpuStart; Text = ''; EndTime = $cpuEnd; EndText = ''; Src = 'cpu_sched.csv' } }
     else {
         $mv = [string]$meta['perf.start_time']
         $mt = ConvertTo-StartTime $mv
-        if ($null -ne $mt) { $st = [pscustomobject]@{ Time = $mt; Text = $mv; Src = 'perf_meta.csv の perf.start_time' } }
-        else { $st = [pscustomobject]@{ Time = $null; Text = ''; Src = '' } }
+        if ($null -ne $mt) { $st = [pscustomobject]@{ Time = $mt; Text = $mv; EndTime = $null; EndText = ''; Src = 'perf_meta.csv の perf.start_time' } }
+        else { $st = [pscustomobject]@{ Time = $null; Text = ''; EndTime = $null; EndText = ''; Src = '' } }
     }
     $fallbackLid = ''
     if ($dirInZip -ne '') {
@@ -9481,6 +9590,7 @@ function Inspect-PerfZipFile([string]$zipPath, [string]$inputRoot, [bool]$useRec
         if ($null -ne $tk.MinEp) { $d1 = Epoch-ToDisplayDateTime ([double]$tk.MinEp) $useRecorded ([double]$tk.RecOffset) }
         elseif ($null -ne $tk.Who.Start) { $d1 = $tk.Who.Start }
         if ($null -ne $tk.MaxEp) { $d2 = Epoch-ToDisplayDateTime ([double]$tk.MaxEp) $useRecorded ([double]$tk.RecOffset) }
+        elseif ($tk.Who.PSObject.Properties['End'] -and $null -ne $tk.Who.End) { $d2 = $tk.Who.End }
         elseif ($null -ne $d1) { $d2 = $d1 }
         if ($null -ne $d1 -and ($null -eq $minDt -or $d1 -lt $minDt)) { $minDt = $d1 }
         if ($null -ne $d2 -and ($null -eq $maxDt -or $d2 -gt $maxDt)) { $maxDt = $d2 }
@@ -9584,6 +9694,7 @@ function Get-SelectionAggregate($selectedZips, [bool]$useRecorded = $false) {
         if ($null -ne $tk.MinEp) { $d1 = Epoch-ToDisplayDateTime ([double]$tk.MinEp) $useRecorded ([double]$tk.RecOffset) }
         elseif ($null -ne $tk.Who.Start) { $d1 = $tk.Who.Start }
         if ($null -ne $tk.MaxEp) { $d2 = Epoch-ToDisplayDateTime ([double]$tk.MaxEp) $useRecorded ([double]$tk.RecOffset) }
+        elseif ($tk.Who.PSObject.Properties['End'] -and $null -ne $tk.Who.End) { $d2 = $tk.Who.End }
         elseif ($null -ne $d1) { $d2 = $d1 }
         if ($null -ne $d1 -and ($null -eq $minDt -or $d1 -lt $minDt)) { $minDt = $d1 }
         if ($null -ne $d2 -and ($null -eq $maxDt -or $d2 -gt $maxDt)) { $maxDt = $d2 }
@@ -10163,7 +10274,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
     # --- 2. -LatestPerService ---
     $g2 = New-OptGroup '2. サービスごとの最新取得件数 (-LatestPerService)'
     $l2 = New-Object System.Windows.Forms.Label
-    $l2.Text = 'コンテナ・サービスごとに、開始日時の新しいものから何件のレポートを作成しますか？'
+    $l2.Text = 'コンテナ・サービスごとに、最終日時 (cpu_sched.csv 最終行) の新しいものから何件のレポートを作成しますか？'
     $l2.AutoSize = $true
     [void]$g2.Inner.Controls.Add($l2)
     $fl2 = New-FlowRow
@@ -10767,17 +10878,21 @@ function ConvertTo-FindingList($v) {
     return , $list
 }
 function ConvertTo-WhoNote($v) {
-    $start = $null
-    $st = Get-NodeProp $v 'Start'
-    if ($st -is [datetime]) { $start = $st }
-    elseif ($st -is [string] -and $st -ne '') {
-        $parsed = [datetime]::MinValue
-        if ([datetime]::TryParseExact($st, 'yyyy-MM-ddTHH:mm:ss', $Inv, [Globalization.DateTimeStyles]::None, [ref]$parsed)) { $start = $parsed }
+    $parseDt = {
+        param($raw)
+        if ($raw -is [datetime]) { return $raw }
+        if ($raw -is [string] -and $raw -ne '') {
+            $parsed = [datetime]::MinValue
+            if ([datetime]::TryParseExact($raw, 'yyyy-MM-ddTHH:mm:ss', $Inv, [Globalization.DateTimeStyles]::None, [ref]$parsed)) { return $parsed }
+        }
+        return $null
     }
+    $start = & $parseDt (Get-NodeProp $v 'Start')
+    $end = & $parseDt (Get-NodeProp $v 'End')
     $g = { param($n) $x = Get-NodeProp $v $n; if ($null -eq $x) { return '' }; return [string]$x }
     return [pscustomobject]@{
         Comp = (& $g 'Comp'); CompLabel = (& $g 'CompLabel'); Svc = (& $g 'Svc'); SvcLabel = (& $g 'SvcLabel')
-        LogId = (& $g 'LogId'); From = (& $g 'From'); Start = $start; StartSrc = (& $g 'StartSrc'); Stamp = (& $g 'Stamp')
+        LogId = (& $g 'LogId'); From = (& $g 'From'); Start = $start; End = $end; StartSrc = (& $g 'StartSrc'); Stamp = (& $g 'Stamp')
         Input = (& $g 'Input'); Label = (& $g 'Label'); FileName = (& $g 'FileName'); Key = (& $g 'Key')
     }
 }
@@ -11434,8 +11549,13 @@ try {
         $script:ProgressTaskSpan = $progPlan.TaskSpan
         $script:ProgressTaskLabel = $taskDesc
         Update-ReportProgress $taskStartPct ("レポート出力処理中 ({0}/{1})" -f ($ti + 1), $todo.Count) $taskDesc $true
-        Write-Info ("対象: {0}  (LOG_ID {1}、開始 {2})" -f $(if ($who.Label -ne '') { $who.Label } else { '－' }), $who.LogId, $(if ($null -ne $who.Start) { $who.Start.ToString('yyyy/MM/dd HH:mm:ss', $Inv) + ' ' + $who.StartSrc } else { '不明' }))
-        if ($null -eq $who.Start) { Write-Warning ("開始日時が分からないため、ファイル名に日時を入れません (cpu_sched.csv・perf_meta.csv): {0}" -f $item.Label) }
+        $timeInfo = $(if ($null -ne $who.Start -and $null -ne $who.End) {
+                $who.Start.ToString('yyyy/MM/dd HH:mm:ss', $Inv) + ' ～ ' + $who.End.ToString('yyyy/MM/dd HH:mm:ss', $Inv) + ' ' + $who.StartSrc
+            } elseif ($null -ne $who.Start) {
+                $who.Start.ToString('yyyy/MM/dd HH:mm:ss', $Inv) + ' ' + $who.StartSrc
+            } else { '不明' })
+        Write-Info ("対象: {0}  (LOG_ID {1}、日時 {2})" -f $(if ($who.Label -ne '') { $who.Label } else { '－' }), $who.LogId, $timeInfo)
+        if ($null -eq $who.Start -and $null -eq $who.End) { Write-Warning ("日時が分からないため、ファイル名に日時を入れません (cpu_sched.csv・perf_meta.csv): {0}" -f $item.Label) }
         $prevCreatedCnt = $script:Created.Count
         $taskFailed = $false
         try {
@@ -11470,7 +11590,7 @@ try {
         Update-ReportProgress $progPlan.CmpEnd '比較サマリーの作成を完了しました' '' $false
     }
     # 項目説明書 (別ブック): この実行で作成したブックに実際に出力したシート・列・グラフ・セクションの説明。
-    # 最初に作成したブックと同じフォルダーに、比較サマリーと同じ規則の名前 (perf_item_guide_<コンテナ>_<最も新しい開始日時>.xlsx) で作る
+    # 最初に作成したブックと同じフォルダーに、比較サマリーと同じ規則の名前 (perf_item_guide_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx) で作る
     if (-not $NoItemGuide -and $script:GuideMans.Count -gt 0) {
         Update-ReportProgress $progPlan.GuideStart '項目説明書を作成中' ("ブック {0} 個" -f $script:GuideMans.Count) $true
         $guideBase = Get-CmpFileName $script:Digests 'perf_item_guide'; $fname = $guideBase; $no = 2
