@@ -199,7 +199,11 @@ pack の `.tar` (`mid/<LOG_ID>/perf_<LOG_ID>_<日時>.tar`) は、その perf/ �
 収集ログ・収集情報・凡例の 9 シートを作ります (ほかの CSV があれば、そのシートも作ります)。cpu_env.csv が無いときの ④ の判定は、
 collector.log の RESULT 行から読みます。perf_meta.csv に期待されるデータが無いときは、収集情報シートを非表示にします (3.4.0)。
 
-**CSV の時刻** は数値の `epoch` 列（UNIX 秒）を優先します。`epoch` 列がない、または値が空・不正な行は `timestamp` 列から補完します。`2026-11-05T11:38:08+0900`、`2026-11-05T11:38:08+09:00`、`2026-11-05T02:38:08Z` は同じ時刻として処理され、小数秒にも対応します。補完した時刻は期間絞り込み・グラフ・毎秒の計算に共通で使います。元の CSV ファイルは変更しません。
+**CSV の時刻** は数値の `epoch` 列（UNIX 秒）を優先します。`epoch` 列がない、または値が空・不正な行は `timestamp` 列から補完します。`2026-11-05T11:38:08+0900`、`2026-11-05T11:38:08+09:00`、`2026-11-05T02:38:08Z` は同じ時刻として処理され、小数秒にも対応します。`jfr_gc.csv` は `epoch_ms`（UNIX ミリ秒）だけでも期間を絞り込み、イベントの日時を表示できます。元の CSV ファイルは変更しません。
+
+**CSV の列とレポートの対応**　各ファイルのヘッダから列名を読み取り、前後の空白と大文字・小文字の違いを吸収します。列を並べ替えても、同じ項目が時系列表・グラフ・サマリーに使われます。必要な列がそろった指標を計算し、表示定義のない列はヘッダ名を見出しにして原文を載せます。たとえば `request-count` だけを取得した場合もリクエストの増分を計算でき、エラー率は `error-count` もある場合に出力します。追加列の先頭ゼロや改行は文字列として保持し、項目説明書にも掲載します。
+
+新しく収集する `perf_meta.csv` には `category,key,value` のヘッダが付きます。以前の収集スクリプトがこの順序で書いたヘッダなしのファイルも読み込めます。見出しが空または重複している CSV はファイル名と列番号を示してエラーにします。時系列 CSV で実際のヘッダと値の個数が異なる行は、警告に件数を出して読み飛ばします。
 
 オフセットなしの旧形式 `yyyy-MM-dd HH:mm:ss` / `yyyy-MM-ddTHH:mm:ss` は `perf_meta.csv` の `perf.utc_offset`（未設定なら UTC）で解釈します。日時を解釈できない行は件数付きの警告を出して除外します。表示時刻は従来どおり PC のタイムゾーン、`-UseRecordedTime` 指定時は `perf.utc_offset` に従います。
 
@@ -212,7 +216,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
   | `front` / `back` (`intra-web-front`・`interapi-back` のように末尾が front / back のものも) | `フロントコンテナ` / `バックコンテナ` |
   | `intra-web` / `intra-api` / `inter-api` / `sf-api` (`interapi`・`sfapi`・`sf_api` などの表記ゆれも) | `intra-webサービス` / `intra-apiサービス` / `inter-apiサービス` / `sf-apiサービス` |
 
-- 日時 (`1行目の日時-最終行の日時`): perf/ の **cpu_sched.csv の最初と最後のデータ行の timestamp (1 列目)** をそれぞれ `yyyyMMdd_HHmmss` にして `-` でつないだもの
+- 日時 (`1行目の日時-最終行の日時`): perf/ の **cpu_sched.csv の最初と最後の有効な timestamp** をそれぞれ `yyyyMMdd_HHmmss` にして `-` でつないだもの
   (コンテナで記録した時刻のまま。`2026-11-06 10:15:30` ～ `2026-11-06 11:30:45` → `20261106_101530-20261106_113045`)。cpu_sched.csv が無いときは perf_meta.csv の収集開始時刻のみを使います。
 - LOG_ID: タスク専用ディレクトリの名前 (`LOG_ID_SOURCE=taskid` なら ECS タスク ID)。同じ秒に起動したタスクも別のファイルになります。
 
@@ -222,7 +226,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 |---|---|
 | `-InputPath` | 省略時は対話モード (同階層の `input\` 配下の出力可能な `.zip` を自動認識してダイアログ表示)。指定時は perf/ ディレクトリ、その親 (mid/・logs/ など)、`.tar` / `.tar.gz` / `.zip`、perf/ の zip をまとめた zip、それらを置いたディレクトリ |
 | `-OutputPath` | 出力先ディレクトリ (無ければ作成。省略時は同階層の `output\`)。`.xlsx` で終わるパスならそのファイル名 (perf/ が 1 つのとき) |
-| `-LatestPerService` | ECS サービスごと (フロントコンテナ / バックコンテナは別に数える) に、最終日時 (cpu_sched.csv の最後のデータ行の timestamp (1 列目)。無ければ perf_meta.csv の開始時刻) の新しいものからこの件数だけ作成する (例: `6`・`12`)。CLI 直接実行時の `0` または省略ですべて (対話モードの出力条件画面ではサービスごとのタスク数が 6 のため既定 `6` 件)。比較サマリーも、作成したこの件数のタスクが対象 |
+| `-LatestPerService` | ECS サービスごと (フロントコンテナ / バックコンテナは別に数える) に、最終日時 (cpu_sched.csv の最後の有効な timestamp。無ければ perf_meta.csv の開始時刻) の新しいものからこの件数だけ作成する (例: `6`・`12`)。CLI 直接実行時の `0` または省略ですべて (対話モードの出力条件画面ではサービスごとのタスク数が 6 のため既定 `6` 件)。比較サマリーも、作成したこの件数のタスクが対象 |
 | `-Service` | ブックを作成する ECS サービス (`intra-web` / `intra-api` / `inter-api` / `sf-api`)。カンマ区切りで複数指定できる (例: `-Service intra-api,sf-api`)。指定したサービスの perf/ だけを対象にし、比較サマリー・項目説明書もそのタスクだけ。省略ですべてのサービス。`-LatestPerService` と合わせて指定できる (3.6.0) |
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
@@ -502,6 +506,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\test\report\Test-PerfTimes
 powershell -NoProfile -ExecutionPolicy Bypass -File .\test\report\Test-PerfInteractive.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\test\report\Test-PerfSummaryRebuild.ps1
 python .\test\report\test_report_overview.py powershell.exe
+python .\test\report\test_csv_headers.py powershell.exe
 ```
 
 ## 8. 未検証・制約

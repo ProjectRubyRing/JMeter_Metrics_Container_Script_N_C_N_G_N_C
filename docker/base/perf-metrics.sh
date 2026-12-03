@@ -638,6 +638,7 @@ pm_start_body() {
 
     # 収集条件 (レポートの「収集情報」に出る)
     pm_now
+    pm_csv_init "${PM_OUT}/perf_meta.csv" "category,key,value"
     pm_meta perf version "${PERF_METRICS_VERSION}"
     pm_meta perf start_time "${PM_TS}"
     pm_meta perf start_epoch "${PM_EPOCH}"
