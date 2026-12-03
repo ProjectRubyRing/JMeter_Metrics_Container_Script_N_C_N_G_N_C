@@ -127,7 +127,7 @@ diff --git a/docker/base/perf-metrics.sh b/docker/base/perf-metrics.sh
 new file mode 100755
 --- /dev/null
 +++ b/docker/base/perf-metrics.sh
-@@ -0,0 +1,2944 @@
+@@ -0,0 +1,2968 @@
 +#!/bin/sh
 +# =============================================================================
 +# perf-metrics.sh
@@ -937,7 +937,11 @@ new file mode 100755
 +# 未定義 (undefined) の値は空欄になる (ワイルドカードの read-attribute では要素ごと省かれる)。
 +PM_CLI_AWK='
 +function trim(s) { sub(/^[ \t\r\n]+/, "", s); sub(/[ \t\r\n]+$/, "", s); return s }
-+function csvq(s) { if (s ~ /[",\r\n]/) { gsub(/"/, "\"\"", s); return "\"" s "\"" } return s }
++function csvq(s) {
++  gsub(/[\r\n]+/, " ", s)
++  if (s ~ /[",]/) { gsub(/"/, "\"\"", s); return "\"" s "\"" }
++  return s
++}
 +function norm(v) {
 +  v = trim(v)
 +  if (v == "undefined") return ""
@@ -971,7 +975,7 @@ new file mode 100755
 +    }
 +    exit
 +  }
-+  D = 0; BLK = ""
++  D = 0; BLK = ""; INSEQ = (seq == "" ? 1 : 0)
 +}
 +# ---- 字句解析 ----
 +function lex(line,    i, n, c, s, j, q, bs) {
@@ -1054,6 +1058,7 @@ new file mode 100755
 +  if (t == "{" && D == 3 && FK[2] == "result" && FT[2] == "[" && FK[3] == "#") { if (EOUT == "success" || EOUT == "") emit() }
 +  if (D == 1 && !WILD && ROUT == "success") emit()
 +  D--
++  if (D == 0) BLK = ""
 +  if (D > 0 && (FT[D] == "{" || FT[D] == "(")) ST[D] = 3
 +}
 +function scalar(key, v,    full, p) {
@@ -1070,6 +1075,11 @@ new file mode 100755
 +function tok(t, v,    f) {
 +  if (D == 0) { if (t == "{") push("{", ""); return }
 +  f = FT[D]
++  if (f == "B") {
++    if (t == "{") { push("B", ""); return }
++    if (t == "}") { pop(); return }
++    return
++  }
 +  if (f == "{" || f == "(") {
 +    if (ST[D] == 0) {
 +      if (t == "S" || t == "W") { CK[D] = v; ST[D] = 1; return }
@@ -1078,7 +1088,11 @@ new file mode 100755
 +    }
 +    if (ST[D] == 1) { if (t == "A") { ST[D] = 2; VB = ""; VN = 0 } return }
 +    if (ST[D] == 2) {
-+      if (t == "{" || t == "[" || t == "(") { if (VN == 0) { ST[D] = 3; push(t, CK[D]) } return }
++      if (t == "{" || t == "[" || t == "(") {
++        if (VN == 0) { ST[D] = 3; push(t, CK[D]) }
++        else if (t == "{") { ST[D] = 3; push("B", CK[D]) }
++        return
++      }
 +      if (t == "S" || t == "W") { VB = (VN == 0 ? v : VB " " v); VN++; return }
 +      if (t == ",") { scalar(CK[D], VB); ST[D] = 0; return }
 +      if (t == "}" || t == ")") { scalar(CK[D], VB); pop(); return }
@@ -1099,15 +1113,19 @@ new file mode 100755
 +}
 +# ---- 1 レコード (応答 1 つ、またはワイルドカードの要素 1 つ) を表へ ----
 +function g(tab, ent, k) { return ((tab, ent, k) in V) ? V[tab, ent, k] : "" }
++function gc(tab, ent, k) { return csvq(g(tab, ent, k)) }
 +function jv(b, k) { return ((b, k) in J) ? J[b, k] : "" }
++function jvc(b, k) { return csvq(jv(b, k)) }
 +function cols(tab, ent, list,    n, a, i, s) {
 +  n = split(list, a, ","); s = ""
 +  for (i = 1; i <= n; i++) s = s "," csvq(g(tab, ent, a[i]))
 +  return s
 +}
-+/^PERF_B / { BLK = $2; D = 0; next }
-+/^PERF_F / { FAIL[$2] = 1; NFAIL++; FAILS = FAILS " " $2; next }
-+/^PERF_[SE] / { BLK = ""; D = 0; next }
++/^PERF_S / { k = trim($2); if (seq == "" || k == seq) INSEQ = 1; else INSEQ = 0; BLK = ""; D = 0; next }
++/^PERF_E / { k = trim($2); if (seq == "" || k == seq) INSEQ = 0; BLK = ""; D = 0; next }
++!INSEQ { next }
++/^PERF_B / { BLK = trim($2); D = 0; next }
++/^PERF_F / { k = trim($2); FAIL[k] = 1; NFAIL++; FAILS = FAILS " " k; BLK = ""; D = 0; next }
 +BLK == "" { next }
 +{
 +  lex($0)
@@ -1115,7 +1133,7 @@ new file mode 100755
 +}
 +END {
 +  if (mode == "header") exit
-+  pre = csvq(ts) "," epoch
++  pre = csvq(ts) "," csvq(epoch)
 +  if (mode == "meta") exit
 +  if (ok == 1) {
 +    # ① データソース (プール統計の無い要素は書かない)
@@ -1123,15 +1141,15 @@ new file mode 100755
 +      ent = ORD["ds", i]; split(ent, e, SUBSEP)
 +      if (g("ds", ent SUBSEP "p", "InUseCount") == "") continue
 +      st = g("ds", ent SUBSEP "p", "statistics-enabled")
-+      print pre "," e[1] "," csvq(e[2]) "," csvq(g("ds", ent SUBSEP "a", "jndi-name")) "," st \
-+        "," g("ds", ent SUBSEP "a", "min-pool-size") "," g("ds", ent SUBSEP "a", "max-pool-size") "," g("ds", ent SUBSEP "a", "blocking-timeout-wait-millis") \
++      print pre "," e[1] "," csvq(e[2]) "," gc("ds", ent SUBSEP "a", "jndi-name") "," csvq(st) \
++        "," gc("ds", ent SUBSEP "a", "min-pool-size") "," gc("ds", ent SUBSEP "a", "max-pool-size") "," gc("ds", ent SUBSEP "a", "blocking-timeout-wait-millis") \
 +        cols("ds", ent SUBSEP "p", POOLC) cols("ds", ent SUBSEP "p", XAC) >> (dir "/cli_datasource.csv")
 +      if (enlist != "" && st == "false") print (e[1] == "xa" ? "xa-data-source" : "data-source") "\t" e[2] > enlist
 +    }
 +    # HTTP リスナー (転送量 bytes-* は Container Insights のネットワーク転送量と重なるため書かない)
 +    for (i = 1; i <= NO["web"]; i++) {
 +      ent = ORD["web", i]; split(ent, e, SUBSEP)
-+      print pre "," csvq(e[1]) "," e[2] "," csvq(e[3]) "," jv("web.stat", "_value") "," g("web", ent, "record-request-start-time") cols("web", ent, WEBC) >> (dir "/cli_undertow.csv")
++      print pre "," csvq(e[1]) "," e[2] "," csvq(e[3]) "," jvc("web.stat", "_value") "," gc("web", ent, "record-request-start-time") cols("web", ent, WEBC) >> (dir "/cli_undertow.csv")
 +    }
 +    for (i = 1; i <= NO["ses"]; i++) { ent = ORD["ses", i]; print pre "," csvq(ent) cols("ses", ent, SESC) >> (dir "/cli_session.csv") }
 +    for (i = 1; i <= NO["iow"]; i++) {
@@ -1141,29 +1159,33 @@ new file mode 100755
 +    for (i = 1; i <= NO["tpe"]; i++) {
 +      ent = ORD["tpe", i]; split(ent, e, SUBSEP)
 +      if (e[1] == "ejb3") {
-+        r = g("tpe", ent, "active-count") "," g("tpe", ent, "current-thread-count") "," g("tpe", ent, "largest-thread-count") "," g("tpe", ent, "queue-size") \
-+          "," g("tpe", ent, "completed-task-count") "," g("tpe", ent, "task-count") "," g("tpe", ent, "rejected-count") ",," g("tpe", ent, "max-threads")
++        r = gc("tpe", ent, "active-count") "," gc("tpe", ent, "current-thread-count") "," gc("tpe", ent, "largest-thread-count") "," gc("tpe", ent, "queue-size") \
++          "," gc("tpe", ent, "completed-task-count") "," gc("tpe", ent, "task-count") "," gc("tpe", ent, "rejected-count") ",," gc("tpe", ent, "max-threads")
 +      } else {
-+        r = g("tpe", ent, "active-thread-count") "," g("tpe", ent, "thread-count") "," g("tpe", ent, "max-thread-count") "," g("tpe", ent, "current-queue-size") \
-+          "," g("tpe", ent, "completed-task-count") "," g("tpe", ent, "task-count") ",," g("tpe", ent, "hung-thread-count") "," g("tpe", ent, "max-threads")
++        r = gc("tpe", ent, "active-thread-count") "," gc("tpe", ent, "thread-count") "," gc("tpe", ent, "max-thread-count") "," gc("tpe", ent, "current-queue-size") \
++          "," gc("tpe", ent, "completed-task-count") "," gc("tpe", ent, "task-count") ",," gc("tpe", ent, "hung-thread-count") "," gc("tpe", ent, "max-threads")
 +      }
 +      print pre "," e[1] "," csvq(e[2]) "," r >> (dir "/cli_threadpool.csv")
 +    }
 +    if (("tx", "number-of-transactions") in J) {
 +      n = split(TXC, a, ","); s = ""
-+      for (k = 1; k <= n; k++) s = s "," jv("tx", a[k])
-+      print pre "," jv("tx", "statistics-enabled") s >> (dir "/cli_transactions.csv")
++      for (k = 1; k <= n; k++) s = s "," jvc("tx", a[k])
++      print pre "," jvc("tx", "statistics-enabled") s >> (dir "/cli_transactions.csv")
 +    }
 +  }
-+  # JVM (jboss-cli が応答しなかった回も、OS スレッド数だけは書く)
-+  print pre "," cli_ms "," ok "," jv("srv.state", "_value") "," jv("srv.suspend", "_value") "," jv("rc", "_value") "," pid \
-+    "," jv("thr.count", "_value") "," jv("thr.peak", "_value") "," jv("thr.daemon", "_value") "," jv("thr.started", "_value") "," osthr \
-+    "," jv("cls", "loaded-class-count") "," jv("cls", "total-loaded-class-count") "," jv("cls", "unloaded-class-count") \
-+    "," jv("mem", "heap-memory-usage.used") "," jv("mem", "heap-memory-usage.committed") "," jv("mem", "heap-memory-usage.max") \
-+    "," jv("mem", "non-heap-memory-usage.used") "," jv("mem", "non-heap-memory-usage.committed") \
-+    "," g("buf", "direct", "count") "," g("buf", "direct", "memory-used") "," g("buf", "direct", "total-capacity") \
-+    "," g("buf", "mapped", "count") "," g("buf", "mapped", "memory-used") \
-+    "," jv("os", "available-processors") "," jv("os", "system-load-average") >> (dir "/cli_jvm.csv")
++  # JVM (jboss-cli が応答しなかった回も、OS スレッド数だけは書く。ok != 1 のときは中途半端な CLI 応答値を出さない)
++  if (ok == 1) {
++    print pre "," csvq(cli_ms) "," ok "," jvc("srv.state", "_value") "," jvc("srv.suspend", "_value") "," jvc("rc", "_value") "," csvq(pid) \
++      "," jvc("thr.count", "_value") "," jvc("thr.peak", "_value") "," jvc("thr.daemon", "_value") "," jvc("thr.started", "_value") "," csvq(osthr) \
++      "," jvc("cls", "loaded-class-count") "," jvc("cls", "total-loaded-class-count") "," jvc("cls", "unloaded-class-count") \
++      "," jvc("mem", "heap-memory-usage.used") "," jvc("mem", "heap-memory-usage.committed") "," jvc("mem", "heap-memory-usage.max") \
++      "," jvc("mem", "non-heap-memory-usage.used") "," jvc("mem", "non-heap-memory-usage.committed") \
++      "," gc("buf", "direct", "count") "," gc("buf", "direct", "memory-used") "," gc("buf", "direct", "total-capacity") \
++      "," gc("buf", "mapped", "count") "," gc("buf", "mapped", "memory-used") \
++      "," jvc("os", "available-processors") "," jvc("os", "system-load-average") >> (dir "/cli_jvm.csv")
++  } else {
++    print pre "," csvq(cli_ms) "," ok ",,,," csvq(pid) ",,,,," csvq(osthr) ",,,,,,,,,,,,,,," >> (dir "/cli_jvm.csv")
++  }
 +  if (failf != "") { print NFAIL + 0 "\t" FAILS > failf }
 +}
 +'
@@ -1243,6 +1265,8 @@ new file mode 100755
 +
 +pm_cli_start() {
 +    pm_cli_stop
++    # 旧セッションの孤立プロセスが旧 inode に追記しても混入しないよう作り直す
++    rm -f "${PM_W}/cli.out" 2>/dev/null
 +    : > "${PM_W}/cli.out" || return 1
 +    mkfifo -m 600 "${PM_W}/cli.in" 2>/dev/null || return 1
 +    ( pm_cli_exec "${PM_W}/cli.in" ) >> "${PM_W}/cli.out" 2>> "${PM_W}/cli.err" < /dev/null &
@@ -1294,13 +1318,13 @@ new file mode 100755
 +    sed -n 's/^Threads:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null
 +}
 +
-+pm_cli_parse() {  # ok cli_ms
++pm_cli_parse() {  # ok cli_ms [seq]
 +    pm_jboss_alive || PM_JPID="$(pm_find_jboss_pid)" || PM_JPID=""
 +    _pm_os=""
 +    [ -n "${PM_JPID}" ] && _pm_os="$(pm_os_threads "${PM_JPID}")"
 +    _pm_en=""
 +    [ "${PERF_CLI_ENABLE_DS_STATS}" = "true" ] && _pm_en="${PM_W}/cli.enable"
-+    awk -v ts="${PM_TS}" -v epoch="${PM_EPOCH}" -v cli_ms="$2" -v ok="$1" -v pid="${PM_JPID}" -v osthr="${_pm_os}" \
++    awk -v ts="${PM_TS}" -v epoch="${PM_EPOCH}" -v cli_ms="$2" -v ok="$1" -v seq="${3:-}" -v pid="${PM_JPID}" -v osthr="${_pm_os}" \
 +        -v dir="${PM_OUT}" -v enlist="${_pm_en}" -v failf="${PM_W}/cli.fail" -v metaf="${PM_OUT}/perf_meta.csv" \
 +        -f "${PM_W}/cli.awk" "${PM_W}/cli.out" 2>> "${PM_W}/cli.err"
 +}
@@ -1332,14 +1356,14 @@ new file mode 100755
 +            # 応答しないときこそ手がかりになるため)
 +            pm_now
 +            : > "${PM_W}/cli.out"
-+            pm_cli_parse 0 ""
++            pm_cli_parse 0 "" ""
 +            sleep "${_pm_retry}"
 +            continue
 +        fi
 +        if [ "${_pm_meta_done}" = 0 ]; then
 +            _pm_seq=$((_pm_seq + 1))
 +            if pm_cli_exchange "${_pm_seq}" "${PM_W}/meta.cli"; then
-+                awk -v mode=meta -v metaf="${PM_OUT}/perf_meta.csv" -v dir="${PM_OUT}" -f "${PM_W}/cli.awk" "${PM_W}/cli.out"
++                awk -v mode=meta -v seq="${_pm_seq}" -v metaf="${PM_OUT}/perf_meta.csv" -v dir="${PM_OUT}" -f "${PM_W}/cli.awk" "${PM_W}/cli.out"
 +                _pm_meta_done=1
 +            fi
 +        fi
@@ -1351,7 +1375,7 @@ new file mode 100755
 +        # jboss-cli はサーバーの再起動後に自分で再接続する。その間の操作は catch 側 (PERF_F) に入る
 +        if pm_cli_exchange "${_pm_seq}" "${PM_W}/sample.cli" && ! grep -q '^PERF_F srv\.state$' "${PM_W}/cli.out"; then _pm_ok=1; fi
 +        _pm_t1="$(pm_ms)"
-+        pm_cli_parse "${_pm_ok}" "$((_pm_t1 - _pm_t0))"
++        pm_cli_parse "${_pm_ok}" "$((_pm_t1 - _pm_t0))" "${_pm_seq}"
 +        if [ "${_pm_ok}" = 1 ]; then
 +            [ "${_pm_fail}" -gt 0 ] && pm_log INFO "① jboss-cli の取得を再開しました (失敗 ${_pm_fail} 回)"
 +            _pm_fail=0
@@ -2094,7 +2118,7 @@ new file mode 100755
 +  memt = MI["MemTotal"] + 0
 +  if (mode == "top") {
 +    for (i = 1; i <= NP; i++) { s = PS[PIDS[i]]; ta++; if (s == "R") tr++; else if (s == "T" || s == "t") tt++; else if (s == "Z") tz++; else tsl++ }
-+    tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; tot += d[k] }
++    tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; if (d[k] < 0) d[k] = 0; tot += d[k] }
 +    if (el > 0 && tot > 0) {
 +      printf "%s,%s,%s,%s,%s,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", ts, epoch, L1, L5, L15, ta, tr, tsl, tt, tz, \
 +        d[2] * 100 / tot, d[4] * 100 / tot, d[3] * 100 / tot, d[5] * 100 / tot, d[6] * 100 / tot, d[7] * 100 / tot, d[8] * 100 / tot, d[9] * 100 / tot, \
@@ -2336,7 +2360,7 @@ new file mode 100755
 +      topports(OUTP), topports(IN) >> procf
 +  }
 +  # ---- ④ CPU の待ち・steal・スロットリング ----
-+  tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; tot += d[k] }
++  tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; if (d[k] < 0) d[k] = 0; tot += d[k] }
 +  if (el > 0 && tot > 0) {
 +    app = GT["http-task"] + GT["http-io"] + GT["ee-ejb"] + GT["other"]
 +    dct = (NCT + 0) - (PCT + 0); if (dct < 0) dct = 0
