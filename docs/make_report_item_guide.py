@@ -157,7 +157,7 @@ DESC = {
     '①JVM（CLI）': {
         'ok': 'jboss-cli で値を取得できたか (1 = 成功、0 = 応答なし: 高負荷・長い GC 停止・停止中)。',
         'ms': 'jboss-cli の 1 回の取得にかかった時間。',
-        'ss': 'サーバーの状態 (running など)。',
+        'ss': 'サーバーの状態 (正規の値: starting / running / reload-required / restart-required / stopping)。',
         'sus': '一時停止の状態 (RUNNING / SUSPENDED)。',
         'ar': '同時に処理しているリクエストの数 (request-controller の active-requests)。',
         'lt': 'JVM の Java スレッドの数。',

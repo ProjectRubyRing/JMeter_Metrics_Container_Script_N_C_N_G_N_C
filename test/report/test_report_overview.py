@@ -132,6 +132,114 @@ class ReportOverview(unittest.TestCase):
         text = "\n".join(summary.values())
         self.assertIn("System.gc() による Full GC が 1 回", text)
         self.assertNotIn("System.gc() による Full GC が 2 回", text)
+        # Bug 4 regression: cli_jvm.csv without server_state column must not read last column (-1).
+        self.assertNotIn("サーバーの状態が running 以外の回がありました", text)
+        self.assertNotIn("server_state 列に JBoss EAP の正規状態", text)
+
+    def _run_cli_jvm_case(self, name, header, rows):
+        root = self.out.parent / name
+        perf = root / f"front/logs/intra-web/mid/task-{name}/perf"
+        perf.mkdir(parents=True)
+        write_csv(perf / "cli_jvm.csv", header, rows)
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
+        book = next(out.glob("perf_report_*.xlsx"))
+        summary = read_sheets(book)["サマリー"]
+        with ZipFile(book) as archive:
+            digest = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)
+        return "\n".join(summary.values()), digest
+
+    def test_server_state_invalid_values_not_reported_as_reload_required(self):
+        """Non-canonical values like 1009/1026/1034 or uppercase RUNNING are flagged as collection anomalies, not JBoss reload-required."""
+        text, digest = self._run_cli_jvm_case(
+            "ss_invalid",
+            "epoch,cli_ok,server_state,heap_max,heap_used",
+            [
+                (1792800000, 1, "running", 256 * 1048576, 40 * 1048576),
+                (1792800010, 1, "1009", 256 * 1048576, 40 * 1048576),
+                (1792800020, 1, "1026", 256 * 1048576, 40 * 1048576),
+                (1792800030, 1, "1034", 256 * 1048576, 40 * 1048576),
+                (1792800040, 1, "RUNNING", 256 * 1048576, 40 * 1048576),
+            ],
+        )
+        self.assertNotIn("サーバーの状態が running 以外の回がありました", text)
+        self.assertNotIn("reload-required のときは", text)
+        self.assertIn("server_state 列に JBoss EAP の正規状態", text)
+        self.assertIn("4 行: 1009、1026、1034、RUNNING", text)
+        self.assertEqual(0, digest["metrics"]["f2"])
+        self.assertEqual([], digest["findings"])
+        # f1 = 2: 1 for missing CPU data (詳細分析: CPU) + 1 for invalid server_state (収集)
+        self.assertEqual(2, digest["metrics"]["f1"])
+
+    def test_server_state_ignores_cli_ok_zero_rows(self):
+        """Rows with cli_ok=0 are excluded from server_state evaluation."""
+        text, digest = self._run_cli_jvm_case(
+            "ss_cli_ok_zero",
+            "epoch,cli_ok,server_state,heap_max,heap_used",
+            [
+                (1792800000, 1, "running", 256 * 1048576, 40 * 1048576),
+                (1792800010, 0, "reload-required", 256 * 1048576, 40 * 1048576),
+                (1792800020, 0, "1009", 256 * 1048576, 40 * 1048576),
+            ],
+        )
+        self.assertIn("jboss-cli の取得に失敗した回が 2 回", text)
+        self.assertNotIn("サーバーの状態が running 以外の回がありました", text)
+        self.assertNotIn("server_state 列に JBoss EAP の正規状態", text)
+        self.assertEqual(1, digest["metrics"]["f2"])
+        self.assertEqual(1, digest["metrics"]["f1"])
+
+    def test_server_state_canonical_messages_match_actual_states(self):
+        """Non-running canonical states only include the explanation for the states actually observed."""
+        text_start, digest_start = self._run_cli_jvm_case(
+            "ss_starting",
+            "epoch,cli_ok,server_state,heap_max,heap_used",
+            [
+                (1792800000, 1, "starting", 256 * 1048576, 40 * 1048576),
+                (1792800010, 1, "running", 256 * 1048576, 40 * 1048576),
+            ],
+        )
+        self.assertIn("サーバーの状態が running 以外の回がありました (starting)。", text_start)
+        self.assertIn("起動直後・停止中の取得でないか確認してください。", text_start)
+        self.assertNotIn("reload-required", text_start)
+        self.assertEqual(1, digest_start["metrics"]["f2"])
+
+        text_restart, _ = self._run_cli_jvm_case(
+            "ss_restart",
+            "epoch,cli_ok,server_state,heap_max,heap_used",
+            [
+                (1792800000, 1, "restart-required", 256 * 1048576, 40 * 1048576),
+            ],
+        )
+        self.assertIn("サーバーの状態が running 以外の回がありました (restart-required)。", text_restart)
+        self.assertIn("restart-required のときはサーバーの再起動が必要な設定変更が反映されていません。", text_restart)
+        self.assertNotIn("reload-required", text_restart)
+
+        text_reload, _ = self._run_cli_jvm_case(
+            "ss_reload",
+            "epoch,cli_ok,server_state,heap_max,heap_used",
+            [
+                (1792800000, 1, "reload-required", 256 * 1048576, 40 * 1048576),
+            ],
+        )
+        self.assertIn("サーバーの状態が running 以外の回がありました (reload-required)。", text_reload)
+        self.assertIn("reload-required のときは設定の変更が反映されていません", text_reload)
+
+    def test_server_state_missing_column_does_not_read_last_column(self):
+        """Missing server_state column in cli_jvm.csv must not fall back to index -1 (last column)."""
+        text, digest = self._run_cli_jvm_case(
+            "ss_missing_col",
+            "epoch,cli_ok,heap_max,heap_used,system_load_average",
+            [
+                (1792800000, 1, 256 * 1048576, 40 * 1048576, 1.25),
+                (1792800010, 1, 256 * 1048576, 40 * 1048576, 2.50),
+            ],
+        )
+        self.assertNotIn("サーバーの状態が running 以外の回がありました", text)
+        self.assertNotIn("server_state 列に JBoss EAP の正規状態", text)
+        self.assertEqual(0, digest["metrics"]["f2"])
+        self.assertEqual([], digest["findings"])
+        # Only the missing CPU data notice (詳細分析: CPU), no server_state finding.
+        self.assertEqual(1, digest["metrics"]["f1"])
 
     def test_container_report(self):
         sheet = read_sheets(self.front)["サマリー"]
