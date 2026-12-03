@@ -3396,10 +3396,13 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $dsSum = New-Object System.Collections.Generic.List[object]
     $sh = $SM['ds']
     if ($null -ne $sh) {
-        $cIn = [int]$sh.C['in'] - 1; $cMx = [int]$sh.C['mx'] - 1
+        $cIn = $(if ($sh.C.ContainsKey('in')) { [int]$sh.C['in'] - 1 } else { -1 })
+        $cMx = $(if ($sh.C.ContainsKey('mx')) { [int]$sh.C['mx'] - 1 } else { -1 })
         foreach ($g in $sh.Groups) {
             $name = GName $g; $atMax = 0
-            for ($i = $g.Start; $i -le $g.End; $i++) { $a = $sh.Rows[$i][$cIn]; $b = $sh.Rows[$i][$cMx]; if ($null -ne $a -and $null -ne $b -and [double]$a -ge [double]$b -and [double]$b -gt 0) { $atMax++ } }
+            if ($cIn -ge 0 -and $cMx -ge 0) {
+                for ($i = $g.Start; $i -le $g.End; $i++) { $a = $sh.Rows[$i][$cIn]; $b = $sh.Rows[$i][$cMx]; if ($null -ne $a -and $null -ne $b -and [double]$a -ge [double]$b -and [double]$b -gt 0) { $atMax++ } }
+            }
             $d = [pscustomobject]@{ Name = $name; G = $g; Max = (ColLast $sh 'mx' $g); In = (ColStat $sh 'in' $g); Us = (ColStat $sh 'us' $g)
                 Wait = (Z (ColSum $sh 'wd' $g)); Fail = (Z (ColSum $sh 'fd' $g)); MaxWait = (ColMax $sh 'mwt' $g); AtMax = $atMax; N = ($g.End - $g.Start + 1)
                 AvgGet = (ColLast $sh 'ag' $g); Bw = (ColStat $sh 'bw' $g); Uc = (ColStat $sh 'uc' $g); StatsOff = ([string](ColLast $sh 'se' $g) -eq 'false'); XaRb = (Z (ColSum $sh 'xr' $g))
@@ -3454,8 +3457,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         # λ = 同じ時刻 (同じ jboss-cli の取得) の全リスナーのリクエスト 毎秒の合計。負荷中 (λ が最大の 10% 以上) の区間だけを使い、
         # 期間全体の推定は ΣL ÷ Σλ (区間ごとの比の平均より、リクエストの少ない区間に振られにくい)。Undertow の処理時間
         # (record-request-start-time) を記録していなくても、サーバーの中での平均応答時間の目安が分かる
-        $cT0 = [int]$sh.C['t'] - 1
-        if ($sh.C.ContainsKey('rps')) {
+        if ($sh.C.ContainsKey('t') -and $sh.C.ContainsKey('rps')) {
+            $cT0 = [int]$sh.C['t'] - 1
             $cR0 = [int]$sh.C['rps'] - 1
             foreach ($row in $sh.Rows) { $tv = $row[$cT0]; $rv = $row[$cR0]; if ($tv -is [double] -and $null -ne $rv -and $rv -isnot [string]) { $rpsBy[$tv] = [double]$rpsBy[$tv] + [double]$rv } }
         }
@@ -3465,12 +3468,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         $lBy = @{}
         $shJ0 = $SM['jvm']
-        if ($null -ne $shJ0 -and $shJ0.C.ContainsKey('ar')) {
+        if ($null -ne $shJ0 -and $shJ0.C.ContainsKey('t') -and $shJ0.C.ContainsKey('ar')) {
             $cT1 = [int]$shJ0.C['t'] - 1; $cA1 = [int]$shJ0.C['ar'] - 1
             foreach ($row in $shJ0.Rows) { $tv = $row[$cT1]; $av = $row[$cA1]; if ($tv -is [double] -and $null -ne $av -and $av -isnot [string]) { $lBy[$tv] = [double]$av } }
             if ($lBy.Count -gt 0) { $rtSrc = '処理中のリクエスト (request-controller)' }
         }
-        if ($lBy.Count -eq 0 -and $null -ne $SM['iow'] -and $SM['iow'].C.ContainsKey('bt')) {
+        if ($lBy.Count -eq 0 -and $null -ne $SM['iow'] -and $SM['iow'].C.ContainsKey('t') -and $SM['iow'].C.ContainsKey('bt')) {
             $shI0 = $SM['iow']; $cT1 = [int]$shI0.C['t'] - 1; $cB1 = [int]$shI0.C['bt'] - 1
             foreach ($row in $shI0.Rows) { $tv = $row[$cT1]; $bv = $row[$cB1]; if ($tv -is [double] -and $null -ne $bv -and $bv -isnot [string]) { $lBy[$tv] = [double]$lBy[$tv] + [double]$bv } }
             if ($lBy.Count -gt 0) { $rtSrc = 'IO ワーカーの使用中のタスクスレッド' }
@@ -3523,10 +3526,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     $sh = $SM['iow']
     if ($null -ne $sh) {
-        $cB = [int]$sh.C['bt'] - 1; $cM = $(if ($sh.C.ContainsKey('mp')) { [int]$sh.C['mp'] - 1 } else { -1 })
+        $cB = $(if ($sh.C.ContainsKey('bt')) { [int]$sh.C['bt'] - 1 } else { -1 })
+        $cM = $(if ($sh.C.ContainsKey('mp')) { [int]$sh.C['mp'] - 1 } else { -1 })
         foreach ($g in $sh.Groups) {
             $nm = $g.Key; $hit = 0
-            if ($cM -ge 0) { for ($i = $g.Start; $i -le $g.End; $i++) { $a = $sh.Rows[$i][$cB]; $b = $sh.Rows[$i][$cM]; if ($null -ne $a -and $null -ne $b -and [double]$b -gt 0 -and [double]$a -ge [double]$b) { $hit++ } } }
+            if ($cB -ge 0 -and $cM -ge 0) { for ($i = $g.Start; $i -le $g.End; $i++) { $a = $sh.Rows[$i][$cB]; $b = $sh.Rows[$i][$cM]; if ($null -ne $a -and $null -ne $b -and [double]$b -gt 0 -and [double]$a -ge [double]$b) { $hit++ } } }
             $qm = ColMax $sh 'q' $g
             if ($hit -gt 0) { AddF 2 'IO ワーカー' ('IO ワーカー「' + $nm + '」のタスクスレッド (HTTP の処理スレッド) が上限 (' + (N0 (ColLast $sh 'mp' $g)) + ') に達しました (' + $hit + ' / ' + ($g.End - $g.Start + 1) + ' 回)。リクエストがキューで待たされます。遅い処理 (DB 待ちなど) と task-max-threads を確認してください。') }
             elseif ($null -ne $qm -and $qm -gt 0) { AddF 2 'IO ワーカー' ('IO ワーカー「' + $nm + '」でタスクの待ち (キュー) が最大 ' + (N0 $qm) + ' 件ありました。') }
@@ -3546,9 +3550,45 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     if ($null -ne $sh) {
         $fails = ColCount $sh 'ok' { param($v) $v -eq 0 }
         if ($fails -gt 0) { AddF 2 'jboss-cli' ('jboss-cli の取得に失敗した回が ' + $fails + ' 回ありました (管理インターフェースが応答しない = JBoss の高負荷・長い GC 停止・停止中)。「収集ログ」と GC の停止時間を確認してください。') }
-        $cS = [int]$sh.C['ss'] - 1; $bad = @{}
-        foreach ($row in $sh.Rows) { $v = $row[$cS]; if ($null -ne $v -and [string]$v -ne 'running') { $bad[[string]$v] = 1 } }
-        if ($bad.Count -gt 0) { AddF 2 'JBoss' ('サーバーの状態が running 以外の回がありました (' + (($bad.Keys | Sort-Object) -join '、') + ')。reload-required のときは設定の変更が反映されていません。') }
+        if ($sh.C.ContainsKey('ss')) {
+            $cS = [int]$sh.C['ss'] - 1
+            $cOk = $(if ($sh.C.ContainsKey('ok')) { [int]$sh.C['ok'] - 1 } else { -1 })
+            # JBoss EAP (WildFly) の管理モデル属性 server-state の正規値 (STRING 型)
+            $knownStates = @('starting', 'running', 'reload-required', 'restart-required', 'stopping')
+            $bad = @{}; $invalid = @{}; $invalidRows = 0
+            foreach ($row in $sh.Rows) {
+                # cli_ok 列がある場合は、CLI 取得に成功した行 (1) だけをサーバー状態の判定対象にする
+                if ($cOk -ge 0) {
+                    $okv = $row[$cOk]
+                    if ($null -eq $okv -or $okv -is [string] -or [double]$okv -ne 1) { continue }
+                }
+                $v = $row[$cS]
+                if ($null -eq $v) { continue }
+                $sv = ([string]$v).Trim()
+                if ($sv -eq '' -or $sv -ceq 'running') { continue }
+                if ($knownStates -ccontains $sv) {
+                    $bad[$sv] = 1
+                } else {
+                    $invalid[$sv] = 1
+                    $invalidRows++
+                }
+            }
+            if ($bad.Count -gt 0) {
+                $stList = @($bad.Keys | Sort-Object)
+                $stMsg = 'サーバーの状態が running 以外の回がありました (' + ($stList -join '、') + ')。'
+                $stNotes = New-Object System.Collections.Generic.List[string]
+                if ($bad.ContainsKey('reload-required')) { $stNotes.Add('reload-required のときは設定の変更が反映されていません (:reload が必要)。') }
+                if ($bad.ContainsKey('restart-required')) { $stNotes.Add('restart-required のときはサーバーの再起動が必要な設定変更が反映されていません。') }
+                if ($bad.ContainsKey('starting') -or $bad.ContainsKey('stopping')) { $stNotes.Add('starting / stopping が含まれる場合は、起動直後・停止中の取得でないか確認してください。') }
+                if ($stNotes.Count -gt 0) { $stMsg += ($stNotes -join '') }
+                AddF 2 'JBoss' $stMsg
+            }
+            if ($invalid.Count -gt 0) {
+                $invList = @($invalid.Keys | Sort-Object)
+                $invDisp = $(if ($invList.Count -le 10) { $invList -join '、' } else { (($invList | Select-Object -First 10) -join '、') + ' ほか計 ' + $invList.Count + ' 種類' })
+                AddF 1 '収集' ('cli_jvm.csv の server_state 列に JBoss EAP の正規状態 (starting / running / reload-required / restart-required / stopping) 以外の値が記録されていました (' + $invalidRows + ' 行: ' + $invDisp + ')。JBoss の異常ではなく、メトリクス収集時の応答解析ずれや CSV 列ずれの可能性があるため、「①JVM（CLI）」シートと元の cli_jvm.csv の該当行を確認してください。')
+            }
+        }
         KRow 'JVM（jboss-cli）' 'ライブスレッド数' (ColStat $sh 'lt') 'スレッド' ('OS スレッド 最大 ' + (N0 (ColMax $sh 'os'))) 'int'
         KRow 'JVM（jboss-cli）' 'ヒープ使用量' (ColStat $sh 'hu') 'MB' ('上限 ' + (N0 (ColLast $sh 'hm')) + ' MB') 'dec1'
         KRow 'JVM（jboss-cli）' '処理中のリクエスト' (ColStat $sh 'ar') '件' '同時に処理しているリクエスト (request-controller)' 'int'
@@ -3583,8 +3623,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $sh = $SM['jgc']
     if ($null -ne $sh) {
         $lp = ColStat $sh 'lp'
-        $cc = [int]$sh.C['cs'] - 1; $causes = @{}
-        foreach ($row in $sh.Rows) { $c = [string]$row[$cc]; if ($c -ne '') { if ($causes.ContainsKey($c)) { $causes[$c] = $causes[$c] + 1 } else { $causes[$c] = 1 } } }
+        $causes = @{}
+        if ($sh.C.ContainsKey('cs')) {
+            $cc = [int]$sh.C['cs'] - 1
+            foreach ($row in $sh.Rows) { $c = [string]$row[$cc]; if ($c -ne '') { if ($causes.ContainsKey($c)) { $causes[$c] = $causes[$c] + 1 } else { $causes[$c] = 1 } } }
+        }
         if ($null -ne $lp) {
             if ($lp.Max -ge 1000) { AddF 3 'GC（JFR）' ('GC の最長停止が ' + (N0 $lp.Max) + ' ms でした (1 秒以上アプリが止まりました)。') }
             elseif ($lp.Max -ge 200) { AddF 2 'GC（JFR）' ('GC の最長停止が ' + (N0 $lp.Max) + ' ms でした (G1 の停止目標 200 ms を超えています)。') }
@@ -3714,7 +3757,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     # ---- 収集・JFR ----
     # (レベルの列が無い = 行の形式が違い WARN / ERROR を判別できないときは数えない)
-    if ($null -ne $shLog -and $shLog.C.ContainsKey('lv')) {
+    if ($null -ne $shLog -and $shLog.C.ContainsKey('lv') -and $shLog.C.ContainsKey('ms')) {
         $cL = [int]$shLog.C['lv'] - 1; $cM = [int]$shLog.C['ms'] - 1; $warns = New-Object System.Collections.Generic.List[string]
         foreach ($row in $shLog.Rows) { if ($row[$cL] -eq 'WARN' -or $row[$cL] -eq 'ERROR') { $warns.Add([string]$row[$cM]) } }
         if ($warns.Count -gt 0) { AddF 1 '収集' ('収集ログに WARN / ERROR が ' + $warns.Count + ' 件あります (例: ' + $warns[0] + ')。「収集ログ」シートを確認してください。') }
@@ -5358,7 +5401,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $loadSeries = @{}; $lpSrc = 'JBoss の CPU 使用量'
             foreach ($source in @(@($SM['cpu'], 'jc', 1.0, 'perf.proc_interval'), @($SM['tops'], 'pj', 0.01, 'perf.top_interval'))) {
                 $sheet = $source[0]
-                if ($null -eq $sheet -or -not $sheet.C.ContainsKey($source[1])) { continue }
+                if ($null -eq $sheet -or -not $sheet.C.ContainsKey('t') -or -not $sheet.C.ContainsKey($source[1])) { continue }
                 $ct = [int]$sheet.C['t'] - 1; $cv = [int]$sheet.C[$source[1]] - 1
                 foreach ($row in $sheet.Rows) {
                     if ($row[$ct] -is [double] -and $null -ne $row[$cv]) { $loadSeries[$row[$ct]] = [double]$row[$cv] * $source[2] }
@@ -5900,8 +5943,8 @@ B|
 H|所見の判定
 TH|重要度|内容|判定基準
 T|■ 要対応|接続の取得失敗・Full GC・GC の 1 回の停止 1 秒以上・コードキャッシュの満杯・トランザクションのタイムアウト・ヒューリスティック・セッション / タスクの拒否・ファイル記述子 80% 以上・ActiveProcessorCount「要」|期間中に 1 回以上
-T|▲ 注意|接続待ち・プールの上限到達・DB 接続待ちのスレッド・Old 領域が最大ヒープの 85% 以上 (G1 以外で最大ヒープが分からないときは OU÷OC)・GC 直後のヒープが最大ヒープの 85% 以上 (95% 値)・GC 時間率 5% 以上・GC の停止 200 ms 以上・System.gc()・スレッドプール / IO ワーカーの上限到達・キュー・500 エラー・トランザクションの中断・CLOSE_WAIT・jboss-cli の応答なし・CPU の steal 10% 以上 / 実行待ち・PSI 20% 以上・スロットリング・GC が CPU の 20% 以上・ActiveProcessorCount「要検討」・JBoss の JVM の再起動 (PID の変化・稼働時間の戻り)|期間中に 1 回以上 (steal・実行待ち・PSI は 95% 値)
-T|● 参考|接続プール使用率 80% 以上 (待ちなし)・統計が無効・Humongous / メタスペースによる GC・ロック競合・例外が毎秒 100 件以上・新しいセッションの作りすぎ・TIME_WAIT 1000 以上・ディスク I/O 待ち・ネイティブメモリの増加・取り分を超える CPU 使用・収集の負荷・収集ログの WARN・取得の抜け (収集の間隔の 2.5 倍以上)|－
+T|▲ 注意|接続待ち・プールの上限到達・DB 接続待ちのスレッド・Old 領域が最大ヒープの 85% 以上 (G1 以外で最大ヒープが分からないときは OU÷OC)・GC 直後のヒープが最大ヒープの 85% 以上 (95% 値)・GC 時間率 5% 以上・GC の停止 200 ms 以上・System.gc()・スレッドプール / IO ワーカーの上限到達・キュー・500 エラー・トランザクションの中断・CLOSE_WAIT・jboss-cli の応答なし・サーバーの状態が running 以外 (正規状態: starting / reload-required / restart-required / stopping)・CPU の steal 10% 以上 / 実行待ち・PSI 20% 以上・スロットリング・GC が CPU の 20% 以上・ActiveProcessorCount「要検討」・JBoss の JVM の再起動 (PID の変化・稼働時間の戻り)|期間中に 1 回以上 (steal・実行待ち・PSI は 95% 値)
+T|● 参考|接続プール使用率 80% 以上 (待ちなし)・統計が無効・Humongous / メタスペースによる GC・ロック競合・例外が毎秒 100 件以上・新しいセッションの作りすぎ・TIME_WAIT 1000 以上・ディスク I/O 待ち・ネイティブメモリの増加・取り分を超える CPU 使用・収集の負荷・収集ログの WARN・取得の抜け (収集の間隔の 2.5 倍以上)・server_state 列の正規状態以外の値|－
 T|詳細分析|CPU・ヒープ・DB 接続プールの評価を重要度で示します (不足 = ▲ 注意、余裕が少ない・減らせる = ● 参考、適正 = ○ 良好。JVM 全体のメモリがコンテナの上限以上 = ■ 要対応、90% 以上 = ▲ 注意)|下の「詳細分析の考え方」
 B|
 H|詳細分析の考え方
@@ -8077,7 +8120,7 @@ se|トランザクションの統計の有効 / 無効。
 @COL|①JVM（CLI）
 ok|jboss-cli で値を取得できたか (1 = 成功、0 = 応答なし: 高負荷・長い GC 停止・停止中)。
 ms|jboss-cli の 1 回の取得にかかった時間。
-ss|サーバーの状態 (running など)。
+ss|サーバーの状態 (正規の値: starting / running / reload-required / restart-required / stopping)。
 sus|一時停止の状態 (RUNNING / SUSPENDED)。
 ar|同時に処理しているリクエストの数 (request-controller の active-requests)。
 rte|リトルの法則 (処理中のリクエスト数 = 毎秒のリクエスト × 平均応答時間) による、区間ごとのサーバーの中での平均応答時間の推定 (ミリ秒)。処理中のリクエスト ÷ 同じ時刻の全リスナーのリクエスト 毎秒 × 1000。負荷中 (リクエスト 毎秒が最大の 10% 以上) の区間だけ値が入ります。Undertow の処理時間 (record-request-start-time) を記録していなくても分かる目安で、取得の瞬間の値から求めるため区間ごとに上下します。

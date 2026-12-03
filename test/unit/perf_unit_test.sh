@@ -90,6 +90,79 @@ EOF
   : > "$T/meta_esc.csv"
   $AWK -v mode=meta -v metaf="$T/meta_esc.csv" -v dir="$T" -f "$T/cli.awk" "$T/lex_esc.out"
   check "DMR 文字列中の連続バックスラッシュ+引用符 (\\\\\\\") を正しく解析" 'cmp -s "$T/meta_esc.csv" "$T/meta_esc.exp"'
+  # srv.state 完了後や PERF_F 後に PERF_B 無しで別応答が続いても server_state を上書きしない
+  mkdir -p "$T/iso"
+  $AWK -v mode=header -v dir="$T/iso" -f "$T/cli.awk" /dev/null
+  cat > "$T/iso/bleed.out" <<'EOF'
+PERF_S 10
+PERF_B srv.state
+{
+    "outcome" => "success",
+    "result" => "running"
+}
+{
+    "outcome" => "success",
+    "result" => 1009L
+}
+PERF_E 10
+EOF
+  $AWK -v ts="2026-10-24 22:14:00" -v epoch=1792847640 -v cli_ms=200 -v ok=1 -v seq=10 -v pid=152 -v osthr=84 -v dir="$T/iso" -v enlist="" -v failf="" -v metaf="$T/iso/meta.csv" -f "$T/cli.awk" "$T/iso/bleed.out"
+  check "PERF_B 無しの後続 DMR 応答で直前ブロック (srv.state) を上書きしない" 'wellformed "$T/iso/cli_jvm.csv" && [ "$(col "$T/iso/cli_jvm.csv" 2 server_state)" = running ]'
+  cat > "$T/iso/fail_bleed.out" <<'EOF'
+PERF_S 11
+PERF_B srv.state
+PERF_F srv.state
+{
+    "outcome" => "success",
+    "result" => 1026L
+}
+PERF_E 11
+EOF
+  $AWK -v ts="2026-10-24 22:14:10" -v epoch=1792847650 -v cli_ms=200 -v ok=1 -v seq=11 -v pid=152 -v osthr=84 -v dir="$T/iso" -v enlist="" -v failf="" -v metaf="$T/iso/meta.csv" -f "$T/cli.awk" "$T/iso/fail_bleed.out"
+  check "PERF_F 後の迷子 DMR 応答を失敗ブロック (srv.state) に取り込まない" 'wellformed "$T/iso/cli_jvm.csv" && [ "$(col "$T/iso/cli_jvm.csv" 3 server_state)" = "" ]'
+  # ok=0 のときは cli.out に途中応答が残っていても cli_jvm.csv に CLI 解析値を出さず OS スレッド数のみ記録
+  $AWK -v ts="2026-10-24 22:14:20" -v epoch=1792847660 -v cli_ms=30000 -v ok=0 -v seq=7 -v pid=152 -v osthr=91 -v dir="$T/iso" -v enlist="" -v failf="" -v metaf="$T/iso/meta.csv" -f "$T/cli.awk" "$FX/cli/sample_wildfly35.out"
+  check "ok=0 のときは途中応答があっても server_state 等を空欄にし列数 28 を保つ" 'wellformed "$T/iso/cli_jvm.csv" && [ "$(col "$T/iso/cli_jvm.csv" 4 cli_ok)" = 0 ] && [ "$(col "$T/iso/cli_jvm.csv" 4 server_state)" = "" ] && [ "$(col "$T/iso/cli_jvm.csv" 4 live_threads)" = "" ] && [ "$(col "$T/iso/cli_jvm.csv" 4 pid)" = 152 ] && [ "$(col "$T/iso/cli_jvm.csv" 4 os_threads)" = 91 ]'
+  # seq 指定時は該当シーケンス (PERF_S <seq> .. PERF_E <seq>) のみ解析する
+  cat > "$T/iso/seq.out" <<'EOF'
+PERF_S 6
+PERF_B srv.state
+{
+    "outcome" => "success",
+    "result" => "reload-required"
+}
+PERF_E 6
+PERF_S 7
+PERF_B srv.state
+{
+    "outcome" => "success",
+    "result" => "running"
+}
+PERF_E 7
+EOF
+  $AWK -v ts="2026-10-24 22:14:30" -v epoch=1792847670 -v cli_ms=100 -v ok=1 -v seq=7 -v pid=152 -v osthr=85 -v dir="$T/iso" -v enlist="" -v failf="" -v metaf="$T/iso/meta.csv" -f "$T/cli.awk" "$T/iso/seq.out"
+  check "seq 指定時は別シーケンスの残留応答を無視する" '[ "$(col "$T/iso/cli_jvm.csv" 5 server_state)" = running ]'
+  # bytes { ... } を含む DMR 応答やカンマ付き文字列でも括弧ズレ・CSV 列ズレを起こさない
+  cat > "$T/iso/bytes_comma.out" <<'EOF'
+PERF_S 8
+PERF_B tx
+{
+    "outcome" => "success",
+    "result" => {
+        "raw-bytes" => bytes { 0x01, 0x02 },
+        "statistics-enabled" => "true",
+        "number-of-transactions" => 12L
+    }
+}
+PERF_B srv.state
+{
+    "outcome" => "success",
+    "result" => "a,b"
+}
+PERF_E 8
+EOF
+  $AWK -v ts="2026-10-24 22:14:40" -v epoch=1792847680 -v cli_ms=100 -v ok=1 -v seq=8 -v pid=152 -v osthr=85 -v dir="$T/iso" -v enlist="" -v failf="" -v metaf="$T/iso/meta.csv" -f "$T/cli.awk" "$T/iso/bytes_comma.out"
+  check "bytes { ... } やカンマを含む値でも DMR 解析・CSV 列数が崩れない" 'wellformed "$T/iso/cli_transactions.csv" && wellformed "$T/iso/cli_jvm.csv" && [ "$(col "$T/iso/cli_transactions.csv" 2 number-of-transactions)" = 12 ] && [ "$(col "$T/iso/cli_jvm.csv" 6 server_state)" = "a,b" ]'
 
   echo "  [2] ② jstat (カスタムオプション perfgc と標準の -gc) → CSV"
   (
