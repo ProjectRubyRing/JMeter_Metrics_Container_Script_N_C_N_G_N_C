@@ -2245,6 +2245,13 @@ function Ser-Sc([int]$i, $s) {
     $sp = '<c:spPr><a:ln w="' + $ln[1] + '" cap="rnd"><a:solidFill><a:srgbClr val="' + $ln[0] + '"/></a:solidFill><a:prstDash val="' + $ln[2] + '"/><a:round/></a:ln></c:spPr>'
     return '<c:ser><c:idx val="' + $i + '"/><c:order val="' + $i + '"/><c:tx><c:v>' + (X $s.N) + '</c:v></c:tx>' + $sp + '<c:marker><c:symbol val="none"/></c:marker><c:xVal><c:numRef><c:f>' + (X (Rng $s.S $s.X $s.R1 $s.R2)) + '</c:f></c:numRef></c:xVal><c:yVal><c:numRef><c:f>' + (X (Rng $s.S $s.Y $s.R1 $s.R2)) + '</c:f></c:numRef></c:yVal><c:smooth val="0"/></c:ser>'
 }
+# -From / -To の指定の表示 (片方だけ指定したときは、指定した側だけを出す)
+function Get-RangeArgText() {
+    $raT = @()
+    if ($From -ne '') { $raT += ('-From ' + $From) }
+    if ($To -ne '') { $raT += ('-To ' + $To) }
+    return ($raT -join ' ')
+}
 $ChartTimeUnitOrder = @('auto', '1h', '3h', '6h', '12h')
 $script:ChartTimeUnitEff = 'auto'
 function Normalize-ChartTimeUnit([string]$val) {
@@ -5757,7 +5764,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $jitR0 = $null; if ($null -ne $bJc -and $bJc -gt 0.05 -and $null -ne $bJit) { $jitR0 = $bJit / $bJc }
         if ($null -ne $jitR0 -and $jitR0 -ge 0.2) { $dq.Add('負荷中の CPU の ' + (P0 $jitR0) + ' を JIT コンパイルが使っており、ウォームアップ中の値を含んでいます。'); $dqLv = [Math]::Min($dqLv, 2); $dqWhy.Add('ウォームアップを含む') }
         if ($null -ne $pcS) { $dq.Add('収集処理の CPU は平均 ' + (N1 $pcS.Avg) + '% (1 コア = 100%) で、' + $(if ($pcS.Avg -ge 5) { '結果に影響している可能性があります。' } else { '結果への影響は小さいと考えられます。' })) }
-        if ($filtered) { $dq.Add('期間を指定して作成しています (-From ' + $From + ' -To ' + $To + ')。JFR の上位の集計は、期間の指定に関係なく記録全体です。') }
+        if ($filtered) { $dq.Add('期間を指定して作成しています (' + (Get-RangeArgText) + ')。JFR の上位の集計は、期間の指定に関係なく記録全体です。') }
         $dqHead = '確からしさ: ' + $(switch ($dqLv) { 3 { '高' } 2 { '中' } default { '低' } }) + $(if ($dqWhy.Count -gt 0) { ' (' + (@($dqWhy | Select-Object -Unique) -join '・') + ')' } else { ' (判断に必要なデータがそろっています)' }) + "`n"
 
         # ---- 要旨 (観点ごとの結論) ----
@@ -6057,7 +6064,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             'table' { Write-Info ("シートを書いています: {0} ({1:N0} 行)" -f $b.Name, $b.Obj.Rows.Count); Write-TableSheet $zip $b.Obj $idx }
             'summary' {
                 $sub = $(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId + '　　' + $range
-                $note = '時刻は ' + $tzNote + ' で表示しています。' + $(if ($filtered) { '期間を指定しています (-From ' + $From + ' -To ' + $To + ')。' } else { '' }) + '作成: ' + (Get-Date -Format 'yyyy/MM/dd HH:mm') + '　New-PerfMetricsReport.ps1 ' + $Version
+                $note = '時刻は ' + $tzNote + ' で表示しています。' + $(if ($filtered) { '期間を指定しています (' + (Get-RangeArgText) + ')。' } else { '' }) + '作成: ' + (Get-Date -Format 'yyyy/MM/dd HH:mm') + '　New-PerfMetricsReport.ps1 ' + $Version
                 Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name $Title $note @(16, 34, 12, 12, 12, 12, 9, 46) $secSum 'FF000000' 'portrait' $true $sub)
             }
             'charts' {
@@ -7680,7 +7687,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
             '・濃淡: 「サービス間比較」の相対値は 1.5 倍以上・0.67 倍以下をグレーに太字、1.2 倍以上・0.83 倍以下を薄いグレーで表示します。「タスク比較」のタスクの値は、サービスの中央値から 50% 以上離れたもの (中央値が 0 のときは 0 以外) をグレーに太字、20% 以上を薄いグレーで表示します。',
             '・ごく小さい値どうしの倍率は意味が無いため、値の大きいほうが指標ごとの下限 (下の「指標の一覧」) より小さいときは、濃淡・サマリーの主な差・ばらつきの対象にしません。',
             '・値の無いタスク (元の CSV が無い・その期間にデータが無い) は、その指標の平均・中央値から除きます。件数の指標 (整数) も、平均・中央値は小数 1 桁で表示します。',
-            ('・時刻は ' + $tzTxt + ' で表示しています' + $(if ($sourceNote -eq '' -and ($From -ne '' -or $To -ne '')) { ' (期間を指定: -From ' + $From + ' -To ' + $To + ')' } else { '' }) + '。期間 = タスクのデータの最初と最後の取得時刻です。'),
+            ('・時刻は ' + $tzTxt + ' で表示しています' + $(if ($sourceNote -eq '' -and ($From -ne '' -or $To -ne '')) { ' (期間を指定: ' + (Get-RangeArgText) + ')' } else { '' }) + '。期間 = タスクのデータの最初と最後の取得時刻です。'),
             '・グラフはモノトーンです。サービス間のグラフは、平均 = 濃いグレー、中央値 = 薄いグレーの棒です。タスク間のグラフは、サービスごとに濃いグレー・薄いグレーを交互に塗り分けています。'
         )) { Sec-Add $sec @($p) }
     $secL.Add($sec)
@@ -7699,7 +7706,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     # ---- 書き出し ----
     $a = $null; $b = $null; foreach ($t in $allT) { if ($null -ne $t.Start -and ($null -eq $a -or $t.Start -lt $a)) { $a = $t.Start }; if ($null -ne $t.End -and ($null -eq $b -or $t.End -gt $b)) { $b = $t.End } }
     $sumSub = (@($comps | ForEach-Object { $_.Label + ' ' + $_.Groups.Count + ' サービス・' + $_.Tasks.Count + ' タスク' }) -join '　') + '　　' + (Period-Text $a $b)
-    $sumNote = '時刻は ' + $tzTxt + ' で表示しています。' + $(if ($sourceNote -eq '' -and ($From -ne '' -or $To -ne '')) { '期間を指定しています (-From ' + $From + ' -To ' + $To + ')。' } else { '' }) + '作成: ' + (Get-Date -Format 'yyyy/MM/dd HH:mm') + '　New-PerfMetricsReport.ps1 ' + $Version
+    $sumNote = '時刻は ' + $tzTxt + ' で表示しています。' + $(if ($sourceNote -eq '' -and ($From -ne '' -or $To -ne '')) { '期間を指定しています (' + (Get-RangeArgText) + ')。' } else { '' }) + '作成: ' + (Get-Date -Format 'yyyy/MM/dd HH:mm') + '　New-PerfMetricsReport.ps1 ' + $Version
     $chNote = 'サービス間: 各サービスのタスクの平均 (濃いグレー) と中央値 (薄いグレー) の棒。タスク間: 同じコンテナの全タスク (サービスごと、開始の古い順。項目名 = サービス + タスクの略称。サービスごとに濃いグレー・薄いグレーを交互に塗り分け)。各グラフの下の「概況」は、グラフのデータから読み取れる状況です。元の値は「サービス間比較」「タスク一覧」シートにあります。'
     $nChart = Write-Book $outPath $book {
         param($zip, $b, $idx, $ent)
@@ -9409,7 +9416,7 @@ function Write-GuideBook($gwMans, $gwCmp, [string]$gwPath) {
     $gwKv.Add(@('作成日時', ((Get-Date -Format 'yyyy/MM/dd HH:mm') + '　New-PerfMetricsReport.ps1 ' + $Version), $false))
     $gwKv.Add(@('入力', $InputPath, $false))
     $gwKv.Add(@('時刻の表示', $(if ($UseRecordedTime) { 'コンテナで記録した時刻 (-UseRecordedTime)' } else { 'この PC のタイムゾーン (' + [TimeZoneInfo]::Local.DisplayName + ')' }), $false))
-    if ($From -ne '' -or $To -ne '') { $gwKv.Add(@('期間の指定', ('-From ' + $From + ' -To ' + $To), $false)) }
+    if ($From -ne '' -or $To -ne '') { $gwKv.Add(@('期間の指定', (Get-RangeArgText), $false)) }
     if ($SvcSel.Count -gt 0) { $gwKv.Add(@('ECS サービスの指定', ('-Service ' + ($SvcSel -join ',') + ' (指定した ECS サービスのタスクだけ)'), $false)) }
     if ($NoRecommendedMetrics) { $gwKv.Add(@('追加を推奨するメトリクス', 'サマリーに出力していません (-NoRecommendedMetrics)。', $false)) }
     if ($script:ChartTimeUnitEff -ne 'auto') { $gwKv.Add(@('グラフ横軸の時間単位', ((Get-ChartTimeUnitLabel $script:ChartTimeUnitEff) + ' (-ChartTimeUnit ' + $script:ChartTimeUnitEff + ')'), $false)) }
@@ -11698,7 +11705,7 @@ if ($InteractiveMode) {
         ' / -MaxRows ' + $MaxRows +
         ' / 項目説明書 ' + $(if ($NoItemGuide) { '作成しない' } else { '作成する' }) +
         ' / 追加推奨メトリクス ' + $(if ($NoRecommendedMetrics) { '出力しない' } else { '出力する' }) +
-        $(if ($From -ne '' -or $To -ne '') { ' / 期間 -From ' + $From + ' -To ' + $To } else { ' / 期間 全期間' }) +
+        $(if ($From -ne '' -or $To -ne '') { ' / 期間 ' + (Get-RangeArgText) } else { ' / 期間 全期間' }) +
         ' / グラフ時間軸 ' + (Get-ChartTimeUnitLabel $ChartTimeUnit))
 } else {
     $InputPaths = @($InputPath)

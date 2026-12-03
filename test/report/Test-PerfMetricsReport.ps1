@@ -435,6 +435,13 @@ try {
     $chk = Test-Xlsx $o5
     Ok ($chk.Summary.Contains('-From 2026-10-24 23:12:00 -To 2026-10-24 23:13:30')) 'period shown on the summary'
     Ok ($chk.Summary.Contains('2026/10/24 23:12:00')) 'range starts at -From (recorded time)'
+    # only -From: the summary shows '-From ...' alone (no empty '-To')
+    $o5b = Join-Path $work 'out5b\period_from.xlsx'
+    $r = Invoke-Report @($fixture, '-OutputPath', $o5b, '-From', '2026-10-24 23:12:00', '-UseRecordedTime')
+    Ok ($r.Code -eq 0 -and (Test-Path -LiteralPath $o5b)) 'report with -From only'
+    $created.Add($o5b)
+    $chk = Test-Xlsx $o5b
+    Ok ($chk.Summary.Contains('(-From 2026-10-24 23:12:00)') -and -not $chk.Summary.Contains('-To )') -and -not $chk.Summary.Contains('-To)')) 'only -From shown on the summary (no empty -To)'
 
     Write-Host '== 6. zip of zips (front_perf_all.zip / back_perf_all.zip), 6 files per perf/, -LatestPerService'
     # task id, service, seconds from the fixture's start (2026-10-24 23:11:45)
