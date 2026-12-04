@@ -213,8 +213,8 @@ try {
     Copy-Perf (Join-Path $srcRoot 'back\logs\intra-api\mid\taskback01\perf') 'back' 'intra-api' 'taskback01'
     $out1 = Join-Path $work 'out1'
     $gen = Invoke-Report @($srcRoot, '-OutputPath', $out1, '-NoItemGuide', '-NoRecommendedMetrics')
-    $books = @(Get-ChildItem -LiteralPath $out1 -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue)
-    $sums = @(Get-ChildItem -LiteralPath $out1 -Filter 'perf_summary_*.xlsx' -ErrorAction SilentlyContinue)
+    $books = @(Get-ChildItem -LiteralPath $out1 -Recurse -File -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue)
+    $sums = @(Get-ChildItem -LiteralPath $out1 -Recurse -File -Filter 'perf_summary_*.xlsx' -ErrorAction SilentlyContinue)
     Ok ($gen.Code -eq 0 -and $books.Count -eq 2 -and $sums.Count -eq 1) ('simultaneous run still writes 2 task books and 1 summary (code ' + $gen.Code + ', books ' + $books.Count + ', summaries ' + $sums.Count + ')')
     $frontBook = @($books | Where-Object { (Read-ZipText $_.FullName 'customXml/item1.xml') -match 'taskfront01' } | Select-Object -First 1)
     $backBook = @($books | Where-Object { (Read-ZipText $_.FullName 'customXml/item1.xml') -match 'taskback01' } | Select-Object -First 1)
@@ -272,7 +272,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $sub 'kept-back.xlsx') -Destination (Join-Path $onlyFront 'kept-back.xlsx')
     Copy-Item -LiteralPath (Join-Path $mix 'perf_summary_already.xlsx') -Destination (Join-Path $onlyFront 'perf_summary_already.xlsx')
     $one = Invoke-Report @('-SummaryFrom', $onlyFront, '-SummaryFiles', 'kept-front.xlsx', '-NoItemGuide')
-    $oneSums = @(Get-ChildItem -LiteralPath $onlyFront -Filter 'perf_summary_*.xlsx' | Where-Object { $_.Name -ne 'perf_summary_already.xlsx' })
+    $oneSums = @(Get-ChildItem -LiteralPath $onlyFront -Recurse -File -Filter 'perf_summary_*.xlsx' | Where-Object { $_.Name -ne 'perf_summary_already.xlsx' })
     $oneBlob = ''
     if ($oneSums.Count -eq 1) { $oneBlob = Sheet-Blob $oneSums[0].FullName }
     Ok ($one.Code -eq 0 -and $oneSums.Count -eq 1 -and $oneBlob.Contains('taskfront01') -and -not $oneBlob.Contains('taskback01')) 'SummaryFiles keeps only the chosen report in the new summary'

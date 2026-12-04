@@ -59,7 +59,7 @@
     ディレクトリの下の .zip / .tar も展開して perf/ を探します (perf/ と同じ場所にある pack の .tar は、同じ内容のため展開しません)。
 
 .PARAMETER OutputPath
-    出力先のディレクトリ (無ければ作成し、その中に perf_report_<コンテナ>_<サービス>_<1行目の日時>-<最終行の日時>_<LOG_ID>.xlsx を作成)。
+    出力先のディレクトリ (無ければ作成し、サービス・コンテナ別のサブフォルダーに perf_report_<コンテナ>_<サービス>_<1行目の日時>-<最終行の日時>_<LOG_ID>.xlsx を作成)。
     パスが .xlsx で終わるときは、そのファイル名で作成します (perf/ が 1 つのときだけ)。
     省略時はこのスクリプトと同階層の output ディレクトリに作成します。
 
@@ -117,7 +117,7 @@
     (タスクのブックは作りません。-InputPath とは同時に指定できません)。
     含めるレポートは画面で選びます (既定は、比較サマリーに含められるレポートをすべて選択)。
     比較サマリー (perf_summary_*.xlsx)・項目説明書 (perf_item_guide_*.xlsx)・比較用の情報を含まないファイルは選択に出ません。
-    比較サマリーは、このディレクトリに perf_summary_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx として作成します
+    比較サマリーは、このディレクトリの 01_全体サマリーレポート 配下に perf_summary_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx として作成します
     (同名があるときは _2、_3 … を付け、既存のファイルは上書きしません)。
     タスクのブックと同時に比較サマリーを出す従来の動作は変わりません。
 
@@ -6320,6 +6320,13 @@ $CmpDefs = @(
     (CmpDef 'f2' '所見' '▲ 注意の件数' '件' 'int' 1 1 1 '同じく ▲ 注意 の件数。'),
     (CmpDef 'f1' '所見' '● 参考の件数' '件' 'int' 0 0 1 '同じく ● 参考 の件数。')
 )
+$SummaryFolder = '01_全体サマリーレポート'
+$TaskFolders = @{
+    'intra-api' = '02_イントラAPIコンテナ'
+    'sf-api'    = '03_salesforceAPIコンテナ'
+    'inter-api' = '04_インターネットAPIコンテナ'
+    'intra-web' = '05_イントラWEBコンテナ'
+}
 $SvcOrder = @('intra-web', 'intra-api', 'inter-api', 'sf-api')
 function Svc-Rank([string]$s) { $i = [Array]::IndexOf($SvcOrder, $s); if ($i -lt 0) { return 99 }; return $i }
 function Svc-Name([string]$s) { if ($s -eq '') { return 'サービス不明' }; return $s }
@@ -7252,6 +7259,8 @@ function Eval-SvcCpu($sg, [hashtable]$defById, [double]$fmin) {
 # sourceNote = 空でないときは、同時作成ではなく出力済みレポートからの再出力 (対象セクションの説明をこの文にする)
 function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$sourceNote = '') {
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $cmpDir = Split-Path -Parent $outPath
+    [void][IO.Directory]::CreateDirectory($cmpDir)
     Write-Info ('比較サマリーを作成しています (タスク ' + $digests.Count + ' 個)...')
     $DefNames.Clear(); $ChartSecs.Clear(); $script:TMin = $null; $script:TMax = $null
     # ---- タスク (コンテナ: フロント → バック、サービス: intra-web → intra-api → inter-api → sf-api、開始の古い順) ----
@@ -7392,7 +7401,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     }
 
     # ---- タスク一覧 (全タスク、オートフィルター・タスクのブックへのリンク) ----
-    $shL = New-Sheet 'タスク一覧' 'タスク一覧（全サービス・全タスク）' 'タスクごとの値 (期間全体の値。求め方は「凡例」の指標の一覧) です。6 行目は単位です。「ブック」の列のファイル名をクリックすると、タスクごとのブックを開きます (このブックと同じフォルダーにあるとき)。' 4 $T1
+    $shL = New-Sheet 'タスク一覧' 'タスク一覧（全サービス・全タスク）' 'タスクごとの値 (期間全体の値。求め方は「凡例」の指標の一覧) です。6 行目は単位です。「ブック」の列のファイル名をクリックすると、タスクごとのブックを開きます。' 4 $T1
     function LCol([string]$id, [string]$cat, [string]$label, [string]$key, [string]$fmt, [double]$w) { $shL.C[$id] = Add-Col $shL $cat $label $key $fmt $w }
     LCol 'comp' '基本' 'コンテナ' '' 'text' 13; LCol 'svc' '基本' 'サービス' '' 'text' 11; LCol 'id' '基本' 'タスク（LOG_ID）' '' 'text' 34; LCol 'disp' '基本' '略称' 'グラフの項目名' 'text' 19
     LCol 'start' '期間' '開始' '' 'dt' 19; LCol 'end' '期間' '終了' '' 'dt' 19; LCol 'min' '期間' '時間' '分' 'dec1' 8
@@ -7417,7 +7426,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
         foreach ($df in $mdefs) { if ($t.V.ContainsKey($df.Id)) { LSet ('m_' + $df.Id) ([Math]::Round([double]$t.V[$df.Id], 4)) } }
         LSet 'file' $t.D.File
         # (Excel は %E3%83… のような URL エンコードを戻さずに開こうとして失敗するため、ファイル名はそのまま書く)
-        $links.Add(@(($COLN[[int]$shL.C['file']] + ($DATA_ROW + $shL.Rows.Count)), $t.D.File))
+        $links.Add(@(($COLN[[int]$shL.C['file']] + ($DATA_ROW + $shL.Rows.Count)), (Get-RelPathFromDir $cmpDir $t.D.Path)))
         Add-Row $shL $vals $t.Comp
     }
     Fix-Ranges $shL
@@ -8652,7 +8661,7 @@ perf-metrics.sh|コンテナの中で性能試験のメトリクスを集める�
 グラフ|サービス間の棒グラフ (サービスごとのタスクの平均 = 濃いグレー・中央値 = 薄いグレー) と、タスク間の棒グラフ (同じコンテナの全タスク、サービスごとに濃淡を交互に)。各グラフの下に概況。|サービスが 2 つ以上、またはタスクが 2 つ以上のコンテナがあるとき|グラフにする指標は、下の「指標」の表の「グラフ」の列のものです。
 サービス間比較|コンテナごとの概要（要旨）・雑感と、ECS サービスのタスクの平均・中央値・相対値 (平均 ÷ 基準・中央値 ÷ 基準)・基準・最大 ÷ 最小 (中央値)。|コンテナごとに 1 つ|フロントコンテナとバックコンテナは役割が違うため別々に比べます。サービスが 1 つのコンテナは相対値の列がありません。
 タスク比較|対象のコンテナ・サービスの概要（要旨）・雑感と、タスクごとの値 (左から開始の古い順) と、サービス内の平均・中央値・最小・最大・ばらつき (CV = 標準偏差 ÷ 平均)。期間・評価 (CPU・ヒープ・DB 接続プール・ActiveProcessorCount) の行もあります。|ECS サービス (コンテナ × サービス) ごとに 1 つ|タスクの見出しは開始日時とタスクの略称 (LOG_ID の先頭 8 文字。重なるときは末尾 8 文字)。6 行目に LOG_ID の全体。
-タスク一覧|全タスクの値 (1 行 = 1 タスク)・所見の件数・評価と、タスクごとのブックへのリンク。オートフィルターで絞り込み・並べ替えができます。|常に|リンクはファイル名だけ (相対パス) のため、比較サマリーとタスクのブックを同じフォルダーに置いたまま開きます。
+タスク一覧|全タスクの値 (1 行 = 1 タスク)・所見の件数・評価と、タスクごとのブックへのリンク。オートフィルターで絞り込み・並べ替えができます。|常に|リンクは相対パスです。レポートを移動するときは、出力先のフォルダー構成ごと移動してください。
 所見一覧|全タスクの ■ 要対応・▲ 注意 の所見 (サービスごと、タスクは開始の古い順)。|常に|根拠と改善案はタスクごとのブックのサマリー (詳細分析) にあります。
 凡例|このブックの見方 (平均・中央値・相対値・濃淡・下限)・シートの一覧・指標の一覧・元のブック。|常に (最後のシート)|－
 @CMPHOW
@@ -11178,7 +11187,7 @@ function Read-TaskDigest([string]$xlsxPath) {
 }
 function Get-RelPathFromDir([string]$baseDir, [string]$targetFile) {
     $baseFull = [IO.Path]::GetFullPath($baseDir)
-    if (-not $baseFull.EndsWith('\') -and -not $baseFull.EndsWith('/')) { $baseFull = $baseFull + '\' }
+    if (-not $baseFull.EndsWith('\') -and -not $baseFull.EndsWith('/')) { $baseFull += [IO.Path]::DirectorySeparatorChar }
     $targetFull = [IO.Path]::GetFullPath($targetFile)
     $baseUri = New-Object Uri ($baseFull)
     $targetUri = New-Object Uri ($targetFull)
@@ -11571,12 +11580,13 @@ function Invoke-SummaryRebuild([string]$dir) {
     $cmpBase = Get-CmpFileName $digests
     $fname = $cmpBase
     $no = 2
-    while (Test-Path -LiteralPath (Join-Path $full $fname)) {
+    $cmpDir = Join-Path $full $SummaryFolder
+    while (Test-Path -LiteralPath (Join-Path $cmpDir $fname)) {
         $fname = [IO.Path]::GetFileNameWithoutExtension($cmpBase) + '_' + $no + '.xlsx'
         $no++
     }
     Write-Info ('比較サマリーの対象: ' + ((@($chosen | ForEach-Object { $_.RelPath })) -join ', '))
-    Write-CmpBook $digests (Join-Path $full $fname) @() $sourceNote
+    Write-CmpBook $digests (Join-Path $cmpDir $fname) @() $sourceNote
     $script:SummaryTzTxt = $null
     Update-ReportProgress 100 '比較サマリーの再出力が完了しました' $fname $false
 }
@@ -11747,6 +11757,9 @@ try {
     if ($multi) { Write-Info ("{0} 個のブックを 1 つずつ作成します" -f $todo.Count) }
     $progPlan = Get-ReportProgressPlan $todo.Count ($todo.Count -ge 2) (-not [bool]$NoItemGuide)
     Update-ReportProgress ([Math]::Max(1.0, $progPlan.PrepEnd - 1.0)) '対象タスクを確定しました' ("出力対象: {0} 件" -f $todo.Count) $true
+    $explicitFile = -not $multi -and $OutputPath.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase)
+    $outputFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+    $outputRoot = $(if ($explicitFile) { Split-Path -Parent $outputFull } else { $outputFull })
     $usedNames = @{}
     for ($ti = 0; $ti -lt $todo.Count; $ti++) {
         $item = $todo[$ti]
@@ -11755,13 +11768,15 @@ try {
         $fname = $who.FileName; $no = 2
         while ($usedNames.ContainsKey($fname)) { $fname = [IO.Path]::GetFileNameWithoutExtension($who.FileName) + '_' + $no + '.xlsx'; $no++ }
         $usedNames[$fname] = 1
-        # -OutputPath が .xlsx で終わるとき (perf/ が 1 つ) だけファイル名、それ以外はディレクトリとして扱う
-        if ($OutputPath -eq '') { $out = Join-Path $DefaultOutputDir $fname }
-        elseif ($multi -or -not $OutputPath.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase)) { $out = Join-Path $OutputPath $fname }
-        else { $out = $OutputPath }
-        if (-not [IO.Path]::IsPathRooted($out)) { $out = Join-Path (Get-Location).ProviderPath $out }
-        $od = Split-Path -Parent $out
-        if (-not (Test-Path -LiteralPath $od -PathType Container)) { New-Item -ItemType Directory -Path $od -Force | Out-Null }
+        $taskDir = $outputRoot
+        if ($explicitFile) {
+            $out = $outputFull
+        } else {
+            if ($TaskFolders.ContainsKey($who.Svc) -and $who.Comp -in @('front', 'back')) {
+                $taskDir = Join-Path $outputRoot ($TaskFolders[$who.Svc] + '-' + (Comp-Short $who.Comp))
+            }
+            $out = Join-Path $taskDir $fname
+        }
         $taskStartPct = $progPlan.PrepEnd + ($progPlan.TaskSpan * [double]$ti)
         $taskEndPct = $progPlan.PrepEnd + ($progPlan.TaskSpan * [double]($ti + 1))
         $taskDesc = $(if ($who.Label -ne '') { $who.Label } else { '－' }) + ' (' + $who.LogId + ')'
@@ -11781,6 +11796,7 @@ try {
         $prevCreatedCnt = $script:Created.Count
         $taskFailed = $false
         try {
+            [void][IO.Directory]::CreateDirectory($taskDir)
             Build-Report $d $out $who
         } catch {
             # 複数作るときは、1 つ失敗しても残りを作る (最後に失敗したものを示して終了コード 1)
@@ -11796,8 +11812,7 @@ try {
     # 比較サマリー (別ブック): タスクのブックを 2 つ以上作成したとき、ECS サービス内のタスク間・サービス間の比較をまとめる
     if ($script:Digests.Count -ge 2) {
         Update-ReportProgress $progPlan.CmpStart '比較サマリーを作成中' ("タスク {0} 個" -f $script:Digests.Count) $true
-        $cmpDir = $(if ($OutputPath -eq '') { $DefaultOutputDir } else { $OutputPath })
-        if (-not [IO.Path]::IsPathRooted($cmpDir)) { $cmpDir = Join-Path (Get-Location).ProviderPath $cmpDir }
+        $cmpDir = Join-Path $outputRoot $SummaryFolder
         $cmpBase = Get-CmpFileName $script:Digests; $fname = $cmpBase; $no = 2
         while ($usedNames.ContainsKey($fname)) { $fname = [IO.Path]::GetFileNameWithoutExtension($cmpBase) + '_' + $no + '.xlsx'; $no++ }
         $usedNames[$fname] = 1
@@ -11812,14 +11827,14 @@ try {
         Update-ReportProgress $progPlan.CmpEnd '比較サマリーの作成を完了しました' '' $false
     }
     # 項目説明書 (別ブック): この実行で作成したブックに実際に出力したシート・列・グラフ・セクションの説明。
-    # 最初に作成したブックと同じフォルダーに、比較サマリーと同じ規則の名前 (perf_item_guide_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx) で作る
+    # 出力先の直下に、比較サマリーと同じ規則の名前 (perf_item_guide_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx) で作る
     if (-not $NoItemGuide -and $script:GuideMans.Count -gt 0) {
         Update-ReportProgress $progPlan.GuideStart '項目説明書を作成中' ("ブック {0} 個" -f $script:GuideMans.Count) $true
         $guideBase = Get-CmpFileName $script:Digests 'perf_item_guide'; $fname = $guideBase; $no = 2
         while ($usedNames.ContainsKey($fname)) { $fname = [IO.Path]::GetFileNameWithoutExtension($guideBase) + '_' + $no + '.xlsx'; $no++ }
         $usedNames[$fname] = 1
         try {
-            Write-GuideBook $script:GuideMans $script:CmpBookInfo (Join-Path (Split-Path -Parent $script:Digests[0].Path) $fname)
+            Write-GuideBook $script:GuideMans $script:CmpBookInfo (Join-Path $outputRoot $fname)
         } catch {
             $failedList.Add('項目説明書')
             Write-Warning ("項目説明書を作成できませんでした: {0}" -f $_.Exception.Message)
@@ -11844,8 +11859,7 @@ try {
 }
 if ($Open) { foreach ($c in $script:Created) { Invoke-Item -LiteralPath $c } }
 if ($InteractiveMode -and $script:WinFormsReady) {
-    $finalOutDir = $(if ($script:Created.Count -gt 0) { Split-Path -Parent $script:Created[0] } else { $OutputPath })
-    if (-not [IO.Path]::IsPathRooted($finalOutDir)) { $finalOutDir = Join-Path (Get-Location).ProviderPath $finalOutDir }
+    $finalOutDir = $outputRoot
     if ($script:Created.Count -gt 0) {
         $failNote = $(if ($failedList.Count -gt 0) { "`n※ 作成できなかったブック: " + $failedList.Count + " 件" } else { '' })
         $doneMsg = ("レポートの作成が完了しました。`n`n作成ファイル数: {0} 件{1}`n出力先: {2}`n`n出力先フォルダを開きますか？" -f $script:Created.Count, $failNote, $finalOutDir)

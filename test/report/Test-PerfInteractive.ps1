@@ -513,8 +513,8 @@ try {
         $r = Invoke-ReportScript $sbPs1 @((Join-Path $inDir '20261106\back_perf_all.zip'), '-NoItemGuide', '-NoRecommendedMetrics', '-LatestPerService', '1', '-Service', 'sf-api')
     } finally { Pop-Location }
     Ok ($r.Code -eq 0) ('CLI without -OutputPath exited 0 (out: ' + ($r.Out.Substring(0, [Math]::Min(120, $r.Out.Length))) + ')')
-    Ok ((Get-ChildItem -LiteralPath $otherCwd -Filter '*.xlsx' -ErrorAction SilentlyContinue).Count -eq 0) 'nothing written to current working directory'
-    $outXlsx = @(Get-ChildItem -LiteralPath $sbOut -Filter '*.xlsx' -ErrorAction SilentlyContinue)
+    Ok ((Get-ChildItem -LiteralPath $otherCwd -Recurse -File -Filter '*.xlsx' -ErrorAction SilentlyContinue).Count -eq 0) 'nothing written to current working directory'
+    $outXlsx = @(Get-ChildItem -LiteralPath $sbOut -Recurse -File -Filter '*.xlsx' -ErrorAction SilentlyContinue)
     Ok ($outXlsx.Count -eq 1 -and $outXlsx[0].Name -like ('perf_report_' + $BACK + '_sf-api*')) ('default output written to <scriptDir>\output (' + (($outXlsx | ForEach-Object { $_.Name }) -join ', ') + ')')
     if ($outXlsx.Count -eq 1) {
         $sumXml = Read-SheetXml $outXlsx[0].FullName 1
@@ -544,7 +544,7 @@ try {
         $batOut = & cmd.exe /c ('"' + $sbBat + '" "' + (Join-Path $inDir '20261106\front_perf_all.zip') + '" -LatestPerService 1 -MaxRows 250000') 2>&1
         $batCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $old }
-    $batFiles = @(Get-ChildItem -LiteralPath $sbOut -Filter '*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    $batFiles = @(Get-ChildItem -LiteralPath $sbOut -Recurse -File -Filter '*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     Ok ($batCode -eq 0 -and ($batFiles | Where-Object { $_ -like 'perf_report_*' }).Count -eq 2 -and ($batFiles | Where-Object { $_ -like 'perf_summary_*' }).Count -eq 1 -and ($batFiles | Where-Object { $_ -like 'perf_item_guide_*' }).Count -eq 1) ('New-PerfMetricsReport.bat defaults to <scriptDir>\output with task books + summary + item guide (' + ($batFiles -join ', ') + ')')
     $pctsBat = Get-ProgressPercents ((@($batOut) -join "`n"))
     Ok (Test-ProgressSequence $pctsBat) ('Console progress percentage shown monotonically 0%..100% via .bat multi-task run (' + ($pctsBat -join ' -> ') + ')')
@@ -557,7 +557,7 @@ try {
     foreach ($uCase in @(@('1h', (1.0 / 24.0), ('1' + $HOUR_LBL + $UNIT_LBL)), @('3h', 0.125, ('3' + $HOUR_LBL + $UNIT_LBL)), @('6h', 0.25, ('6' + $HOUR_LBL + $UNIT_LBL)), @('12h', 0.5, ('12' + $HOUR_LBL + $UNIT_LBL)))) {
         $uOut = Join-Path $work ('out_unit_' + $uCase[0])
         $ru = Invoke-ReportScript $sbPs1 @((Join-Path $inDir '20261106\back_perf_all.zip'), '-OutputPath', $uOut, '-NoItemGuide', '-NoRecommendedMetrics', '-LatestPerService', '1', '-Service', 'sf-api', '-ChartTimeUnit', $uCase[0])
-        $uFiles = @(Get-ChildItem -LiteralPath $uOut -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue)
+        $uFiles = @(Get-ChildItem -LiteralPath $uOut -Recurse -File -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue)
         $xOk = $false; $noteOk = $false; $layOk = $false
         if ($ru.Code -eq 0 -and $uFiles.Count -eq 1) {
             $cx = Read-TestZipEntryText $uFiles[0].FullName 'xl/charts/chart1.xml'

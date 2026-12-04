@@ -90,10 +90,32 @@ class ReportOverview(unittest.TestCase):
         write_csv(back / "cli_datasource.csv", "epoch,ds_name,ds_type,InUseCount,max_pool_size,WaitCount",
                   [(1792800000 + sec, "AppDS", "xa", 5, 5, i) for i, sec in enumerate(counts)])
         run_report("-InputPath", source, "-OutputPath", cls.out, "-UseRecordedTime", "-NoItemGuide")
-        cls.front = next(cls.out.glob("perf_report_*task-front.xlsx"))
-        cls.back = next(cls.out.glob("perf_report_*task-back.xlsx"))
+        cls.front = next(cls.out.glob("05_イントラWEBコンテナ-フロント/perf_report_*task-front.xlsx"))
+        cls.back = next(cls.out.glob("02_イントラAPIコンテナ-バック/perf_report_*task-back.xlsx"))
         cls.input_back = back
-        cls.summary = next(cls.out.glob("perf_summary_*.xlsx"))
+        cls.summary = next(cls.out.glob("01_全体サマリーレポート/perf_summary_*.xlsx"))
+
+    def test_service_output_directories(self):
+        source = self.out.parent / "layout-input"
+        out = self.out.parent / "layout-output"
+        services = {
+            "intra-api": "02_イントラAPIコンテナ",
+            "sf-api": "03_salesforceAPIコンテナ",
+            "inter-api": "04_インターネットAPIコンテナ",
+            "intra-web": "05_イントラWEBコンテナ",
+        }
+        expected = set()
+        for role, suffix in (("front", "フロント"), ("back", "バック")):
+            for service, folder in services.items():
+                perf = source / role / "logs" / service / "mid/task/perf"
+                perf.mkdir(parents=True)
+                write_csv(perf / "cli_jvm.csv", "epoch,heap_used", [(1792800000, 1024)])
+                name = f"perf_report_{suffix}コンテナ_{service}サービス_task.xlsx"
+                expected.add(Path(f"{folder}-{suffix}") / name)
+
+        run_report("-InputPath", source, "-OutputPath", out, "-NoItemGuide")
+        books = {p.relative_to(out) for p in out.rglob("perf_report_*.xlsx")}
+        self.assertEqual(expected, books)
 
     def test_unsorted_counters_follow_time_order(self):
         """Counter rows written out of time order still sum to last-minus-first."""
@@ -108,7 +130,7 @@ class ReportOverview(unittest.TestCase):
         ])
         out = root / "out"
         run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
-        book = next(out.glob("perf_report_*.xlsx"))
+        book = next(out.glob("05_イントラWEBコンテナ-フロント/perf_report_*.xlsx"))
         with ZipFile(book) as archive:
             metrics = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)["metrics"]
         self.assertEqual(90, metrics["req"])
@@ -131,7 +153,7 @@ class ReportOverview(unittest.TestCase):
         ])
         out = root / "out"
         run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
-        book = next(out.glob("perf_report_*.xlsx"))
+        book = next(out.glob("05_イントラWEBコンテナ-フロント/perf_report_*.xlsx"))
         summary = read_sheets(book)["サマリー"]
         text = "\n".join(summary.values())
         self.assertIn("System.gc() による Full GC が 1 回", text)
@@ -147,7 +169,7 @@ class ReportOverview(unittest.TestCase):
         write_csv(perf / "cli_jvm.csv", header, rows)
         out = root / "out"
         run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
-        book = next(out.glob("perf_report_*.xlsx"))
+        book = next(out.glob("05_イントラWEBコンテナ-フロント/perf_report_*.xlsx"))
         summary = read_sheets(book)["サマリー"]
         with ZipFile(book) as archive:
             digest = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)
@@ -285,7 +307,18 @@ class ReportOverview(unittest.TestCase):
             self.assertIn(expected, overview)
         self.assertIn("DB 接続待ちあり 1/1 件", original["サマリー"]["B8"])
         run_report("-SummaryFrom", self.out, "-SummaryAll")
-        rebuilt = read_sheets(next(p for p in self.out.glob("perf_summary_*.xlsx") if p != self.summary))
+        rebuilt_path, = (p for p in self.summary.parent.glob("perf_summary_*.xlsx") if p != self.summary)
+        for summary in (self.summary, rebuilt_path):
+            with ZipFile(summary) as book:
+                targets = [
+                    rel.attrib["Target"]
+                    for entry in book.namelist() if entry.startswith("xl/worksheets/_rels/")
+                    for rel in ET.fromstring(book.read(entry))
+                    if rel.attrib["Type"].endswith("/hyperlink")
+                ]
+            self.assertCountEqual(targets, [f"../{p.relative_to(self.out).as_posix()}"
+                                            for p in (self.front, self.back)])
+        rebuilt = read_sheets(rebuilt_path)
         for name in grids:
             self.assertEqual(original[name]["A2"], rebuilt[name]["A2"])
         for cell in ("A5", "A6", "B6", "A7", "B7"):
@@ -307,7 +340,7 @@ class ReportOverview(unittest.TestCase):
                     data = ET.tostring(xml, encoding="utf-8")
                 dest.writestr(entry, data)
         run_report("-SummaryFrom", legacy, "-SummaryFiles", "old.xlsx")
-        sheets = read_sheets(next(legacy.glob("perf_summary_*.xlsx")))
+        sheets = read_sheets(next(legacy.glob("01_全体サマリーレポート/perf_summary_*.xlsx")))
         self.assertIn("注意のみ 1 件", sheets["サマリー"]["B6"])
         self.assertIn("保存されていません", sheets["サマリー"]["B7"])
         self.assertIn("旧形式の所見が一つ", sheets["所見一覧"].values())
