@@ -287,6 +287,16 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 中央値は 1 つのタスクだけ極端な値でも動きにくいため、サービスの「ふだんの値」の比較に向きます (平均と中央値の差が大きいサービスはタスクによるばらつきがあります)。
 ごく小さい値どうしの倍率で目立たないよう、指標ごとに下限 (例: CPU 0.05 コア) を決め、それより小さい値どうしの差は濃淡・主な差・ばらつきの対象にしません。
 
+**レポート 3.9.1 の修正 (2026-12-05)**: データシートの値とグラフは 3.9.0 と同じです。処理の速さと、サマリー・比較サマリー・凡例の一部の文と重要度が、次のように変わります。
+
+- **処理の高速化**: 行ごとに PowerShell で回していた処理を、レポートの C# の部分に移しました。対象は、JFR の GC ごとの記録から求めるオブジェクトの割り当て速度 (GC の数だけの並べ替え)・全 CSV の時刻の範囲・グラフの基準線の列の差し込み・セルの書き出しです。速くなった度合いは「7. 試験と結果」に載せています。
+- **説明文の欠け**: perf_meta.csv が無い (または古い版で値が無い) とき、データシートの説明が「③ 。」「( 秒間隔)」「上位  件」のように欠けていたのを、値の無い部分を省いた文にしました。主要指標の「ロードアベレージ（1 分）」の備考の CPU 数は、perf_meta.csv に無ければ cpu_sched.csv の値を使います。
+- **詳細分析の重要度**: DB 接続プールの評価「余裕が大きい (減らせる)」を、CPU・ヒープの「減らせる」と同じ ● 参考 にしました (以前は ○ 良好。凡例の「詳細分析」の行の説明どおり)。
+- **比較サマリーの DB 接続プールの改善提案**: 推奨の max-pool-size が今の値以下なのに「<今の値> → <推奨値> に拡大」と書くことがありました。タスクによって max-pool-size が違うときは「全タスクで <推奨値> に統一」と書きます。接続を使うスレッドの上限で頭打ちのときは「今の値のまま」と書き、保持時間の短縮を促します。CPU の改善提案も、取り分が分からないタスクだけのときは「引き上げ」ではなく「設定」と書きます。
+- **表記**: 「推奨 =1」「…場合は =2」を「推奨値 1」「…場合は -XX:ActiveProcessorCount=2」に、比較サマリーの ActiveProcessorCount の欄の「要 (=1)」を「要 (推奨値 1)」にしました。凡例の「所見の判定」に、実際には判定しているのに載っていなかった条件を加えました (▲ 注意: セーフポイントの停止率 5% 以上・スレッドプールのハング、● 参考: XA のロールバック・Undertow の処理時間の記録なし・JFR の CSV 未変換・ActiveProcessorCount「要確認」「判定不可」)。③CPUスケジューリング の説明では、cpu_env.csv があって値だけが無いときに「cpu_env.csv が無いため」と書いていた点を直しました。
+- **jboss-cli のコマンド**: 推奨設定・取得コマンドに載せる jboss-cli のアドレスで、データソース名に英数字・`_` `.` `-` 以外 (空白など) が含まれるときは `data-source="My DS"` のように引用符で囲みます (perf-metrics.sh の `pm_cli_quote` と同じ規則。シェルに渡す `--command=` は外側を `'` で囲みます)。
+- **警告**: 作成するブックが 2 つ以上あるのに `-OutputPath` に `.xlsx` のファイル名を指定したときは、そのパスを出力先のフォルダーとして使うことを警告に出します (動作は以前と同じ)。
+
 **比較サマリーの再出力 (3.7.0)**: タスクのブックと同時に出す比較サマリーに加え、出力済みのレポートから後で比較サマリーだけを作り直せます。
 各タスクのブックには、比較に使う値をブック内 (`customXml/item1.xml`、シートには出ません) に書いてあります。
 `-SummaryFrom <レポートのあるディレクトリ>` を付けると、その配下の `.xlsx` を見て、比較サマリーに含められるレポートを画面に出します
@@ -490,9 +500,11 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 | `test/report/Test-PerfMetricsReport.ps1 -Excel` | レポート (3.6.0、2026-11-15): ディレクトリ・親ディレクトリ (front / back・mid/current の重複・pack の .tar)・名前の表記ゆれ・tar・期間指定・zip の中の zip (front_perf_all.zip / back_perf_all.zip、6 ファイルの perf/)・作業日のフォルダー・`-LatestPerService`・開始日時 (cpu_sched.csv が無いときは perf_meta.csv)、全ブックの XML の構造、Excel で修復なしに開けること、サマリーの詳細分析 (推奨コア数・-Xms / -Xmx・max-pool-size)・6 ファイルのときの追加を推奨するメトリクスと collector.log からの ④ の判定・③CPUスケジューリングのシート名、凡例のシートの一覧 (ブックにあるシート・使ったファイルだけ)・全グラフの概況・Y 軸の目盛りの表示が重ならないこと・低負荷 (0.1 コア未満) の CPU の軸が 0.00 / 0.02 … 0.10 になること・グラフのシートの印刷でグラフが切れないこと (自動の改ページなし)・追加を推奨するメトリクスの全行に取得コマンドと優先度があり、分析ごとに優先度の高い順であること・ブックにシートの無い収集の区分 (6 ファイルの perf/ の ④、jboss-cli のファイルだけの perf/ の ②③④) をこの欄に載せないこと・形式の違う collector.log で収集ログが「内容」の列だけになること・期待されるデータの無い perf_meta.csv で収集情報シートが非表示になり、凡例とサマリーの見出しに出ないこと・比較サマリー (タスクのブックが 1 つなら作らない・フロント + バックでコンテナごとのシート・sf-api の 1 タスクだけ CPU 2 倍で sf-api の相対値が平均 1.154 / 中央値 1.00 になり、そのタスクに濃淡が付きばらつきに載ること・CV 40%・タスクのブックへのリンク・-LatestPerService 1 の 5 タスク・棒グラフの Y 軸と概況・Excel で修復なし)・項目説明書 (Meiryo UI と 3 色・シート一覧 = 作成したブックのシート・データシートの全列・全グラフ・説明の無い項目が無いこと (追加を推奨するメトリクスの優先度の列を含む)・比較サマリーの項目と「ブック」の列 (7 / 7)・`-NoItemGuide`)・`-NoRecommendedMetrics` (サマリー・凡例・項目説明書に欄とその案内が無い)・`-Service` (指定したサービスだけのブックと比較サマリー・項目説明書・表記ゆれ・不明な名前と該当なしはエラー) | **PASS 113 / FAIL 0** (3.6.0、2026-11-15。Windows PowerShell 5.1 で `-Excel` なしの結果。2026-11-12 に PowerShell 7 で PR #2 の分 97 件も PASS。`-Excel` を付けた Excel での確認は 3.5.0 の PASS 103 が最後で、3.6.0 は未実施) |
 | `test/report/Test-PerfTimestamp.ps1` | timestamp の形式 (ISO 8601 のオフセット・小数秒・epoch 列なし / 空) | **PASS 376 / FAIL 0** (2026-11-09、3.5.0) |
 | 2026-12-04 の再確認 (Linux、PowerShell 7.4) | CSV ヘッダ名による列対応・perf_meta.csv のヘッダ・perf-metrics.sh 3.1.0・パッチの再生成のあと、上の単体・フック・スモーク試験と、レポートの試験を Linux の PowerShell 7.4 で (`-Excel` なし、WinForms を除く) | 単体 **PASS 204 / FAIL 0** (gawk・mawk・busybox awk。RHEL 9 の gawk は未実施)・フック **PASS 138 / FAIL 0**・スモーク **PASS 36 / FAIL 0** (dash・bash --posix・busybox sh)・`Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 379 / FAIL 0**・`test_csv_headers.py` 10 件 OK・`test_report_overview.py` 11 件 OK (1 件 skip)・`make_report_item_guide.py --strict` OK。Windows PowerShell 5.1・Excel・e2e は未実施 |
+| 2026-12-05 の再確認 (Windows 11、レポート 3.9.1) | 「レポート 3.9.1 の修正」(2-5) のあと、レポートの試験を Windows PowerShell 5.1 と PowerShell 7.7 の両方で (`-Excel` なし)。`test_report_overview.py` に 3.9.1 の試験 3 件 (perf_meta.csv が無いときの説明文と「推奨値」の表記、DB 接続プールの「減らせる」の重要度と比較サマリーの「統一」の提案、空白を含むデータソース名の引用) を追加。`test_csv_headers.py` は、Windows PowerShell 5.1 が長い警告を折り返して入れる改行を除いてから比べるよう直した (修正前のスクリプトでも 5.1 では同じ位置で折り返され、引用符の閉じ忘れの試験が不合格になる)。収集側 (変更なし) は WSL の Ubuntu で | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0** (5.1・7 とも。修正前の 3.9.0 も 5.1 で PASS 149)・`Test-PerfTimestamp.ps1` **PASS 379 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfInteractive.ps1` **PASS 102 / FAIL 0** (いずれも 5.1・7 とも)・`test_report_overview.py` 15 件 OK・`test_csv_headers.py` 10 件 OK (5.1・7 とも)・`check_report_script.py` OK・`make_report_item_guide.py --strict` OK・単体 **PASS 204 / FAIL 0** (gawk・mawk・busybox awk)・フック **PASS 138 / FAIL 0**。Excel での確認・e2e は未実施 |
 | `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致 | OK |
 
-レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒。
+レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒 (以前の版での計測)。
+3.9.1 で同じ PC で 3.9.0 と比べると (2026-12-05、Windows 11・Windows PowerShell 5.1、`-NoItemGuide`、各 3 回)、`test/fixtures/perf_sample` を 24 回つなげた約 12.5 万行の perf/ は、全体 13.8〜15.9 秒 → 10.9〜11.1 秒 (うちブックの作成 12.2〜12.7 秒 → 9.3〜9.5 秒) でした。同梱の `perf_sample` (2.5 分) は約 7.5 秒 → 約 7.3 秒で、起動などの固定の時間が大半です。
 
 2026-11-05 の timestamp 対応では、Windows 上の Windows PowerShell 5.1 / PowerShell 7 の両方で、既存のレポート試験（Excel 起動を除く）27 項目と `Test-PerfTimestamp.ps1` の 376 項目が成功しました。ISO 8601 の UTC オフセット・小数秒・地域設定・期間絞り込み・毎秒の計算、および `epoch` あり／なし／空の CSV から生成した Excel の数値セル・グラフ値の一致を確認しています。
 

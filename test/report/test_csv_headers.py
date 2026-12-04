@@ -21,6 +21,13 @@ def csv_file(path, headers, *rows):
         writer.writerows(rows)
 
 
+def console(out):
+    """Undo the line wrapping of Windows PowerShell 5.1: when the output is redirected, it wraps long
+    warning lines at the console width with CR LF (its own line ends are LF only), which splits the
+    messages checked here when the temporary path is long."""
+    return out.replace("\r\n", "")
+
+
 def data_column(sheet, key):
     return next(re.fullmatch(r"([A-Z]+)6", ref)[1] for ref, text in sheet.items()
                 if re.fullmatch(r"[A-Z]+6", ref) and text == key)
@@ -173,7 +180,7 @@ class CsvHeaders(unittest.TestCase):
             csv_file(perf / "cli_jvm.csv", headers, row)
             path = self.root / ("header-" + label + ".xlsx")
             with self.subTest(header=label):
-                out = report.run_report("-InputPath", perf, "-OutputPath", path, "-NoItemGuide")
+                out = console(report.run_report("-InputPath", perf, "-OutputPath", path, "-NoItemGuide"))
                 self.assertIn("cli_jvm.csv", out)
                 self.assertIn(warning, out)
                 values = [v for sheet in report.read_sheets(path).values() for v in sheet.values()]
@@ -185,7 +192,7 @@ class CsvHeaders(unittest.TestCase):
         with (perf / "cli_jvm.csv").open("w", encoding="utf-8", newline="") as out:
             out.write("epoch,thread_count,note\n1793846288,3,ok\n1793846298,4,\"cut\n1793846308,5,ok\n")
         path = self.root / "unclosed.xlsx"
-        out = report.run_report("-InputPath", perf, "-OutputPath", path, "-NoItemGuide")
+        out = console(report.run_report("-InputPath", perf, "-OutputPath", path, "-NoItemGuide"))
         self.assertIn("3 行目から引用符", out)
 
     def test_standard_collector_output_has_no_raw_columns(self):

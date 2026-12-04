@@ -345,6 +345,78 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("保存されていません", sheets["サマリー"]["B7"])
         self.assertIn("旧形式の所見が一つ", sheets["所見一覧"].values())
 
+    def test_notes_without_perf_meta(self):
+        """3.9.1: without perf_meta.csv the sheet notes leave out the missing values instead of '③ 。' or '( 秒間隔)'."""
+        fixture = SCRIPT.parents[1] / "test/fixtures/perf_sample"
+        root = self.out.parent / "nometa"
+        perf = root / "front/logs/intra-web/mid/task-nometa/perf"
+        perf.mkdir(parents=True)
+        for f in fixture.iterdir():
+            if f.is_file() and f.name != "perf_meta.csv":
+                shutil.copy(f, perf / f.name)
+        out = root / "out"
+        run_report("-InputPath", perf, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide")
+        sheets = read_sheets(next(out.glob("05_イントラWEBコンテナ-フロント/perf_report_*.xlsx")))
+        notes = {name: cells.get("A2", "") for name, cells in sheets.items()}
+        for name, note in notes.items():
+            for broken in ("③ 。", "( 秒間隔", "  件", "を  秒", "、)"):
+                self.assertNotIn(broken, note, name)
+        self.assertTrue(notes["③top概要"].startswith("③ top。"), notes["③top概要"])
+        self.assertTrue(notes["③ps"].startswith("③ ps。"), notes["③ps"])
+        self.assertTrue(notes["②ヒープ・GC（jstat）"].startswith("② jstat。"), notes["②ヒープ・GC（jstat）"])
+        self.assertIn("/task/* を読み、", notes["③JBossスレッド"])
+        # The ActiveProcessorCount values are written as values, not as "推奨 =1" / "場合は =3".
+        text = "\n".join(sheets["サマリー"].values())
+        self.assertIn("(推奨値 1", text)
+        self.assertNotIn("推奨 =", text)
+        self.assertNotIn("場合は =", text)
+        # The load average note falls back to the CPU count of cpu_sched.csv.
+        self.assertNotRegex(text, r"CPU 数 \n")
+
+    def _db_task(self, root, task, max_pool, in_use, waits):
+        perf = root / f"front/logs/intra-web/mid/{task}/perf"
+        perf.mkdir(parents=True)
+        write_csv(perf / "cli_datasource.csv",
+                  "epoch,ds_name,ds_type,InUseCount,ActiveCount,max_pool_size,WaitCount",
+                  [(1792800000 + 10 * i, "AppDS", "xa", in_use, in_use, max_pool, w) for i, w in enumerate(waits)])
+        return perf
+
+    def test_db_pool_reducible_and_unified_proposal(self):
+        """3.9.1: a DB pool that can be reduced is ● 参考 (as the legend says), and the comparison summary
+        does not call a recommended max-pool-size at or below the current one an increase."""
+        root = self.out.parent / "dbpool"
+        self._db_task(root, "task-db-big", 50, 2, [0, 0, 0, 0])     # 4% used -> can be reduced
+        self._db_task(root, "task-db-wait", 20, 20, [0, 5, 9, 12])  # waits -> 20 + 5 = 25
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide")
+        big = read_sheets(next(out.glob("05_イントラWEBコンテナ-フロント/perf_report_*task-db-big.xlsx")))["サマリー"]
+        rows = {}
+        for ref, value in big.items():
+            col, row = ref[0], int(ref[1:])
+            rows.setdefault(row, {})[col] = value
+        found = [r for r in rows.values() if r.get("B") == "詳細分析: DB 接続プール"]
+        self.assertEqual(1, len(found))
+        self.assertEqual("● 参考", found[0].get("A"))
+        self.assertIn("余裕が大きい (減らせる)", found[0].get("C", ""))
+        summary = "\n".join(read_sheets(next(out.glob("01_全体サマリーレポート/perf_summary_*.xlsx")))["サマリー"].values())
+        self.assertIn("max-pool-size を全タスクで 25 に統一", summary)
+        self.assertIn("value=25", summary)
+        self.assertNotIn("50 → 25 に拡大", summary)
+
+    def test_cli_command_quotes_data_source_name(self):
+        """3.9.1: a data source name with a space is quoted in the jboss-cli address (as pm_cli_quote does)."""
+        root = self.out.parent / "dsname"
+        perf = root / "front/logs/intra-web/mid/task-dsname/perf"
+        perf.mkdir(parents=True)
+        write_csv(perf / "cli_datasource.csv",
+                  "epoch,ds_name,ds_type,statistics_enabled,InUseCount,ActiveCount,max_pool_size,WaitCount",
+                  [(1792800000 + 10 * i, "My DS", "ds", "false", 0, 1, 20, 0) for i in range(3)])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide")
+        text = "\n".join(read_sheets(next(out.glob("05_イントラWEBコンテナ-フロント/perf_report_*.xlsx")))["サマリー"].values())
+        self.assertIn("--command='/subsystem=datasources/data-source=\"My DS\"/statistics=pool:"
+                      "write-attribute(name=statistics-enabled,value=true)'", text)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows file sharing semantics")
     def test_failed_replace_preserves_previous_workbook(self):
         locked = self.out.parent / "locked.xlsx"
