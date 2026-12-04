@@ -65,7 +65,7 @@ class CsvHeaders(unittest.TestCase):
         report.run_report("-InputPath", source, "-OutputPath", cls.out, "-UseRecordedTime")
 
     def task(self):
-        path = next(self.out.glob("perf_report_*first.xlsx"))
+        path = next(self.out.glob("05_イントラWEBコンテナ-フロント/perf_report_*first.xlsx"))
         return path, report.read_sheets(path)
 
     def test_identity_detail_and_digest(self):
@@ -111,7 +111,7 @@ class CsvHeaders(unittest.TestCase):
         guide_values = [v for sheet in guide.values() for v in sheet.values()]
         for key in ('extra,"label"', 'extra_io', 'decoy'):
             self.assertTrue(key in guide_values, key)
-        summary = report.read_sheets(next(self.out.glob("perf_summary_*.xlsx")))
+        summary = report.read_sheets(next(self.out.glob("01_全体サマリーレポート/perf_summary_*.xlsx")))
         self.assertIn("25", summary["タスク一覧"].values())
         self.assertIn("50", summary["タスク一覧"].values())
 

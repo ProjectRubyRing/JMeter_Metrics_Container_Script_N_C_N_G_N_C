@@ -191,8 +191,13 @@ function Report-Name([string]$cont, [string]$service, [int]$sec, [string]$id) {
     return 'perf_report_' + $cont + '_' + $service + $SVC + '_' + $T0.AddSeconds($sec).ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $T1.AddSeconds($sec).ToString('yyyyMMdd_HHmmss', $Inv) + '_' + $id + '.xlsx'
 }
 # task workbooks (the comparison summary perf_summary_*.xlsx is checked separately in 12., the item guide perf_item_guide_*.xlsx in 13.)
-function Xlsx-Names([string]$dir) { return @(Get-ChildItem -LiteralPath $dir -Filter '*.xlsx' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'perf_summary_*' -and $_.Name -notlike 'perf_item_guide_*' } | ForEach-Object { $_.Name } | Sort-Object) }
-function Summary-Names([string]$dir) { return @(Get-ChildItem -LiteralPath $dir -Filter 'perf_summary_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
+function Find-OutputBook([string]$dir, [string]$name) {
+    $matchesByName = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter $name)
+    if ($matchesByName.Count -ne 1) { throw "Expected one workbook named $name under $dir, found $($matchesByName.Count)" }
+    return $matchesByName[0].FullName
+}
+function Xlsx-Names([string]$dir) { return @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.xlsx' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'perf_summary_*' -and $_.Name -notlike 'perf_item_guide_*' } | ForEach-Object { $_.Name } | Sort-Object) }
+function Summary-Names([string]$dir) { return @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter 'perf_summary_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
 function Guide-Names([string]$dir) { return @(Get-ChildItem -LiteralPath $dir -Filter 'perf_item_guide_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
 # texts of the inline-string cells of column $col of a sheet, in row order
 function Col-Texts([string]$xml, [string]$col) { return @([regex]::Matches($xml, '<c r="' + $col + '\d+"[^>]*t="inlineStr"><is><t[^>]*>([^<]*)</t>') | ForEach-Object { $_.Groups[1].Value }) }
@@ -368,9 +373,9 @@ try {
     $r = Invoke-Report @($fixture, '-OutputPath', $o1); $out1Text = $r.Out
     $name = 'perf_report_' + $FRONT + '_intra-web' + $SVC + '_' + $STAMP + '_' + $LOGID + '.xlsx'
     Ok ($r.Code -eq 0) 'exit code 0'
-    Ok (Test-Path -LiteralPath (Join-Path $o1 $name)) ('file name ' + $name)
+    Ok (Test-Path -LiteralPath (Find-OutputBook $o1 $name)) ('file name ' + $name)
     Ok ((Summary-Names $o1).Count -eq 0) 'one task workbook -> no comparison summary'
-    $created.Add((Join-Path $o1 $name))
+    $created.Add((Find-OutputBook $o1 $name))
     $summaries = New-Object System.Collections.Generic.List[string]
 
     Write-Host '== 2. parent directory: front + back + duplicate mid/current + pack .tar next to perf/'
@@ -389,9 +394,9 @@ try {
     Ok ($files -contains ('perf_report_' + $FRONT + '_intra-web' + $SVC + '_' + $STAMP + '_' + $LOGID + '.xlsx')) 'front container / intra-web service'
     Ok ($r.Out -match 'current') 'duplicate mid/current copy reported as skipped'
     Ok ($r.Out -notmatch '\.tar') 'pack .tar next to perf/ is not extracted again'
-    foreach ($f in $files) { $created.Add((Join-Path $o2 $f)) }
+    foreach ($f in $files) { $created.Add((Find-OutputBook $o2 $f)) }
     # front intra-web + back intra-api: one service per container, one task per service (no charts to make)
-    $sum2 = Join-Path $o2 ('perf_summary_' + $STAMP + '.xlsx')
+    $sum2 = Find-OutputBook $o2 ('perf_summary_' + $STAMP + '.xlsx')
     Ok ((Summary-Names $o2).Count -eq 1 -and (Test-Path -LiteralPath $sum2)) ('two task workbooks (front + back) -> comparison summary perf_summary_' + $STAMP + '.xlsx (' + ((Summary-Names $o2) -join ', ') + ')')
     if (Test-Path -LiteralPath $sum2) {
         $summaries.Add($sum2)
@@ -414,7 +419,7 @@ try {
         Copy-Perf $p $v[0] $v[1] $v[2]
         [void](Invoke-Report @($p, '-OutputPath', $o3))
         $expect = 'perf_report_' + $v[3] + '_' + $v[4] + $SVC + '_' + $STAMP + '_' + $v[2] + '.xlsx'
-        Ok (Test-Path -LiteralPath (Join-Path $o3 $expect)) ('/mnt/logs/' + $v[0] + '/logs/' + $v[1] + ' -> ' + $expect)
+        Ok (Test-Path -LiteralPath (Find-OutputBook $o3 $expect)) ('/mnt/logs/' + $v[0] + '/logs/' + $v[1] + ' -> ' + $expect)
     }
 
     Write-Host '== 4. tar archive (perf-metrics.sh pack)'
@@ -476,9 +481,9 @@ try {
     Ok ($r.Code -eq 0 -and (Same-Set $files $expect)) ('front_perf_all.zip -> all 7 workbooks with the start time in the name (' + $files.Count + ')')
     Ok ($files -contains (Report-Name $FRONT 'sf-api' 0 '0f2304907bc3421c9f3caf8fa55ac9a3') -and $files -contains (Report-Name $FRONT 'sf-api' 0 '0f2304907bc3421c9f3caf8fa55ac9a4')) 'two tasks started in the same second get separate workbooks'
     Ok ($r.Out.Contains('front_perf_all.zip > front_logs_sf-api_mid_0f2304907bc3421c9f3caf8fa55ac9a1_perf.zip > front/logs/sf-api/mid/0f2304907bc3421c9f3caf8fa55ac9a1/perf')) 'input shown as outer zip > inner zip > perf/'
-    $sixBook = Join-Path $o6a (Report-Name $FRONT 'inter-api' -3600 '2b2304907bc3421c9f3caf8fa55ac9c1')
+    $sixBook = Find-OutputBook $o6a (Report-Name $FRONT 'inter-api' -3600 '2b2304907bc3421c9f3caf8fa55ac9c1')
     $created.Add($sixBook)
-    $sum6a = Join-Path $o6a ('perf_summary_' + $FRONT + '_' + $T0.AddSeconds(-2 * $D).ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $T1.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')
+    $sum6a = Find-OutputBook $o6a ('perf_summary_' + $FRONT + '_' + $T0.AddSeconds(-2 * $D).ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $T1.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')
     Ok (Test-Path -LiteralPath $sum6a) ('7 task workbooks -> comparison summary ' + [IO.Path]::GetFileName($sum6a) + ' (container + earliest start - latest end)')
 
     $o6b = Join-Path $work 'out6b'
@@ -496,12 +501,12 @@ try {
     Ok ($r.Code -eq 0 -and $files.Count -eq 5) ('work-date directory (front + back zips), -LatestPerService 1 -> 5 workbooks (' + $files.Count + ')')
     Ok (@($expect | Where-Object { $files -notcontains $_ }).Count -eq 0) 'latest per container and service (front intra-web / inter-api, back sf-api / intra-api)'
     Ok ($sfFront.Count -eq 1 -and $sfFront[0] -match '_20261024_231145-20261024_231415_0f2304907bc3421c9f3caf8fa55ac9a[34]\.xlsx$') ('front sf-api: one of the two latest (' + ($sfFront -join ', ') + ')')
-    $created.Add((Join-Path $o6c (Report-Name $BACK 'intra-api' 120 '4d2304907bc3421c9f3caf8fa55ac9e1')))
+    $created.Add((Find-OutputBook $o6c (Report-Name $BACK 'intra-api' 120 '4d2304907bc3421c9f3caf8fa55ac9e1')))
     $sum6c = @(Summary-Names $o6c)
     Ok ($sum6c.Count -eq 1 -and $sum6c[0] -eq ('perf_summary_' + $T0.AddSeconds(-3600).ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $T1.AddSeconds(600).ToString('yyyyMMdd_HHmmss', $Inv) + '.xlsx')) ('front + back, -LatestPerService 1 -> one comparison summary without the container in the name (' + ($sum6c -join ', ') + ')')
     if ($sum6c.Count -eq 1) {
-        $summaries.Add((Join-Path $o6c $sum6c[0]))
-        $c6c = Test-Xlsx (Join-Path $o6c $sum6c[0])
+        $summaries.Add((Find-OutputBook $o6c $sum6c[0]))
+        $c6c = Test-Xlsx (Find-OutputBook $o6c $sum6c[0])
         $tl = Sheet-Xml $c6c $TASKLIST
         Ok ($c6c.Problems.Count -eq 0 -and $c6c.Summary.Contains('-LatestPerService 1') -and ([regex]::Matches($tl, '<hyperlink ')).Count -eq 5) 'the summary covers the 5 task workbooks made with -LatestPerService 1 (and says so)'
     }
@@ -519,7 +524,7 @@ try {
     Copy-Perf $nos 'front' 'sf-api' 'T9'
     Remove-Item -LiteralPath (Join-Path $nos 'cpu_sched.csv')
     $r = Invoke-Report @($nos, '-OutputPath', $o6e)
-    Ok ($r.Code -eq 0 -and (Test-Path -LiteralPath (Join-Path $o6e ('perf_report_' + $FRONT + '_sf-api' + $SVC + '_20261024_231140_T9.xlsx')))) 'no cpu_sched.csv -> start time from perf_meta.csv (perf.start_time)'
+    Ok ($r.Code -eq 0 -and (Test-Path -LiteralPath (Find-OutputBook $o6e ('perf_report_' + $FRONT + '_sf-api' + $SVC + '_20261024_231140_T9.xlsx')))) 'no cpu_sched.csv -> start time from perf_meta.csv (perf.start_time)'
 
     $r = Invoke-Report @((Join-Path $day 'front_perf_all.zip'), '-OutputPath', (Join-Path $work 'out6f'), '-LatestPerService', '-1')
     # (Windows PowerShell 5.1 cuts the child's error message into pieces: compare without white space)
@@ -574,7 +579,7 @@ try {
     $p = Join-Path $lowDir 'collector.log'; [IO.File]::WriteAllText($p, ((@([IO.File]::ReadAllLines($p, $Utf8NoBom) | Where-Object { $_ -notmatch 'RESULT' }) -join "`n") + "`n"), $Utf8NoBom)
     $oLow = Join-Path $work 'outlow'
     $r = Invoke-Report @($lowDir, '-OutputPath', $oLow)
-    $lowBook = @(Get-ChildItem -LiteralPath $oLow -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $lowBook = @(Get-ChildItem -LiteralPath $oLow -Recurse -File -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     Ok ($r.Code -eq 0 -and $lowBook.Count -eq 1) 'low load perf/: report created'
     if ($lowBook.Count -eq 1) {
         $created.Add($lowBook[0])
@@ -614,7 +619,7 @@ try {
     foreach ($f in (Get-ChildItem -LiteralPath $cliDir)) { if (@('perf_meta.csv', 'cli_jvm.csv', 'cli_datasource.csv') -notcontains $f.Name) { Remove-Item -LiteralPath $f.FullName -Recurse -Force } }
     $oCli = Join-Path $work 'outcli'
     $r = Invoke-Report @($cliDir, '-OutputPath', $oCli)
-    $cliBook = @(Get-ChildItem -LiteralPath $oCli -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $cliBook = @(Get-ChildItem -LiteralPath $oCli -Recurse -File -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     Ok ($r.Code -eq 0 -and $cliBook.Count -eq 1) 'perf/ with jboss-cli files only: report created'
     if ($cliBook.Count -eq 1) {
         $created.Add($cliBook[0])
@@ -641,7 +646,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $fmtDir 'perf_meta.csv'), "key,value`nstart,2026-10-24 23:11:40`n", $Utf8NoBom)
     $oFmt = Join-Path $work 'outfmt'
     $r = Invoke-Report @($fmtDir, '-OutputPath', $oFmt)
-    $fmtBook = @(Get-ChildItem -LiteralPath $oFmt -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $fmtBook = @(Get-ChildItem -LiteralPath $oFmt -Recurse -File -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     Ok ($r.Code -eq 0 -and $fmtBook.Count -eq 1) 'collector.log in another format, perf_meta.csv without the expected data: report created'
     if ($fmtBook.Count -eq 1) {
         $created.Add($fmtBook[0])
@@ -672,12 +677,13 @@ try {
         Ok ($r -gt 0 -and $null -ne $v1 -and [Math]::Abs($v3 / $v1 - 2) -lt 0.01 -and [Math]::Abs($md - $v1) -lt 0.001 -and [Math]::Abs($cv - 0.4) -lt 0.001 -and $tx6.Contains('<conditionalFormatting sqref="D' + $r + ':G' + $r + '">')) ('tasks of sf-api: a3 = 2 x a1 (' + $v3 + ' / ' + $v1 + '), median = a1, CV 40%, deviation from the median shaded')
         Ok ($tx6.Contains('>a55ac9a3<') -or $tx6.Contains("`na55ac9a3<")) 'task headers use the short id (last 8 characters when the first 8 are the same)'
         Ok ($cs6.Summary.Contains('a55ac9a3') -and $cs6.Summary.Contains('0.4')) 'summary: a3 is listed among the tasks far from the service median'
-        # task list: links to the 7 task workbooks (relative path = file name, not URL-encoded: Excel does not decode it)
+        # task list: links to the 7 task workbooks (relative to the comparison workbook)
         $ti = [Array]::IndexOf($cs6.Sheets, $TASKLIST) + 1
         $rels = $cs6.Docs['xl/worksheets/_rels/sheet' + $ti + '.xml.rels']
         $targets = @(); if ($null -ne $rels) { $targets = @($rels.DocumentElement.ChildNodes | ForEach-Object { $_.GetAttribute('Target') }) }
         $expect = @($frontTasks | ForEach-Object { Report-Name $FRONT $_[1] $_[2] $_[0] })
-        Ok ($targets.Count -eq 7 -and (Same-Set $targets $expect)) ('task list: hyperlinks to the 7 task workbooks (' + $targets.Count + ')')
+        $linkedBooks = @($targets | ForEach-Object { (Get-Item -LiteralPath (Join-Path (Split-Path -Parent $sum6a) $_)).Name })
+        Ok ($targets.Count -eq 7 -and (Same-Set $linkedBooks $expect)) ('task list: hyperlinks to the 7 task workbooks (' + $targets.Count + ')')
         $axBad = @(Axis-Problems $cs6.ChartXml)
         Ok ($axBad.Count -eq 0 -and @($cs6.ChartXml | Where-Object { $_.Contains('<c:barChart>') }).Count -eq $cs6.Charts) ('bar charts with readable Y axes (' + $cs6.Charts + ')' + $(if ($axBad.Count) { ': ' + (($axBad | Select-Object -First 3) -join '; ') } else { '' }))
         $nG = [regex]::Matches($cs6.ChartSheet, '<t xml:space="preserve">' + $GAIKYO).Count
@@ -757,7 +763,7 @@ try {
     $oNo = Join-Path $work 'outnorec'
     $r = Invoke-Report @($noDir, '-OutputPath', $oNo, '-NoRecommendedMetrics')
     # (the item guide is made in the same folder: count the task workbooks only)
-    $noBook = @(Get-ChildItem -LiteralPath $oNo -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $noBook = @(Get-ChildItem -LiteralPath $oNo -Recurse -File -Filter 'perf_report_*.xlsx' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     Ok ($r.Code -eq 0 -and $noBook.Count -eq 1) '-NoRecommendedMetrics: report created'
     if ($noBook.Count -eq 1) {
         $created.Add($noBook[0])
@@ -784,8 +790,8 @@ try {
     $svSum = @(Summary-Names $oSv)
     Ok ($svSum.Count -eq 1 -and $r.Out.Contains('-Service sf-api,intra-api')) ('-Service: one comparison summary of the 3 tasks (' + ($svSum -join ', ') + '), the services are shown in the output')
     if ($svSum.Count -eq 1) {
-        $summaries.Add((Join-Path $oSv $svSum[0]))
-        $sv = Test-Xlsx (Join-Path $oSv $svSum[0])
+        $summaries.Add((Find-OutputBook $oSv $svSum[0]))
+        $sv = Test-Xlsx (Find-OutputBook $oSv $svSum[0])
         Ok ($sv.Problems.Count -eq 0 -and $sv.Summary.Contains('-Service sf-api,intra-api') -and @($sv.Sheets | Where-Object { $_ -match 'intra-web|inter-api' }).Count -eq 0 -and @($sv.Sheets | Where-Object { $_ -match 'sf-api' }).Count -eq 2) '-Service: the comparison summary has the given services only and shows -Service on its summary'
     }
     $svGuide = @(Guide-Names $oSv)
@@ -838,7 +844,7 @@ try {
     $tinyReps = @(Xlsx-Names $oTiny)
     Ok ($r.Code -eq 0 -and $tinySums.Count -eq 1 -and $tinyReps.Count -eq 4) ('tiny metrics + -ChartTimeUnit 1h: 4 task books + 1 comparison summary created')
     if ($tinySums.Count -eq 1) {
-        $tsPath = Join-Path $oTiny $tinySums[0]
+        $tsPath = Find-OutputBook $oTiny $tinySums[0]
         $summaries.Add($tsPath)
         $tsChk = Test-Xlsx $tsPath
         $tsAxBad = @(Axis-Problems $tsChk.ChartXml)
@@ -848,7 +854,7 @@ try {
         Ok (($tsToCols -join ',') -eq '9,18') ('perf_summary keeps normal 2-column bar-chart layout even under -ChartTimeUnit 1h (to.col=' + ($tsToCols -join ',') + ')')
     }
     if ($tinyReps.Count -gt 0) {
-        $trPath = Join-Path $oTiny $tinyReps[0]
+        $trPath = Find-OutputBook $oTiny $tinyReps[0]
         $extraExcelCharts.Add($trPath)
         $trChk = Test-Xlsx $trPath
         $trAxBad = @(Axis-Problems $trChk.ChartXml)
@@ -882,7 +888,7 @@ try {
         $spBooks = @(Xlsx-Names $oSp)
         Ok ($rSp.Code -eq 0 -and $spBooks.Count -eq 1) ('-ChartTimeUnit 1h over ' + $hrs + 'h full perf/: report created')
         if ($spBooks.Count -eq 1) {
-            $spPath = Join-Path $oSp $spBooks[0]
+            $spPath = Find-OutputBook $oSp $spBooks[0]
             $extraExcelCharts.Add($spPath)
             $spChk = Test-Xlsx $spPath
             $spDr = $spChk.Docs['xl/drawings/drawing1.xml'].OuterXml
@@ -1011,7 +1017,7 @@ try {
     $xcSums = @(Summary-Names $oXc); $xcGuides = @(Guide-Names $oXc)
     Ok ($rXc.Code -eq 0 -and $xcSums.Count -eq 1 -and $xcGuides.Count -eq 1) ('cross-cutting scenarios: 9 task books + comparison summary + item guide created (code=' + $rXc.Code + ')')
     if ($xcSums.Count -eq 1) {
-        $xcPath = Join-Path $oXc $xcSums[0]
+        $xcPath = Find-OutputBook $oXc $xcSums[0]
         $summaries.Add($xcPath)
         $xcChk = Test-Xlsx $xcPath
         Ok ($xcChk.Problems.Count -eq 0) ('cross-cutting perf_summary XML valid' + $(if ($xcChk.Problems.Count) { ' (' + (($xcChk.Problems | Select-Object -First 3) -join '; ') + ')' } else { '' }))
