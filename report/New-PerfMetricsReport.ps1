@@ -242,15 +242,15 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.9.1'
+$Version = '3.9.2'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
 $DefaultMaxRows = 200000
 $DefaultInteractiveLatestPerService = 6
 $ExcelMaxDataRows = 1048570
-# perf-metrics.sh 3.0.0 / 3.1.0 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる。3.1.0 で変更なし)
-$JfrJavaFrom = 'perf-metrics.sh 3.0.0 / 3.1.0'
+# perf-metrics.sh 3.0.0 ～ 3.2.0 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる。3.1.0・3.2.0 で変更なし)
+$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.2.0'
 $JfrJavaSha256 = @('FF12E2218FF562D8E4F849FF0C749A757FC7E334F068121A845CC4A8BA5CCA7A')
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -604,10 +604,12 @@ public class PerfRpt {
     static readonly string[] TsPlain = new string[] {
         "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF",
         "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm:ss.FFFFFFF" };
+    // スレッド名 (top -H の 15 文字) → 用途。perf-metrics.sh の tgroup (PM_TGROUP_AWK) と同じ型・順序にしてある
+    // (変えるときは両方を直す。test/report/check_report_script.py が食い違いを調べる)
     static readonly Regex TgGc = new Regex("^(GC Thread|G1 |ZWorker|ZDirector|ZDriver|ZUncommit|ZStat|Shenandoah|ParGC|PSPromo|ConcGC)", RegexOptions.Compiled);
     static readonly Regex TgJit = new Regex("^(C1 CompilerThre|C2 CompilerThre|JVMCI)", RegexOptions.Compiled);
     static readonly Regex TgJfr = new Regex("^JFR ", RegexOptions.Compiled);
-    static readonly Regex TgVm = new Regex("^(VM Thread|VM Periodic|Service Thread|Monitor Deflati|Signal Dispatch|Reference Handl|Finalizer|Common-Cleaner|Notification Th|Attach Listene|Sweeper)", RegexOptions.Compiled);
+    static readonly Regex TgVm = new Regex("^(VM Thread|VM Periodic|Service Thread|Monitor Deflati|Signal Dispatch|Reference Handl|Finalizer|Common-Cleaner|Notification Th|Attach Listene|Sweeper|process reaper)", RegexOptions.Compiled);
     static readonly Regex TgJboss = new Regex("^(MSC service|ServerService|management|DeploymentScan|Transaction|Periodic Recov|IdleRemover|Reference Reape|Controller Boo|ElytronTimer)", RegexOptions.Compiled);
     static readonly Regex TgIo = new Regex("( I/O-[0-9]*$| Accept$)", RegexOptions.Compiled);
     static readonly Regex TgTask = new Regex(" task-[0-9]*$", RegexOptions.Compiled);
@@ -931,6 +933,24 @@ public class PerfRpt {
         for (int i = 0; i < n; i++) t.Rows.Add(rows[i]);
     }
 
+    // key の列が数値でない (空欄の) 行の cols の列を空欄にし、変えた行の数を返す。
+    // perf-metrics.sh 3.1.0 までの cpu_sched.csv は、前回の CPU 時間が無い区間 (JBoss の起動直後) に
+    // 合計 (jboss_cpu_cores) を空欄にしたまま GC・JIT・アプリを 0.000 と書いていたため、その 0 を実測として扱わない
+    public static int BlankUnlessPresent(PerfRptTable t, string key, string[] cols) {
+        int ki = Col(t, key);
+        if (ki < 0 || cols == null || t.Rows == null) return 0;
+        List<int> idx = new List<int>();
+        foreach (string c in cols) { int i = Col(t, c); if (i >= 0) idx.Add(i); }
+        int n = 0;
+        foreach (string[] row in t.Rows) {
+            if (row == null || (ki < row.Length && D(row[ki]) != null)) continue;
+            bool changed = false;
+            foreach (int i in idx) { if (i < row.Length && !string.IsNullOrEmpty(row[i])) { row[i] = ""; changed = true; } }
+            if (changed) n++;
+        }
+        return n;
+    }
+
     static int Col(PerfRptTable t, string name) {
         if (t == null || t.I == null || name == null) return -1;
         object o = t.I[name];
@@ -1052,15 +1072,10 @@ public class PerfRpt {
         return r;
     }
 
-    static object EvalOne(string[] r, string[] p, int ei, int[] op, int[][] src, double[] f, object[] dv, bool[] tx, int[] rd) {
+    // pb[c] = 列 c の増分 (delta・rate・dratio) の基準にする行 (無ければ null)
+    static object EvalOne(string[] r, string[][] pb, int ei, int[] op, int[][] src, double[] f, object[] dv, bool[] tx, int[] rd) {
         int n = op.Length;
         object[] result = new object[n];
-        double dt = 0;
-        if (p != null && ei >= 0) {
-            object a = V(r, ei);
-            object b = V(p, ei);
-            if (a != null && b != null) dt = (double)a - (double)b;
-        }
         for (int c = 0; c < n; c++) {
             int[] s = src[c];
             int s0 = -1;
@@ -1069,6 +1084,7 @@ public class PerfRpt {
             if (s.Length > 1) s1 = s[1];
             object v = null;
             int k = op[c];
+            string[] p = pb == null ? null : pb[c];
             if (k == 1) {
                 if (tx[c]) v = T(r, s0);
                 else v = V(r, s0);
@@ -1102,6 +1118,13 @@ public class PerfRpt {
                     if (x != null) v = (double)x * f[c];
                 }
             } else if (k == 7) {
+                // 経過秒は基準の行の時刻から (値の無い行をはさんだときは、その間を含めた秒数)
+                double dt = 0;
+                if (p != null && ei >= 0) {
+                    object a = V(r, ei);
+                    object b = V(p, ei);
+                    if (a != null && b != null) dt = (double)a - (double)b;
+                }
                 if (p != null && dt > 0) {
                     object x = Dl(V(r, s0), V(p, s0));
                     if (x != null) v = (double)x / dt * f[c];
@@ -1147,8 +1170,9 @@ public class PerfRpt {
     public static object[] Eval(string[] r, string[] p, int ei, int[] op, object[] src, double[] f, object[] dv, bool[] tx, int[] rd) {
         int n = op == null ? 0 : op.Length;
         int[][] srcI = new int[n][];
-        for (int c = 0; c < n; c++) srcI[c] = AsInts(src == null || c >= src.Length ? null : src[c]);
-        return (object[])EvalOne(r, p, ei, op, srcI, f, dv, tx, rd);
+        string[][] pb = new string[n][];
+        for (int c = 0; c < n; c++) { srcI[c] = AsInts(src == null || c >= src.Length ? null : src[c]); pb[c] = p; }
+        return (object[])EvalOne(r, pb, ei, op, srcI, f, dv, tx, rd);
     }
 
     public static bool EvalAll(IList srcRows, List<object> outRows, int max, int ei, int[] op, object[] src, double[] f, object[] dv, bool[] tx, int[] rd) {
@@ -1156,12 +1180,23 @@ public class PerfRpt {
         int n = op.Length;
         int[][] srcI = new int[n][];
         for (int c = 0; c < n; c++) srcI[c] = AsInts(src == null || c >= src.Length ? null : src[c]);
-        string[] p = null;
+        // 増分 (delta・rate・dratio) の基準は、その列の元の値がそろっていた最後の行。jboss-cli が応答しなかった回
+        // (cli_ok=0 で値が空の行) をはさんでも、次に値が取れた行は前に値が取れた行からの増分になる
+        // (直前の行と比べると、間の増分と次の区間の増分の両方が空欄になって失われる)
+        string[][] pb = new string[n][];
         for (int i = 0; i < srcRows.Count; i++) {
             if (outRows.Count >= max) return false;
             string[] r = AsRow(srcRows[i]);
-            outRows.Add(EvalOne(r, p, ei, op, srcI, f, dv, tx, rd));
-            p = r;
+            outRows.Add(EvalOne(r, pb, ei, op, srcI, f, dv, tx, rd));
+            for (int c = 0; c < n; c++) {
+                int k = op[c];
+                if (k < 6 || k > 8) continue;
+                int[] s = srcI[c];
+                int need = k == 8 ? 2 : 1;
+                bool ok = s.Length >= need && (k != 7 || (ei >= 0 && V(r, ei) != null));
+                for (int j = 0; ok && j < need; j++) if (V(r, s[j]) == null) ok = false;
+                if (ok) pb[c] = r;
+            }
         }
         return true;
     }
@@ -1765,7 +1800,9 @@ function Expand-PerfArchive([string]$file) {
     } else {
         $tarExe = 'tar'
         if ($env:SystemRoot -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\tar.exe'))) { $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe' }
-        & $tarExe -xf $file -C $tmp
+        # 作業ディレクトリ .work は展開しない (perf-metrics.sh 3.1.0 までの pack は、/tmp に書けないときの .work と
+        # jboss-cli の FIFO (cli.in) も入れていた。Windows の tar.exe は FIFO を作れずに失敗するため)
+        & $tarExe -xf $file -C $tmp --exclude .work
         if ($LASTEXITCODE -ne 0) { throw "展開に失敗しました: $file" }
     }
     return $tmp
@@ -2924,7 +2961,7 @@ function Convert-Jfr([string]$dir, [string]$interval) {
     $jd = Join-Path $dir 'jfr'
     $src = Join-Path $jd 'PerfJfrCsv.java'
     if (-not (Test-Path -LiteralPath $src)) { Write-Warning "JFR の変換プログラムがありません: $src"; return $null }
-    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 / 3.1.0 が書いたものと同じか確かめる
+    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.2.0 が書いたものと同じか確かめる
     $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
     if ($JfrJavaSha256 -notcontains $hash) {
         Write-Warning ("$src が $JfrJavaFrom の PerfJfrCsv.java と一致しません (SHA-256 $hash)。安全のため変換しません。コンテナで perf-metrics.sh jfr-csv を実行してください")
@@ -3059,6 +3096,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         if ($null -ne $t -and $t.Rows.Count -gt 0) { $TB[$n] = $t; Write-Info ("読み込み: {0}.csv ({1:N0} 行)" -f $n, $t.Rows.Count) }
     }
+    # perf-metrics.sh 3.1.0 までの cpu_sched.csv は、JBoss の起動直後の区間に合計を空欄にしたまま GC・JIT・アプリを 0 と書いていた。
+    # 合計が空の行は内訳も計算できていないため空欄にする (0 を実測として平均・95% 値・グラフに入れない)
+    if ($TB.ContainsKey('cpu_sched')) { [void]$PerfRpt::BlankUnlessPresent($TB['cpu_sched'], 'jboss_cpu_cores', [string[]]@('gc_cpu_cores', 'jit_cpu_cores', 'app_cpu_cores')) }
     foreach ($n in $AllNames) {
         $src = $(if ($n.StartsWith('jfr_')) { $jfrDir } else { $dir })
         $t = Read-PerfTable (Join-Path $src ($n + '.csv')) $n ([double]::MinValue) ([double]::MaxValue) ($n -eq 'cpu_env')
@@ -3279,7 +3319,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('cli_jvm')) {
         Write-Info '集計: ① JVM（jboss-cli）'
-        $sh = Build-Sheet $TB['cli_jvm'] '①JVM（CLI）' 'JVM・サーバーの状態（jboss-cli、時系列）' '① jboss-cli で読む platform-mbean (スレッド・クラス・メモリ・NIO バッファ) と、サーバーの状態・処理中のリクエスト数 (request-controller)。OS スレッドは同じ時刻の /proc/<pid>/status の Threads です。応答 0 の行は jboss-cli が応答しなかった回 (高負荷・GC 停止・停止中) で、OS スレッド数だけを記録しています。' 1 $T1 @(
+        $sh = Build-Sheet $TB['cli_jvm'] '①JVM（CLI）' 'JVM・サーバーの状態（jboss-cli、時系列）' '① jboss-cli で読む platform-mbean (スレッド・クラス・メモリ・NIO バッファ) と、サーバーの状態・処理中のリクエスト数 (request-controller)。OS スレッドは同じ時刻の /proc/<pid>/status の Threads です。応答 0 の行は jboss-cli が応答しなかった回 (高負荷・GC 停止・停止中) で、OS スレッド数だけを記録しています。その次に応答した回の「区間」の値は、前に応答した回からの増分です。' 1 $T1 @(
             (CT),
             (C 'ok' '取得' '応答 (1=成功)' 'cli_ok' 'int' 7 'raw' 'cli_ok'),
             (C 'ms' '取得' '応答時間(ms)' 'cli_ms' 'int' 9 'raw' 'cli_ms'),
@@ -3358,7 +3398,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('jvm_jcmd_heap')) {
         Write-Info '集計: ② ヒープ（jcmd）'
-        $sh = Build-Sheet $TB['jvm_jcmd_heap'] '②ヒープ（jcmd）' 'ヒープ・メタスペースの詳細（jcmd GC.heap_info、時系列）' ('② jcmd <pid> GC.heap_info' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + '。G1 はリージョン (区画) 単位で管理し、Young・Survivor に使っているリージョン数が分かります。クラス空間 (Compressed Class Space) はメタスペースの一部です。使っている GC に無い項目の列は省いています。') 1 $T2 @(
+        $sh = Build-Sheet $TB['jvm_jcmd_heap'] '②ヒープ（jcmd）' 'ヒープ・メタスペースの詳細（jcmd GC.heap_info、時系列）' ('② jcmd <pid> GC.heap_info' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + '。G1 はリージョン (区画) 単位で管理し、Young・Survivor に使っているリージョン数が分かります。クラス空間 (Compressed Class Space) はメタスペースの一部です。使っている GC に無い項目・この収集データに値の無い項目の列は省いています (JDK 21 の G1 の予約は、perf-metrics.sh 3.2.0 からヒープの範囲のアドレスで求めます)。') 1 $T2 @(
             (CT), (C 'gc' '基本' 'GC' 'gc' 'textc' 8 'raw' 'gc'),
             (C 'ht' 'ヒープ（MB）' '確保' 'heap_total_kb' 'dec1' 9 'scale' 'heap_total_kb' $KM),
             (C 'hu' 'ヒープ（MB）' '使用' 'heap_used_kb' 'dec1' 9 'scale' 'heap_used_kb' $KM),
@@ -3424,19 +3464,22 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('jvm_thread_states')) {
         Write-Info '集計: ② スレッド状態（jcmd）'
-        $pv = Pivot-Table $TB['jvm_thread_states'] 'group' @('total', 'runnable', 'blocked', 'waiting', 'timed_waiting', 'busy') @('all', 'http-task', 'http-io', 'ee-ejb', 'jboss', 'jvm', 'other', 'db-pool-wait')
+        # 用途は ③JBossスレッド (/proc) と同じ分類 (perf-metrics.sh の tgroup)。Thread.print で数えるのは Java スレッドだけなので、
+        # GC のスレッド (Java の状態が無い) は無く、JVM 内部の Java スレッドは jvm と書かれる。3.1.0 までの収集は JIT・JFR も jvm に含む
+        $pv = Pivot-Table $TB['jvm_thread_states'] 'group' @('total', 'runnable', 'blocked', 'waiting', 'timed_waiting', 'busy') @('all', 'http-task', 'http-io', 'ee-ejb', 'jboss', 'jit', 'jfr', 'jvm', 'other', 'db-pool-wait')
         $specs = @((CT),
             (C 'at' '全体' '合計' 'all.total' 'int' 7 'raw' 'all.total'), (C 'ar' '全体' '実行可能' 'all.runnable' 'int' 8 'raw' 'all.runnable'),
             (C 'ab' '全体' 'ブロック' 'all.blocked' 'int' 8 'raw' 'all.blocked'), (C 'aw' '全体' '待機' 'all.waiting' 'int' 7 'raw' 'all.waiting'),
             (C 'atw' '全体' '時間待機' 'all.timed_waiting' 'int' 8 'raw' 'all.timed_waiting'), (C 'abz' '全体' '処理中' 'all.busy' 'int' 7 'raw' 'all.busy'),
             (C 'dbw' 'DB 接続待ち' 'スレッド' 'db-pool-wait.total' 'int' 9 'raw' 'db-pool-wait.total'))
-        foreach ($g in @('http-task', 'http-io', 'ee-ejb', 'jboss', 'jvm', 'other')) {
+        foreach ($g in @('http-task', 'http-io', 'ee-ejb', 'jboss', 'jit', 'jfr', 'jvm', 'other')) {
             $specs += C ($g + '.t') (TG $g) '合計' ($g + '.total') 'int' 7 'raw' ($g + '.total')
             $specs += C ($g + '.b') (TG $g) '処理中' ($g + '.busy') 'int' 7 'raw' ($g + '.busy')
             if ($g -eq 'http-task' -or $g -eq 'ee-ejb') { $specs += C ($g + '.k') (TG $g) 'ブロック' ($g + '.blocked') 'int' 8 'raw' ($g + '.blocked') }
         }
         if ($pv.Groups.Count -eq 0) { $specs = @((CT)) }
-        $sh = Build-Sheet $pv.T '②スレッド状態' 'Java スレッドの状態（jcmd Thread.print、用途別の時系列）' ('② jcmd <pid> Thread.print' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + ' を用途別に数えたもの。処理中 = 仕事を待っていない (アイドルのスレッドプールの待ちを除いた) スレッド、ブロック = ロック (synchronized) の取得待ち、DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッドです。用途はスレッド名で分類しています (HTTP 処理 = default task-N、HTTP I/O = default I/O-N)。') 1 $T2 $specs
+        $tsSplit = $pv.Groups.Contains('jit') -or $pv.Groups.Contains('jfr')
+        $sh = Build-Sheet $pv.T '②スレッド状態' 'Java スレッドの状態（jcmd Thread.print、用途別の時系列）' ('② jcmd <pid> Thread.print' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + ' を用途別に数えたもの。処理中 = 仕事を待っていない (アイドルのスレッドプールの待ちを除いた) スレッド、ブロック = ロック (synchronized) の取得待ち、DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッドです。用途はスレッド名で分類しています (HTTP 処理 = default task-N、HTTP I/O = default I/O-N。分類は ③JBossスレッド と同じ)。数えるのは Java スレッドだけで、GC のスレッド・VM Thread は Java の状態を持たないため含みません (CPU は ③JBossスレッド を見てください)。' + $(if (-not $tsSplit -and $pv.Groups.Contains('jvm')) { 'この収集データ (perf-metrics.sh 3.1.0 まで) では、JIT コンパイラーと JFR のスレッドを「JVM 内部」に含めています。' } else { '' })) 1 $T2 $specs
         Add-CF $sh 'ab' 'gt' '0' 1; Add-CF $sh 'dbw' 'gt' '0' 0; Add-CF $sh 'http-task.k' 'gt' '0' 1
         Put 'ts' $sh
     }
@@ -3463,10 +3506,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Write-Info '集計: ② JVM 統計（JFR）'
         $sh = Build-Sheet $TB['jfr_stats'] '②JVM統計（JFR）' 'JVM の統計（JFR の定期イベント、時系列）' ('② JFR の定期イベント' + $(if ((M 'perf.jfr_interval') -ne '' -or (M 'perf.jfr_note') -ne '') { ' (' + ((@((MT 'perf.jfr_interval' '{0} 秒間隔'), (M 'perf.jfr_note')) | Where-Object { $_ -ne '' }) -join '、') + ')' } else { '' }) + '。CPU は JVM プロセスの user / system (この JVM が見ている CPU 全体を 100%)、例外 = 作られた Throwable の数 (スタックトレースの作成は重い)、コンテキストスイッチ = OS 全体の 1 秒あたりの切り替え回数。CPU 制限の列は JVM がコンテナと判定したとき (cgroup に上限がある) だけ値が入ります。値の無い列は省いています。') 1 $T2 @(
             (CT),
-            (C 'ju' 'CPU（%）' 'JVM user' 'jvm_user_pct' 'dec1' 8 'raw' 'jvm_user_pct'),
-            (C 'js' 'CPU（%）' 'JVM system' 'jvm_system_pct' 'dec1' 8 'raw' 'jvm_system_pct'),
-            (C 'jt' 'CPU（%）' 'JVM 合計' 'user + system' 'dec1' 8 'sum' 'jvm_user_pct,jvm_system_pct'),
-            (C 'mt' 'CPU（%）' 'マシン全体' 'machine_total_pct' 'dec1' 9 'raw' 'machine_total_pct'),
+            (C 'ju' 'CPU（%、全 CPU）' 'JVM user' 'jvm_user_pct' 'dec1' 8 'raw' 'jvm_user_pct'),
+            (C 'js' 'CPU（%、全 CPU）' 'JVM system' 'jvm_system_pct' 'dec1' 8 'raw' 'jvm_system_pct'),
+            (C 'jt' 'CPU（%、全 CPU）' 'JVM 合計' 'user + system' 'dec1' 8 'sum' 'jvm_user_pct,jvm_system_pct'),
+            (C 'mt' 'CPU（%、全 CPU）' 'マシン全体' 'machine_total_pct' 'dec1' 9 'raw' 'machine_total_pct'),
             (C 'ta' 'スレッド' 'アクティブ' 'threads_active' 'int' 8 'raw' 'threads_active'),
             (C 'td' 'スレッド' 'デーモン' 'threads_daemon' 'int' 7 'raw' 'threads_daemon'),
             (C 'tp' 'スレッド' 'ピーク' 'threads_peak' 'int' 7 'raw' 'threads_peak'),
@@ -3602,7 +3645,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # ==================== ③ CPU スケジューリング (proc の収集が書く cpu_sched.csv) ====================
     if ($TB.ContainsKey('cpu_sched')) {
         Write-Info '集計: ③ CPU スケジューリング'
-        $sh = Build-Sheet $TB['cpu_sched'] '③CPUスケジューリング' 'CPU の使い方と待ち（/proc・cgroup、時系列）' ('③ /proc/stat・/proc/loadavg・/proc/<pid>/task・cgroup の cpu.stat と PSI。JBoss の CPU（コア）= JBoss のプロセスが区間に使った CPU 時間 ÷ 経過時間 (アプリ = HTTP 処理・HTTP I/O・EE・その他のスレッド)。取り分 = タスク定義から求めたこのコンテナの CPU (vCPU)、JVM の CPU 数 = JVM が前提にしている CPU の数 (cpu_env.csv)。実行可能 = CPU を使っている・待っているスレッドの数 (VM 全体)。steal・PSI (CPU を待った時間の割合)・スロットリング (cgroup の CPU 上限で止められた時間) は、空欄 = この環境では取得できない項目です。') 1 $T4 @(
+        $sh = Build-Sheet $TB['cpu_sched'] '③CPUスケジューリング' 'CPU の使い方と待ち（/proc・cgroup、時系列）' ('③ /proc/stat・/proc/loadavg・/proc/<pid>/task・cgroup の cpu.stat と PSI。JBoss の CPU（コア）= JBoss のプロセスが区間に使った CPU 時間 ÷ 経過時間 (アプリ = HTTP 処理・HTTP I/O・EE・その他のスレッド)。アプリ・GC・JIT は用途別の内訳の一部で、JBoss 内部 (管理・トランザクションなど)・JVM 内部・JFR のスレッドはどれにも入らないため、合計とは一致しません (全部の用途は ③JBossスレッド)。JBoss の CPU の空欄は、前回の値が無く計算できない区間 (JBoss の起動直後など) です。取り分 = タスク定義から求めたこのコンテナの CPU (vCPU)、JVM の CPU 数 = JVM が前提にしている CPU の数 (cpu_env.csv)。実行可能 = CPU を使っている・待っているスレッドの数 (VM 全体)。steal・PSI (CPU を待った時間の割合)・スロットリング (cgroup の CPU 上限で止められた時間) は、空欄 = この環境では取得できない項目です。') 1 $T4 @(
             (CT), (C 'cpus' '基本' 'CPU 数（OS）' 'cpus' 'int' 8 'raw' 'cpus'),
             (C 'jc' 'JBoss の CPU（コア）' '合計' 'jboss_cpu_cores' 'dec2' 8 'raw' 'jboss_cpu_cores'),
             (C 'ap' 'JBoss の CPU（コア）' 'アプリ' 'app_cpu_cores' 'dec2' 8 'raw' 'app_cpu_cores'),
@@ -5241,7 +5284,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($null -ne $jtS) { $t3 = 'JVM (user + system) は最大 ' + (N1 $jtS.Max) + '%' + (PeakP $shF 'jt') + '・平均 ' + (N1 $jtS.Avg) + '%' }
             if ($null -ne $mtS) { $t3 += $(if ($t3 -ne '') { '、' } else { '' }) + 'マシン全体は最大 ' + (N1 $mtS.Max) + '%' }
             if ($t3 -ne '') { $t3 += ' でした (この JVM が見ている CPU 全体を 100% とした値)。' }
-            Add-Chart 'JVM の CPU（%）' '%' '#,##0' @((Sr 'JVM user' $shF 'ju'), (Sr 'JVM system' $shF 'js'), (Sr 'マシン全体' $shF 'mt')) 100 -desc $t3
+            Add-Chart 'JVM の CPU（%、全 CPU）' '%' '#,##0' @((Sr 'JVM user' $shF 'ju'), (Sr 'JVM system' $shF 'js'), (Sr 'マシン全体' $shF 'mt')) 100 -desc $t3
             $exS = ColStat $shF 'exs'; $t4 = ''
             if ($null -ne $exS) { $t4 = (SD '例外の発生' $shF 'exs' $null ' 件/秒') + $(if ($exS.Avg -ge 100) { ' で、平均が毎秒 100 件を超えています。スタックトレースの作成で CPU を使っているため、JFR を JDK Mission Control で開いて発生源を確認してください。' } else { ' で、多くはありません (目安: 平均 100 件/秒 未満)。' }) }
             Add-Chart '例外の発生（毎秒）' '件/秒' '#,##0' @((Sr '例外' $shF 'exs')) -desc $t4
@@ -5428,7 +5471,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $stS = ColStat $sh 'cst'; $cwS = ColStat $sh 'cw'; $t3 = ''
         if ($null -ne $stS) { $t3 = 'steal (ほかの VM に CPU を取られた時間) は最大 ' + (N1 $stS.Max) + '%' + (PeakP $sh 'cst') + '・95% 値 ' + (N1 $stS.P95) + '%' + $(if ($stS.P95 -ge 10) { ' で、ほかの VM に CPU を取られています (注意)。' } else { ' で、問題ありません (目安 10% 未満)。' }) }
         if ($null -ne $cwS) { $t3 += 'iowait (ディスク I/O の待ち) は最大 ' + (N1 $cwS.Max) + '%' + $(if ($cwS.Max -ge 10) { ' で、I/O 待ちが多い時間があります。' } else { ' です。' }) }
-        Add-Chart 'CPU の steal・iowait（%）' '%' '#,##0.0' @((Sr 'steal' $sh 'cst'), (Sr 'iowait' $sh 'cw')) -desc $t3
+        Add-Chart 'CPU の steal・iowait（%、全 CPU）' '%' '#,##0.0' @((Sr 'steal' $sh 'cst'), (Sr 'iowait' $sh 'cw')) -desc $t3
         $psS = ColStat $sh 'ps'; $thrN = Z (ColSum $sh 'ct'); $thrMs = Z (ColSum $sh 'ctm')
         if ($null -eq $psS) { $t4 = 'PSI (CPU を待った時間の割合) はこの環境では取得できませんでした (線がありません)。' }
         else { $t4 = 'PSI some (CPU を待ったスレッドがあった時間の割合) は最大 ' + (N1 $psS.Max) + '%' + (PeakP $sh 'ps') + '・95% 値 ' + (N1 $psS.P95) + '%' + $(if ($psS.P95 -ge 20) { ' で、CPU を待つ時間が長い状態です (注意)。' } else { ' です (目安 20% 未満)。' }) }
@@ -5441,7 +5484,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $secJfrTop = New-Object System.Collections.Generic.List[object]
     $avgMs = @('total_ms,count', '平均（ms）', 'dec2', { [PerfRpt]::Div([PerfRpt]::GD($t, $r, 'total_ms'), [PerfRpt]::GD($t, $r, 'count')) })
     if ($AT.ContainsKey('jfr_hot_methods')) {
-        Add-CsvSection $secJfrTop $AT['jfr_hot_methods'] 'CPU を使ったメソッド（実行サンプルの上位）' 'JFR の jdk.ExecutionSample (実行中のスレッドを一定間隔で見て、そのとき動いていたメソッドを数えたもの)。割合 = 全サンプルに対する割合。JDK の内部のメソッドも含みます。' @(
+        Add-CsvSection $secJfrTop $AT['jfr_hot_methods'] 'CPU を使ったメソッド（実行サンプルの上位、JDK 内部を含む）' 'JFR の jdk.ExecutionSample (実行中のスレッドを一定間隔で見て、そのとき動いていたメソッドを数えたもの)。割合 = 全サンプルに対する割合。メソッド = そのとき実行していたメソッド (スタックの先頭) で、アプリが JDK のメソッドを呼んでいた間は JDK のメソッドとして数えます (アプリのどこから呼んだかは .jfr を JDK Mission Control で見てください)。' @(
             @('rank', '順位', 'int'), @('', '種類', 'textc', { 'CPU' }), @('samples', 'サンプル数', 'int'),
             @('pct', '割合（%）', 'dec1'), @('method', 'メソッド', 'wrap+')
         ) -limit 50
@@ -6148,7 +6191,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $xUnitNote = $(if ($script:ChartTimeUnitEff -eq '1h') { '、横軸目盛: 1時間単位（横広 1 列レイアウト）' } elseif ($script:ChartTimeUnitEff -ne 'auto') { '、横軸目盛: ' + (Get-ChartTimeUnitLabel $script:ChartTimeUnitEff) } else { '' })
                 Add-TextEntry $zip $ent (Write-ChartsSheet $zip $idx $b.Name ('グラフ　' + $who.Label + '　' + $who.LogId) ('時間軸は全グラフ共通 (' + $range + '、' + $tzNote + $xUnitNote + ')。モノトーン表示のため線の種類で系列を区別しています (実線 → 破線 → 点線 → 長破線 → 一点鎖線 の順)。各グラフの下の「概況」は、そのグラフのデータから読み取れる状況です。元データは各シートにあります。') $true)
             }
-            'jfrtop' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の上位（CPU・ロック・I/O・VM の操作）' ('② JFR (Flight Recorder) の記録全体の集計 (perf-metrics.sh jfr-csv)。' + $jfrNote) @(6, 14, 10, 12, 10, 10, 60, 64) $secJfrTop $T2 'landscape' $false) }
+            'jfrtop' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の上位（CPU・ロック・I/O・VM の操作）' ('② JFR (Flight Recorder) の記録全体の集計 (perf-metrics.sh jfr-csv)。' + $(if ($filtered) { '-From / -To の期間指定は反映されません。' } else { '' }) + $jfrNote) @(6, 14, 10, 12, 10, 10, 60, 64) $secJfrTop $T2 'landscape' $false) }
             'jfrrec' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の記録' '② JFR の記録ファイル・JVM の情報・イベントの件数。.jfr は JDK Mission Control で開けます。' @(14, 40, 12, 19, 19, 80) $secJfrRec $T2 'landscape' $false) }
             'cpujudge' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name '④ -XX:ActiveProcessorCount の要否' '④ Fargate は CPU を上限 (クォータ) ではなく CPU シェア (取り分の比率) で配分するため、JVM は cgroup から CPU の上限を読めず、タスクの VM の CPU 数をそのまま使います (JDK 19 以降と、17.0.5・11.0.17 以降の更新版は CPU シェアを CPU 数の計算に使いません: JDK-8281181。元に戻すオプション UseContainerCpuShares も JDK 21 では削除済み)。JVM が CPU を多く見積もると、GC・JIT・Undertow のスレッドが取り分に対して多すぎて CPU を奪い合います。perf-metrics.sh はタスク定義 (ECS タスクメタデータ v4) から取り分を求め、JVM が認識した CPU 数と比べて判定しています。' @(42, 18, 12, 12, 12, 12, 70) $secCpu $T4 'landscape' $false) }
             'meta' { Add-TextEntry $zip $ent (Write-MetaSheet $idx $meta $dir $b.Hidden $metaOk $jvmInfoOk $metaRaw) }
@@ -6232,7 +6275,7 @@ P|・時刻は既定で、レポートを作成した PC のタイムゾーン�
 P|・シート名の ① ～ ④ は収集の区分です。① jboss-cli (JBoss の統計)、② jstat・jcmd・JFR (JVM)、③ top・ps・/proc (OS から見たプロセス・スレッド・CPU の待ち)、④ CPU 数の判定 (-XX:ActiveProcessorCount)。
 P|・各データシートは 4 行目が分類、5 行目が見出し、6 行目が元の CSV の列名です。6 行目にオートフィルターがあります。グラフは「グラフ」シートにまとめ、時間軸を全グラフで揃えています。
 P|・「グラフ」シートの各グラフの下の「概況」は、そのグラフのデータ (最大・平均・最大になった時刻・期間の前後の変化) と、所見・詳細分析の判定から、読み取れる状況を自動で文章にしたものです。Y 軸の目盛りは値の大きさに合わせて小数の桁数を変えています (例: 0.00・0.02・0.04 … は 0.02 刻み。CPU のコアなら 0.02 コア = CPU 1 個の 2%)。
-P|・「区間」は前回の取得からの増分です。累計カウンタが減った場合 (サーバーの再起動・統計のクリア) は、その回の値をそのまま増分として扱います。「毎秒」は区間の増分 ÷ 経過秒です。
+P|・「区間」は前回の取得からの増分です。値が取れなかった回 (jboss-cli が応答しなかった回など) は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。累計カウンタが減った場合 (サーバーの再起動・統計のクリア) は、その回の値をそのまま増分として扱います。「毎秒」は区間の増分 ÷ 経過秒です (値が取れなかった回をはさんだときは、その間を含めた秒数)。
 P|・95% 値は、期間中の取得値を小さい順に並べたときに 95% の位置にある値です (ときどき起きる最大値に引きずられない「ほぼ最大」)。
 B|
 H|シートの一覧
@@ -6252,6 +6295,14 @@ TH|分析|評価の基準|推奨値の求め方
 T|CPU（推奨コア数）|負荷中 (JBoss の CPU が期間中の最大の 25% 以上) の 95% 値が、このコンテナの取り分の 100% 超 (または CPU の待ちがあって 80% 超) = 不足、80% 超 = 余裕が少ない、35% 未満 = 減らせる。CPU の待ち = 実行可能なスレッド > CPU 数・PSI 10% 以上・steal 5% 以上・スロットリング・VM の idle 5% 以下 (それぞれ 95% 値)|負荷中の 95% 値 ÷ 70% (CPU の待ちがあれば × 1.2) を 0.25 vCPU 単位に切り上げ (下限 0.5 vCPU)。タスクのサイズは、ほかのコンテナの cpu と合わせた Fargate のサイズ。ActiveProcessorCount = 推奨の取り分を四捨五入 (最小 1)
 T|ヒープメモリ|Full GC (System.gc() 以外)・ライブデータ量が最大ヒープの 50% 以上・GC 時間率 5% 以上・GC 直後のヒープが 85% 以上 = 不足、ライブデータ量 35% 以上・GC 時間率 2% 以上 = 余裕が少ない、ライブデータ量 12% 未満・GC 時間率 1% 未満 (最大ヒープ 1 GB 以上) = 減らせる。JVM 全体のメモリ (RSS の実測、無ければ推定) ÷ コンテナのメモリ上限|ライブデータ量 (期間の後半の、GC 直後のヒープ・Old 使用量の最小値) の 3.5 倍、かつ現在の 1.5 倍 (不足) / 1.25 倍 (余裕が少ない) 以上を 256 MB 単位に切り上げ。-Xms は -Xmx と同じ値。コンテナの memory = (最大ヒープ + ヒープ以外) ÷ 0.9
 T|DB 接続プール|待ち・取得失敗あり = 不足、待ちは無いが使用中が最大プールに到達 = 上限に到達、同時使用の最大が最大プールの 80% 以上 = 余裕が少ない、30% 未満 (最大プール 10 超) = 減らせる|必要な接続数 = 区間ごとの「平均使用接続数 + 平均待ちスレッド数」の最大 (リトルの法則)。不足 = 必要な接続数 × 1.2 と 現在 × 1.25 の大きいほう、上限に到達 = 現在 × 1.25、余裕が少ない = 同時使用の最大 × 1.25。HTTP の処理スレッド + EE・EJB のスレッドの上限を超えない。最小プール = 負荷中の平均使用接続数 (接続の作成があったとき)
+B|
+HIF|③top概要,③topプロセス,③topスレッド,③ps,③CPUスケジューリング,③JBossスレッド,②JVM統計（JFR）,①JVM（CLI）|CPU の値の単位
+TH|表示|読み方 (シートによって 100% の意味が違います)|シート
+TIF|③top概要,③topプロセス,③topスレッド,③ps|CPU%（1 コア = 100）|プロセス・スレッドの CPU 使用率。1 コアを使い切ると 100% で、2 コアを使えば 200% になります (最大は CPU 数 × 100%)。
+TIF|③top概要,③CPUスケジューリング|CPU（%、全 CPU）|VM の CPU 全体を 100% とした内訳です (user・system・iowait・steal・idle などを足すと 100%)。
+TIF|③CPUスケジューリング,③JBossスレッド|CPU（コア）・取り分（vCPU）|% ではなく CPU の個数です。1.00 = CPU 1 個を使い切った量 (CPU% ÷ 100)。取り分と同じ単位で比べます。
+TIF|②JVM統計（JFR）|JVM の CPU（%、全 CPU）|JFR で測った JVM の CPU。この JVM が見ているマシン全体の CPU を 100% とした値です (4 CPU で 1 コアを使い切ると 25%)。CPU%（1 コア = 100）とはそのまま比べられません。
+TIF|③top概要,③CPUスケジューリング,①JVM（CLI）|ロードアベレージ|実行中・実行待ちのプロセス数の平均。OS から見える CPU の数と比べます (このコンテナの取り分 (vCPU) とは比べません)。
 B|
 H|Container Insights（拡張）との分担
 P|・CloudWatch Container Insights (拡張された可観測性) で確認できる、タスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワークの送受信量・ストレージの読み書き量・再起動回数などは、このブックでは扱いません (perf-metrics.sh も取得しません)。Undertow の送受信バイト数もネットワーク転送量と重なるため取得していません。
@@ -6300,10 +6351,23 @@ function Write-LegendSheet([int]$sheetIdx, $book, [string]$usedNote) {
     $widths = @(34, 72, 48)
     $names = @($book | Where-Object { -not $_.Hidden } | ForEach-Object { $_.Name })
     $secs = New-Object System.Collections.Generic.List[object]
-    $sec = $null
+    $sec = $null; $skip = $false
     foreach ($ln in ($LegendText -split "`r?`n")) {
         if ($ln -eq '') { continue }
         $a = $ln.Split('|')
+        # HIF|シート名,…|見出し = そのシートのどれかがあるときだけ、次の見出しまでを載せる
+        if ($a[0] -eq 'HIF') {
+            $skip = -not @($a[1].Split(',') | Where-Object { $names -contains $_ }).Count
+            if ($skip) { continue }
+            $a = @('H', $a[2])
+        } elseif ($a[0] -eq 'H') { $skip = $false }
+        if ($skip) { continue }
+        # TIF|シート名,…|列 1|列 2 = そのシートのどれかがあるときだけ載せる表の行 (列 3 = そのうちブックにあるシート)
+        if ($a[0] -eq 'TIF') {
+            $tifIn = @($a[1].Split(',') | Where-Object { $names -contains $_ })
+            if ($tifIn.Count -eq 0) { continue }
+            $a = @('T', $a[2], $a[3], ($tifIn -join '・'))
+        }
         # PIF|シート名,…|文 = そのシートのどれかがあるときだけ、PNOT = どれも無いときだけ載せる
         if ($a[0] -eq 'PIF' -or $a[0] -eq 'PNOT') {
             $hit = $false; foreach ($nm in $a[1].Split(',')) { if ($names -contains $nm) { $hit = $true } }
@@ -7856,10 +7920,10 @@ $GuideText = @'
 ①トランザクション|①||cli_transactions.csv|cli_transactions.csv があるとき|タイムアウト・ヒューリスティックは要対応です。
 ①JVM（CLI）|①||cli_jvm.csv|cli_jvm.csv があるとき|応答 0 の行は jboss-cli が応答しなかった回 (高負荷・長い GC 停止・停止中) で、OS スレッド数だけを記録しています。
 ②ヒープ・GC（jstat）|②||jvm_jstat_gc.csv|jvm_jstat_gc.csv があるとき|G1 は Old の容量が使用量に合わせて伸び縮みするため、Old の逼迫は「Old ÷ 最大ヒープ」で見ます。Full GC は要対応です。
-②ヒープ（jcmd）|②||jvm_jcmd_heap.csv|jvm_jcmd_heap.csv があるとき|使っている GC に無い項目の列は省きます。
+②ヒープ（jcmd）|②||jvm_jcmd_heap.csv|jvm_jcmd_heap.csv があるとき|使っている GC に無い項目・この収集データに値の無い項目の列は省きます (JDK 21 の G1 の予約は、perf-metrics.sh 3.2.0 からヒープの範囲のアドレスで求めます)。
 ②コードキャッシュ|②||jvm_codecache.csv|jvm_codecache.csv があるとき|満杯の回数が 1 以上なら、JIT コンパイルが止まり処理が遅くなっています (要対応)。
 ②NMT|②||jvm_nmt.csv|PERF_NMT=summary で収集したとき|NMT は JVM が 5〜10% 程度重くなるため、確認の試験でだけ有効にします。
-②スレッド状態|②||jvm_thread_states.csv|jvm_thread_states.csv があるとき|用途はスレッド名で分類しています。DB 接続待ちのスレッドが 1 以上なら、接続プールの不足を示します。
+②スレッド状態|②||jvm_thread_states.csv|jvm_thread_states.csv があるとき|用途はスレッド名で分類しています (③JBossスレッド と同じ分類)。数えるのは Java スレッドだけで、GC のスレッドは含みません。DB 接続待ちのスレッドが 1 以上なら、接続プールの不足を示します。
 ②GC（JFR）|②||jfr_gc.csv|jfr_gc.csv があるとき (perf-metrics.sh jfr-csv、または -ConvertJfr)|最長停止 200 ms 以上は、G1 の停止目標 (MaxGCPauseMillis の既定値 200 ms) を超えています。
 ②JVM統計（JFR）|②||jfr_stats.csv|jfr_stats.csv があるとき|値の無い列は省きます。CPU 制限の列は、JVM がコンテナと判定したとき (cgroup に CPU の上限がある) だけ値が入ります。
 ②JFR上位|②|||jfr_hot_methods.csv・jfr_contention.csv・jfr_io.csv・jfr_vm_operations.csv のいずれかがあるとき|JFR の記録全体の集計で、-From / -To の期間指定は反映されません。
@@ -7870,7 +7934,7 @@ $GuideText = @'
 ③ps|③||os_ps.csv|os_ps.csv があるとき|%CPU は起動からの平均です (今の負荷は ③topプロセス を見ます)。
 ③JBossスレッド|③||os_jboss_threads.csv|os_jboss_threads.csv があるとき|非自発的なコンテキストスイッチが多いと CPU 不足です。
 ③FD・TCP|③||os_jboss_proc.csv|os_jboss_proc.csv があるとき|CLOSE_WAIT が増え続けるならクローズ漏れです。ファイル記述子の使用率 80% 以上は要対応です。
-③CPUスケジューリング|③|||cpu_sched.csv があるとき (取り分・JVM の CPU 数は cpu_env.csv、無ければ perf_meta.csv・collector.log)|steal・PSI・スロットリングの空欄は、その環境では取得できない項目です。
+③CPUスケジューリング|③|||cpu_sched.csv があるとき (取り分・JVM の CPU 数は cpu_env.csv、無ければ perf_meta.csv・collector.log)|steal・PSI・スロットリングの空欄は、その環境では取得できない項目です。JBoss の CPU の空欄は、前回の値が無く計算できない区間 (JBoss の起動直後など) です。アプリ・GC・JIT は用途別の内訳の一部で、合計とは一致しません (全部の用途は ③JBossスレッド)。
 ④CPU判定|④||cpu_env.csv|cpu_env.csv があるとき|cpu_env.csv が無いときはシートを作りません (判定はサマリーに collector.log の RESULT 行から表示します)。
 収集ログ|共通||collector.log|collector.log があるとき|行の形式が「日時 [perf-metrics] [収集] レベル 内容」でないとき、空欄になる時刻・収集・レベルの列は省き、「内容」の列だけを載せます。
 収集情報|共通||perf_meta.csv・jvm_info.txt|常に (期待されるデータが無いときは非表示)|期待されるデータ (perf_meta.csv の perf・container・ecs などの値、jvm_info.txt) が無いときは、シートを非表示にして凡例にも載せません。Excel の「再表示」で中身を確認できます。
@@ -8057,7 +8121,7 @@ GC 時間（区間、ミリ秒）|||区間の GC の時間。期間全体の GC 
 JIT コンパイル（区間）|||区間に JIT でコンパイルしたメソッドの数とコンパイルの時間。起動直後・負荷の始めに多く、その後減るのが正常 (ウォームアップ) です。|期間の後半にも多い → ウォームアップ中のまま測定している可能性があります (測定の前にウォームアップの負荷を流します)。
 GC ごとの停止時間（ミリ秒）|||GC 1 回ごとの、アプリのスレッドが止まった最長の時間 (横軸は GC の時刻)。|200 ms 以上 → ▲ 注意 (G1 の停止目標 MaxGCPauseMillis=200 を超過)、1 秒以上 → ■ 要対応。
 GC 直後のヒープ（MB）|||GC 直後のヒープは、使われ続けているデータ (ライブデータ) の量に近い値です。最大ヒープはその 3〜4 倍が目安です。|95% 値が最大ヒープの 85% 以上 → ▲ 注意 (ヒープ不足・リーク)。下限が期間の後半に増える → リークの疑い。
-JVM の CPU（%）|||JVM user・JVM system・マシン全体の CPU 使用率 (この JVM が見ている CPU 全体を 100%)。|JVM の CPU が 100% 近くに張り付く → CPU 不足 (「③CPUスケジューリング」・サマリーの詳細分析: CPU で確認します)。
+JVM の CPU（%、全 CPU）|||JVM user・JVM system・マシン全体の CPU 使用率 (この JVM が見ている CPU 全体を 100%)。|JVM の CPU が 100% 近くに張り付く → CPU 不足 (「③CPUスケジューリング」・サマリーの詳細分析: CPU で確認します)。
 例外の発生（毎秒）|||1 秒あたりに作られた例外 (Throwable) の数。業務で使う例外も含みます。|平均 100 件/秒 以上 → ● 参考 (スタックトレースの作成で CPU を使っています。JFR を JDK Mission Control で開いて発生源を確認します)。
 スレッドの開始・クラスのロード（区間）|||区間に開始したスレッドとロードしたクラスの数。起動直後・負荷の始めに多く、その後落ち着くのが正常です。|期間の終わりにもスレッドが作られ続ける → スレッドプールを使わずにスレッドを作る処理がある可能性があります。
 コンテキストスイッチ（毎秒、OS 全体）|||OS 全体の 1 秒あたりのコンテキストスイッチの回数。JBoss のスレッドが CPU を取り上げられた回数は「③JBossスレッド」の非自発的なコンテキストスイッチで見ます。|－
@@ -8077,15 +8141,15 @@ TCP 接続（JBoss）|||確立 (受信側 = JMeter などからの接続・送�
 TIME_WAIT（タスク全体）・ファイル記述子|||TIME_WAIT (タスク全体) と、JBoss が開いているファイル記述子 (ソケットを含む) の数。|TIME_WAIT 1000 以上 → 接続を使い回さずに張り直しています (● 参考。JMeter の Keep-Alive を確認します)。ファイル記述子が上限の 80% 以上 → ■ 要対応。増え続ける → クローズ漏れ。
 JBoss の CPU 使用量と取り分（コア）|||JBoss 合計・アプリ・GC・JIT の CPU (コア) と、取り分 (水平の線 = タスク定義から求めたこのコンテナの vCPU)。Fargate は、ほかのコンテナが CPU を使っていなければ取り分を超えて使えます。|負荷中の 95% 値が取り分の 100% 超 (CPU の待ちがあれば 80% 超) → CPU 不足 (サマリーの詳細分析: CPU)。
 実行可能なスレッドと CPU 数|||VM 全体の実行可能なスレッド (CPU を使っている・待っている)、JBoss の実行中のスレッド、OS の CPU 数、JVM が認識した CPU 数。|実行可能なスレッドの 95% 値が CPU 数を超える → CPU の空き待ち (▲ 注意)。JVM の CPU 数が取り分の 1.5 倍を超える → GC・JIT・Undertow のスレッドが多めに作られます (④)。
-CPU の steal・iowait（%）|||steal = ほかの VM に CPU を取られた時間、iowait = ディスク I/O の待ちの割合 (VM の全 CPU = 100%)。|steal の 95% 値 10% 以上 → ▲ 注意。iowait 10% 以上 → I/O 待ちが多い時間があります。
+CPU の steal・iowait（%、全 CPU）|||steal = ほかの VM に CPU を取られた時間、iowait = ディスク I/O の待ちの割合 (VM の全 CPU = 100%)。|steal の 95% 値 10% 以上 → ▲ 注意。iowait 10% 以上 → I/O 待ちが多い時間があります。
 CPU の待ち（PSI）・スロットリング|||PSI some avg10 = CPU を待ったスレッドがあった時間の割合 (取得できる環境だけ。線が無い = 取得できない)、スロットリング = cgroup の CPU 上限で止められた時間。Fargate は CPU の上限を使わないため、スロットリングは通常 0 です。|PSI の 95% 値 20% 以上 → ▲ 注意。スロットリングあり → ▲ 注意。
-@AUX|②JFR上位|CPU を使ったメソッド|CPU を使ったメソッド（実行サンプルの上位）
+@AUX|②JFR上位|CPU を使ったメソッド|CPU を使ったメソッド（実行サンプルの上位、JDK 内部を含む）
 （全体）|JFR の jdk.ExecutionSample (実行中のスレッドを一定間隔で見て、そのとき動いていたメソッドを数えたもの) の上位 50 件。|JFR の記録全体の集計で、-From / -To は反映されません。
 順位|割合の大きい順。
 種類|CPU (実行サンプル)。
 サンプル数|そのメソッドが動いていた回数。
 割合（%）|全サンプルに対する割合。大きいメソッドほど CPU を使っています。
-メソッド|クラス名.メソッド名 (JDK の内部のメソッドも含みます)。
+メソッド|クラス名.メソッド名。サンプルを取ったときに実行していたメソッド (スタックの先頭) で、JDK の内部のメソッドも含みます (アプリが JDK のメソッドを呼んでいた間は JDK のメソッドに数えます)。
 @AUX|②JFR上位|ロック・待ちの上位|ロック・待ちの上位
 （全体）|ロックの待ち・java.util.concurrent の待ちの、待ち時間の合計が長い順の上位 50 件 (仕事を待っているだけのスレッドプールの待ちは除く)。|合計が大きい場所は、同時実行を妨げている箇所です。
 順位|待ち時間の合計が長い順。
@@ -8333,7 +8397,7 @@ gc|GC のスレッド
 jit|JIT コンパイラーのスレッド (C1・C2)
 jfr|JFR (Flight Recorder) のスレッド
 vm|JVM 内部のスレッド (VM Thread・Service Thread など)
-jvm|JVM 内部のスレッド (VM Thread・GC・JIT・Service Thread など)
+jvm|JVM 内部の Java スレッド (Reference Handler・Finalizer・Service Thread など。perf-metrics.sh 3.1.0 までの収集では JIT コンパイラー・JFR のスレッドも含む)
 other|その他のスレッド (アプリが作ったスレッドなど)
 @COL|①DB接続プール
 name|データソースの名前 (jboss-cli の data-source / xa-data-source)。
@@ -8706,13 +8770,16 @@ cp|すべての行で空欄なら、この列は載せません。
 lv|すべての行で空欄なら、この列は載せません (そのときは WARN / ERROR の件数を所見に出しません)。
 ms|時刻・収集・レベルの列がすべて空欄のときは、この列だけを載せます。
 @GLOS
-区間|前回の取得から今回の取得までの間。累計のカウンタは前回からの増分 (Δ) を区間の値にします。値が減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。|データシート全般
+区間|前回の取得から今回の取得までの間。累計のカウンタは前回からの増分 (Δ) を区間の値にします。値が取れなかった回は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。値が減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。|データシート全般
 毎秒|区間の増分 ÷ 経過秒。|データシート全般
 累計|統計の有効化 (または JVM の起動) からの合計・最大。|データシート全般
 95% 値|期間中の取得値を小さい順に並べたとき 95% の位置にある値。ときどき起きる最大値に引きずられない「ほぼ最大」。|サマリー
 負荷中|JBoss の CPU 使用量が期間中の最大の 25% 以上 (かつ 0.05 コア以上) だった取得。推奨コア数の計算に使います。|サマリー (詳細分析: CPU)
 取り分|タスク定義から求めた、このコンテナが使える CPU (vCPU)。Fargate は CPU を上限 (クォータ) ではなくシェア (取り分の比率) で配分するため、ほかのコンテナが CPU を使っていないと取り分を超えて使えます。|③CPUスケジューリング・④CPU判定
 vCPU・CPU ユニット|ECS の CPU の単位。1 vCPU = 1024 CPU ユニット。|サマリー・④CPU判定
+CPU%（1 コア = 100）|top・ps のプロセス・スレッドの CPU 使用率。1 コアを使い切ると 100% で、2 コアを使えば 200% になります (最大は CPU 数 × 100%)。|③top概要・③topプロセス・③topスレッド・③ps
+CPU（%、全 CPU）|VM の CPU 全体を 100% とした内訳 (user・system・iowait・steal・idle などを足すと 100%)。JFR の JVM の CPU も、その JVM が見ているマシン全体を 100% とした値です (4 CPU で 1 コアを使い切ると 25%)。CPU%（1 コア = 100）とはそのまま比べられません。|③top概要・③CPUスケジューリング・②JVM統計（JFR）
+CPU（コア）|% ではなく CPU の個数。1.00 = CPU 1 個を使い切った量 (CPU% ÷ 100)。取り分 (vCPU) と同じ単位で比べます。|③CPUスケジューリング・③JBossスレッド・サマリー
 ActiveProcessorCount|JVM が前提にする CPU 数を指定する JVM オプション (-XX:ActiveProcessorCount=N)。GC・JIT・Undertow のスレッド数がこの数から決まります。|サマリー・④CPU判定
 ライブデータ量|GC で回収できない (使われ続けている) オブジェクトの量。期間の後半の GC 直後のヒープ・Old 使用量の最小値から推定します。最大ヒープはその 3〜4 倍が目安。|サマリー (詳細分析: ヒープ)・②GC（JFR）
 GC 時間率|区間の GC の時間 ÷ 経過時間。アプリが止まっていた割合の目安で、5% 以上は注意。|②ヒープ・GC（jstat）
@@ -8728,7 +8795,7 @@ PSI|Pressure Stall Information。CPU を待った時間の割合 (some = 一部�
 steal|ほかの VM に CPU を取られた時間の割合。多いとホストの CPU が混んでいます。|③top概要・③CPUスケジューリング
 スロットリング|cgroup の CPU の上限 (クォータ) で止められた時間。|③CPUスケジューリング・②JVM統計（JFR）
 非自発的なコンテキストスイッチ|スレッドが実行中に CPU を取り上げられた回数。多いと CPU が足りていません。|③JBossスレッド
-ロードアベレージ|実行中・実行待ち (・ディスク待ち) のプロセス数の平均 (1・5・15 分)。CPU 数より大きいと CPU の待ちがあります。|③top概要・①JVM（CLI）
+ロードアベレージ|実行中・実行待ち (・ディスク待ち) のプロセス数の平均 (1・5・15 分)。OS から見える CPU の数より大きいと CPU の待ちがあります (このコンテナの取り分 (vCPU) とは比べません)。|③top概要・③CPUスケジューリング・①JVM（CLI）
 IronJacamar|JBoss の JCA (接続プール) の実装。最大プールの既定値は 20、取得タイムアウトの既定値は 30000 ms。|①DB接続プール
 Undertow・IO ワーカー|Undertow = JBoss の Web サーバー。IO ワーカー = その I/O スレッドと、リクエストを処理するタスクスレッド (default task-N)。|①HTTP・①IOワーカー
 リトルの法則|同時に使う数 = 取得の頻度 × 1 回の保持時間 (処理中のリクエスト数 = 毎秒のリクエスト × 平均応答時間)。必要な接続数と、平均応答時間の推定の計算に使います。|サマリー (詳細分析: DB 接続プール・主要指標)・①JVM（CLI）
@@ -8884,8 +8951,8 @@ function Gd-CalcText($sp) {
         'sum' { return ($ccS -join ' + ') + $ccT }
         'diff' { return $ccA + ' - ' + $ccB + $ccT }
         'ratio' { if ($ccDv -ne '') { return $ccA + ' ÷ ' + $ccB + ' (' + $ccB + ' が空欄のときは ' + $ccDv + ')' }; return $ccA + ' ÷ ' + $ccB }
-        'delta' { return '前回の取得からの ' + $ccA + ' の増分' + $ccT }
-        'rate' { return '前回の取得からの ' + $ccA + ' の増分 ÷ 経過秒' + $ccT }
+        'delta' { return '前回の取得 (値の無い回は飛ばす) からの ' + $ccA + ' の増分' + $ccT }
+        'rate' { return '前回の取得 (値の無い回は飛ばす) からの ' + $ccA + ' の増分 ÷ 経過秒' + $ccT }
         'dratio' { return $ccA + ' の増分 ÷ ' + $ccB + ' の増分' + $ccT }
         'dflt' { return $ccA + ' (空欄のときは既定値 ' + $ccDv + ')' }
         'const' { return '定数 (期間を通して同じ値)' }
@@ -9152,10 +9219,22 @@ function Gd-SheetXml($gs, [int]$idx) {
 }
 # 凡例の文 ($LegendText) を見出しごとに (PIF / PNOT は、作成したブックのシート names で選ぶ)
 function Gd-Legend([string[]]$names) {
-    $lgR = @{}; $lgS = $null
+    $lgR = @{}; $lgS = $null; $lgSkip = $false
     foreach ($lgLn in ($LegendText -split "`r?`n")) {
         if ($lgLn -eq '') { continue }
         $lgA = $lgLn.Split('|')
+        # HIF / TIF は Write-LegendSheet と同じ (そのシートがあるときだけの見出し・表の行)
+        if ($lgA[0] -eq 'HIF') {
+            $lgSkip = -not @($lgA[1].Split(',') | Where-Object { $names -contains $_ }).Count
+            if ($lgSkip) { continue }
+            $lgA = @('H', $lgA[2])
+        } elseif ($lgA[0] -eq 'H') { $lgSkip = $false }
+        if ($lgSkip) { continue }
+        if ($lgA[0] -eq 'TIF') {
+            $lgIn = @($lgA[1].Split(',') | Where-Object { $names -contains $_ })
+            if ($lgIn.Count -eq 0) { continue }
+            $lgA = @('T', $lgA[2], $lgA[3], ($lgIn -join '・'))
+        }
         if ($lgA[0] -eq 'PIF' -or $lgA[0] -eq 'PNOT') {
             $lgHit = $false; foreach ($lgNm in $lgA[1].Split(',')) { if ($names -contains $lgNm) { $lgHit = $true } }
             if ($lgHit -ne ($lgA[0] -eq 'PIF')) { continue }

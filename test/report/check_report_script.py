@@ -6,6 +6,8 @@
   - no tab characters
   - the SHA-256 in $JfrJavaSha256 is the one of the PerfJfrCsv.java that perf-metrics.sh writes
     (perf-metrics.sh: printf '%s\n' "${PM_JFR_JAVA}"), so -ConvertJfr accepts it
+  - the thread-name groups of the report (C# ThreadGroup, used for top -H) are the same patterns, in the
+    same order, as tgroup in perf-metrics.sh (PM_TGROUP_AWK, used for /proc and jcmd Thread.print)
   - the file is UTF-8 (BOM) with CRLF line endings
 
 usage: python test/report/check_report_script.py
@@ -48,6 +50,31 @@ m = re.search(r"\$JfrJavaSha256 = @\(([^)]*)\)", s)
 found = re.findall(r"'([0-9A-F]{64})'", m.group(1)) if m else []
 if expect not in found:
     problems.append('report: $JfrJavaSha256 %s does not contain the PerfJfrCsv.java hash %s of perf-metrics.sh' % (found, expect))
+
+
+def alternatives(regex):
+    """'^(A|B)' -> ['^A', '^B'], '( X$| Y$)' -> [' X$', ' Y$'], awk's '\\/' -> '/'."""
+    regex = regex.replace('\\/', '/')
+    if regex.startswith('^(') and regex.endswith(')'):
+        return ['^' + a for a in regex[2:-1].split('|')]
+    if regex.startswith('(') and regex.endswith(')'):
+        return regex[1:-1].split('|')
+    return [regex]
+
+
+# perf-metrics.sh: if (n ~ /re/ [|| n ~ /re/]) return "group"
+a = pm.index("PM_TGROUP_AWK='")
+awk_body = pm[a:pm.index(nl + "'" + nl, a)]
+shell_groups = []
+for cond, group in re.findall(r'if \((n ~ /.*/)\) return "([a-z-]+)"', awk_body):
+    pats = [p for r in re.findall(r'n ~ /(.*?)/(?: \|\||$)', cond) for p in alternatives(r)]
+    shell_groups.append((group, sorted(pats)))
+# report: static readonly Regex TgXx = new Regex("re", ...); ThreadGroup: if (TgXx.IsMatch(n)) return "group";
+cs_regex = {name: rx.replace('\\\\', '\\') for name, rx in re.findall(r'static readonly Regex (Tg\w+) = new Regex\("(.*?)", RegexOptions', s)}
+cs_groups = [(group, sorted(alternatives(cs_regex.get(name, '?'))))
+             for name, group in re.findall(r'if \((Tg\w+)\.IsMatch\(n\)\) return "([a-z-]+)";', s)]
+if not shell_groups or shell_groups != cs_groups:
+    problems.append('report: the C# ThreadGroup %s differs from tgroup of perf-metrics.sh %s' % (cs_groups, shell_groups))
 
 for p in problems:
     print('NG ', p)

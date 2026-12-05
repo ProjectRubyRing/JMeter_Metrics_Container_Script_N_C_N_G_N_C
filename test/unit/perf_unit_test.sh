@@ -196,6 +196,52 @@ EOF
   check "状態の内訳の合計 = 全体" 'python3 -c "import csv,sys; r=[x for x in csv.DictReader(open(\"$T/jvm_thread_states.csv\")) if x[\"group\"]==\"all\"][0]; sys.exit(0 if sum(int(r[k]) for k in (\"runnable\",\"blocked\",\"waiting\",\"timed_waiting\"))<=int(r[\"total\"]) else 1)"'
   check "待機中のプールスレッドは busy に数えない (http-task の busy < 全体)" 'python3 -c "import csv,sys; r=[x for x in csv.DictReader(open(\"$T/jvm_thread_states.csv\")) if x[\"group\"]==\"http-task\"][0]; sys.exit(0 if int(r[\"busy\"])<int(r[\"total\"]) else 1)"'
   check "IdleRemover (プールの管理スレッド) を DB 接続待ちに数えない" '! grep -q ",db-pool-wait," "$T/jvm_thread_states.csv" || [ "$(grep ",db-pool-wait," "$T/jvm_thread_states.csv" | cut -d, -f4)" -lt 3 ]'
+  # 3.2.0: JIT コンパイラ (C1・C2) と JFR のスレッドは /proc と同じく jit・jfr (以前は jvm)。
+  # GC のスレッドは Thread.print では Java スレッドではない (#番号・状態が無い) ため数えない
+  check "用途: C1・C2 CompilerThread は jit (2 本)、JFR のスレッドは jfr (2 本)" 'grep -q ",jit,2,2,0,0,0,2$" "$T/jvm_thread_states.csv" && grep -q ",jfr,2," "$T/jvm_thread_states.csv"'
+  check "用途: GC のスレッド (Java スレッドではない) は数えず、gc の行を作らない" '! grep -q ",gc," "$T/jvm_thread_states.csv" && grep -q "^\"GC Thread#0\" os_prio" "$FX/jcmd/jcmd_f_wildfly35.out"'
+  check "用途: 用途別の合計 = 全体 (jit・jfr を足しても数え漏れ・二重がない)" 'python3 -c "import csv,sys; r=list(csv.DictReader(open(\"$T/jvm_thread_states.csv\"))); a=sum(int(x[\"total\"]) for x in r if x[\"group\"]==\"all\"); g=sum(int(x[\"total\"]) for x in r if x[\"group\"] not in (\"all\",\"db-pool-wait\")); sys.exit(0 if a==g==72 else 1)"'
+  check "G1 の予約 (ヒープ行のアドレスの範囲 0xe0000000〜0x100000000 = 524288K。NMT の Java Heap の予約と同じ)" '[ "$(col "$T/jvm_jcmd_heap.csv" 2 heap_reserved_kb)" = 524288 ] && [ "$(col "$T/jvm_nmt.csv" 3 reserved_kb)" = 524288 ]'
+  mkdir -p "$T/noaddr"; printf '%s\n' "$PM_JCMD_HEAP_H" > "$T/noaddr/jvm_jcmd_heap.csv"
+  printf 'garbage-first heap   total 449536K, used 225966K\n region size 1024K, 37 young (37888K), 1 survivors (1024K)\n' > "$T/noaddr/heap.out"
+  $AWK -v ts=t -v epoch=1 -v ms=1 -v dir="$T/noaddr" "$PM_JCMD_AWK" "$T/noaddr/heap.out"
+  check "G1 の予約: アドレスが無いヒープ行では空欄のまま" '[ "$(col "$T/noaddr/jvm_jcmd_heap.csv" 2 heap_total_kb)" = 449536 ] && [ "$(col "$T/noaddr/jvm_jcmd_heap.csv" 2 heap_reserved_kb)" = "" ]'
+  # 用途の定義は 1 つ (tgroup)。Thread.print のフル名と /proc・top -H の 15 文字の名前で同じ用途になる
+  cat > "$T/names.tsv" <<'EOF'
+C2 CompilerThread0	jit
+C1 CompilerThread12	jit
+JVMCI-native CompilerThread0	jit
+G1 Conc#0	gc
+G1 Refine#0	gc
+GC Thread#3	gc
+JFR Recorder Thread	jfr
+JFR Periodic Tasks	jfr
+VM Thread	vm
+VM Periodic Task Thread	vm
+Reference Handler	vm
+Monitor Deflation Thread	vm
+Notification Thread	vm
+Signal Dispatcher	vm
+Attach Listener	vm
+Common-Cleaner	vm
+process reaper	vm
+default task-100	http-task
+default I/O-12	http-io
+default Accept	http-io
+management-handler-thread - 1	jboss
+management task-1	jboss
+ServerService Thread Pool -- 80	jboss
+MSC service thread 1-8	jboss
+Reference Reaper #3	jboss
+Periodic Recovery	jboss
+DeploymentScanner-threads - 1	jboss
+Transaction Reaper Worker 0	jboss
+EE-ManagedExecutorService-default-Thread-1	ee-ejb
+EJB default - 1	ee-ejb
+pool-10-thread-1	other
+EOF
+  $AWK -F '\t' "${PM_TGROUP_AWK}"'{ n++; full = tgroup($1); short = tgroup(substr($1, 1, 15)); if (full != $2 || short != $2) print $1 ": full=" full " 15=" short " expected=" $2 } END { print "checked " n }' "$T/names.tsv" > "$T/names.out" 2>&1
+  check "用途: フル名 (jcmd) と 15 文字の名前 (/proc) が同じ用途になり、期待どおり" '[ "$(cat "$T/names.out")" = "checked $(wc -l < "$T/names.tsv")" ] || { cat "$T/names.out"; false; }'
 
   echo "  [4] ④ ECS タスクメタデータ (JSON) の解析"
   $AWK "$PM_JSON_AWK" "$FX/ecs/task.json" > "$T/task.flat"
@@ -273,6 +319,27 @@ EOF
   check "プロセスの FD・TCP の行・列数" 'wellformed "$T/os_jboss_proc.csv" && [ "$(rows "$T/os_jboss_proc.csv")" = 3 ] && [ "$(col "$T/os_jboss_proc.csv" 2 fd_count)" -gt 0 ]'
   check "CPU の待ち・steal は 2 回目から (区間の差分)" 'wellformed "$T/cpu_sched.csv" && [ "$(rows "$T/cpu_sched.csv")" = 2 ] && [ -n "$(col "$T/cpu_sched.csv" 2 cpu_steal_pct)" ]'
   check "JBoss PID 変化時に負の jboss_cpu_cores を出さない" '[ -z "$(col "$T/cpu_sched.csv" 3 jboss_cpu_cores)" ]'
+  check "JBoss PID 変化時は GC・JIT・アプリ・用途別の CPU も空欄 (別の PID のスレッドとは差分を取らない)" '[ -z "$(col "$T/cpu_sched.csv" 3 gc_cpu_cores)" ] && [ -z "$(col "$T/cpu_sched.csv" 3 app_cpu_cores)" ] && [ -z "$(grep "^t3,.*,all," "$T/os_jboss_threads.csv" | cut -d, -f10)" ]'
+  # 3.2.0: 前回の状態に JBoss の CPU 時間が無い区間 (JBoss の起動直後。前回は ms・cpu だけで pt・t が無い) は、
+  # 合計と同じく GC・JIT・アプリ・用途別の CPU を空欄にする (以前は 0.000 を書いていた)。次の区間からは数値
+  mkdir -p "$T/first"
+  (
+    JP=$$
+    PATH="$(dirname "$(command -v ${AWK%% *})"):$PATH"; pm_hz_page
+    for f in os_jboss_threads:$PM_JBOSS_TH_H cpu_sched:$PM_SCHED_H; do printf '%s\n' "${f#*:}" > "$T/first/${f%%:*}.csv"; done
+    printf 'ms %s\ncpu 100 0 50 1000 10 5 5 0\nctxt 10\n' "$(( $(date +%s%3N) - 1000 ))" > "$T/first/prev"
+    for i in 1 2; do
+      { echo "prev $T/first/prev"; echo "stat /proc/stat"; echo "loadavg /proc/loadavg"
+        echo "pstat /proc/$JP/stat"; echo "pstatus /proc/$JP/status"
+        for t in /proc/$JP/task/[0-9]*; do echo "tstat $t/stat"; echo "tstatus $t/status"; done; } > "$T/first/list"
+      $AWK -v ts=f$i -v epoch=$i -v nowms="$(date +%s%3N)" -v hz="$PM_HZ" -v cpus=4 -v jpid="$JP" -v thf="$T/first/os_jboss_threads.csv" -v procf=/dev/null \
+          -v schedf="$T/first/cpu_sched.csv" -v newstate="$T/first/new" "$PM_PROC_AWK" "$T/first/list"
+      mv -f "$T/first/new" "$T/first/prev"; sleep 1
+    done
+  )
+  check "起動直後の区間: 合計・GC・JIT・アプリの CPU はすべて空欄 (0.000 にしない)・実行中スレッド数は書く" 'wellformed "$T/first/cpu_sched.csv" && [ "$(col "$T/first/cpu_sched.csv" 2 jboss_cpu_cores)|$(col "$T/first/cpu_sched.csv" 2 gc_cpu_cores)|$(col "$T/first/cpu_sched.csv" 2 jit_cpu_cores)|$(col "$T/first/cpu_sched.csv" 2 app_cpu_cores)" = "|||" ] && [ -n "$(col "$T/first/cpu_sched.csv" 2 jboss_threads_running)" ]'
+  check "起動直後の区間: 用途別の CPU・非自発的切替も空欄 (スレッド数は書く)" 'wellformed "$T/first/os_jboss_threads.csv" && [ -z "$(grep "^f1,.*,all," "$T/first/os_jboss_threads.csv" | cut -d, -f10,11 | tr -d ,)" ] && [ -n "$(grep "^f1,.*,all," "$T/first/os_jboss_threads.csv" | cut -d, -f5)" ]'
+  check "次の区間からは合計・GC・JIT・アプリ・用途別の CPU を計算する" '( for c in jboss_cpu_cores gc_cpu_cores jit_cpu_cores app_cpu_cores; do case "$(col "$T/first/cpu_sched.csv" 3 $c)" in [0-9]*.[0-9][0-9][0-9]) ;; *) exit 1 ;; esac; done ) && [ -n "$(grep "^f2,.*,all," "$T/first/os_jboss_threads.csv" | cut -d, -f10)" ]'
   # /proc/stat の 1 項目だけが戻っても、割合が負や 100% 超にならない (欠けた項目は 0 として除く)
   mkdir -p "$T/neg"
   printf 'ms 1000\ncpu 100 0 50 1000 10 5 5 0\nctxt 10\n' > "$T/neg/prev"
@@ -301,8 +368,12 @@ EOF
   printf "PM_OUT='%s'\nPM_W='%s'\nPM_LOG_FILE='%s'\nPM_JFR_DIR='%s'\nPM_START_TS='t'\n" "$T/cc/perf" "$T/cc/w" "$T/cc/perf/collector.log" "$T/cc/perf/jfr" > "$T/cc/w/perf-metrics.state"
   cc_out="$(PERF_WORK_DIR="$T/cc/w" PATH="$(dirname "$(command -v ${AWK%% *})"):$PATH" pm_cpu_check)"
   check "cpu-check: 備考にカンマ・引用符があっても最後の PID の値だけ正しく表示" 'printf "%s\n" "$cc_out" | grep -q "a(cpu=512,mem=2048,app);b(cpu=512,mem=1536,app)$" && printf "%s\n" "$cc_out" | grep -q "JVM \"4\" CPUs, share 0.5$" && ! printf "%s\n" "$cc_out" | grep -q "extra" && ! printf "%s\n" "$cc_out" | grep -q "skip"'
-  pack_out="$(PERF_WORK_DIR="$T/no_such_work" PERF_OUTPUT_DIR="$T/cc/perf" pm_pack no-jfr-csv)"
+  # 作業ディレクトリが出力先の下 (.work) になったとき: jboss-cli の FIFO (cli.in) を tar に入れると、
+  # Windows の tar.exe (bsdtar) は FIFO を作れずに失敗し、レポートが展開できない
+  mkdir -p "$T/cc/perf/.work"; mkfifo "$T/cc/perf/.work/cli.in"; echo x > "$T/cc/perf/.work/cli.out"
+  pack_out="$(PERF_WORK_DIR="$T/no_such_work" PERF_OUTPUT_DIR="$T/cc/perf" timeout 60 sh -c '. "$1"; pm_pack no-jfr-csv' sh "$PM")"
   check "pack: 状態ファイルが無くても PERF_OUTPUT_DIR でアーカイブ作成できる" '[ -f "$pack_out" ]'
+  check "pack: 作業ディレクトリ .work (FIFO を含む) を tar に入れず、CSV は入れる" 'tar -tf "$pack_out" > "$T/pack.list" && ! grep -q "\.work" "$T/pack.list" && grep -qx "perf/cpu_env.csv" "$T/pack.list"'
 
   rm -rf "$T"
 done

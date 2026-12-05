@@ -417,6 +417,138 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("--command='/subsystem=datasources/data-source=\"My DS\"/statistics=pool:"
                       "write-attribute(name=statistics-enabled,value=true)'", text)
 
+    def _single_task(self, name, files, *args):
+        """Write the CSVs {file name: (header, rows)} as one front/intra-web task and return its sheets."""
+        root = self.out.parent / name
+        perf = root / f"front/logs/intra-web/mid/task-{name}/perf"
+        perf.mkdir(parents=True)
+        for file_name, (header, rows) in files.items():
+            write_csv(perf / file_name, header, rows)
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics", *args)
+        return read_sheets(next(out.glob("05_イントラWEBコンテナ-フロント/perf_report_*.xlsx")))
+
+    @staticmethod
+    def _column(sheet, key):
+        """Values (row 7 down) of the data column whose CSV name (row 6) is key."""
+        col = next(ref[:-1] for ref, text in sheet.items() if ref[-1:] == "6" and ref[:-1].isalpha() and text == key)
+        last = max(int(ref[len(col):]) for ref in sheet if ref.startswith(col) and ref[len(col):].isdigit())
+        return [sheet.get(f"{col}{r}", "") for r in range(7, last + 1)]
+
+    def test_interval_after_failed_cli_row_is_not_lost(self):
+        """3.9.2: a row without the counter (jboss-cli did not answer, cli_ok=0) does not erase the next increase:
+        the next row is compared with the last row that had the value, and 毎秒 divides by the time since that row."""
+        t = 1792800000
+        sheets = self._single_task("cligap", {
+            "cli_jvm.csv": ("epoch,cli_ok,os_threads,started_threads,unloaded_classes,heap_used,heap_max", [
+                (t, 1, 80, 100, 0, 50 * 1048576, 256 * 1048576),
+                (t + 10, 1, 81, 130, 0, 60 * 1048576, 256 * 1048576),
+                (t + 20, 0, 85, "", "", "", ""),
+                (t + 30, 1, 86, 190, 2, 70 * 1048576, 256 * 1048576)]),
+            "cli_transactions.csv": ("epoch,number-of-transactions,number-of-committed-transactions", [
+                (t, 100, 100), (t + 10, 110, 110), (t + 20, "", ""), (t + 40, 170, 170)]),
+        })
+        jvm = sheets["①JVM（CLI）"]
+        self.assertEqual(["", "30", "", "60"], self._column(jvm, "Δ started_threads"))
+        self.assertEqual(["", "0", "", "2"], self._column(jvm, "Δ unloaded_classes"))
+        self.assertEqual("", self._column(jvm, "heap_used")[2])  # the failed row stays blank, not 0
+        tx = sheets["①トランザクション"]
+        self.assertEqual(["", "10", "", "60"], self._column(tx, "Δ committed"))
+        self.assertEqual(["", "1", "", "2"], self._column(tx, "Δ committed÷経過"))  # 60 / 30 s, not 60 / 20 s
+
+    def test_cpu_breakdown_blank_while_total_blank(self):
+        """3.9.2: cpu_sched.csv of perf-metrics.sh 3.1.0 has GC / JIT / app 0.000 while the total is blank
+        (no previous CPU time just after JBoss started); the report treats them as blank, not as measured 0."""
+        t = 1792800000
+        sheets = self._single_task("schedfirst", {
+            "cpu_sched.csv": ("epoch,cpus,jboss_cpu_cores,jboss_threads_running,gc_cpu_cores,jit_cpu_cores,app_cpu_cores", [
+                (t, 4, "", 6, "0.000", "0.000", "0.000"),
+                (t + 5, 4, "0.740", 0, "0.033", "0.306", "0.000"),
+                (t + 10, 4, "1.461", 1, "0.216", "0.367", "0.038")]),
+        })
+        cpu = sheets["③CPUスケジューリング"]
+        for key, values in (("gc_cpu_cores", ["", "0.033", "0.216"]), ("jit_cpu_cores", ["", "0.306", "0.367"]),
+                            ("app_cpu_cores", ["", "0", "0.038"]), ("jboss_threads_running", ["6", "0", "1"])):
+            self.assertEqual(values, self._column(cpu, key), key)
+        self.assertIn("合計とは一致しません", cpu["A2"])
+        self.assertIn("前回の値が無く計算できない区間", cpu["A2"])
+
+    def test_thread_states_use_the_same_groups_as_proc(self):
+        """3.9.2: jcmd thread groups jit / jfr (perf-metrics.sh 3.2.0) get their own columns; with older data
+        (JIT and JFR inside jvm) the sheet says so. GC threads are not Java threads and are never counted."""
+        t = 1792800000
+        header = "epoch,group,total,runnable,blocked,waiting,timed_waiting,busy"
+        new = self._single_task("tsnew", {"jvm_thread_states.csv": (header, [
+            (t, "all", 20, 8, 0, 2, 10, 12), (t, "jvm", 8, 5, 0, 1, 2, 8), (t, "jit", 2, 2, 0, 0, 0, 2),
+            (t, "jfr", 2, 1, 0, 0, 1, 2), (t, "http-task", 8, 0, 0, 1, 7, 0)])})["②スレッド状態"]
+        self.assertEqual(["2"], self._column(new, "jit.total"))
+        self.assertEqual(["2"], self._column(new, "jfr.total"))
+        self.assertIn("分類は ③JBossスレッド と同じ", new["A2"])
+        self.assertIn("GC のスレッド・VM Thread は Java の状態を持たないため含みません", new["A2"])
+        self.assertNotIn("「JVM 内部」に含めています", new["A2"])
+        old = self._single_task("tsold", {"jvm_thread_states.csv": (header, [
+            (t, "all", 20, 8, 0, 2, 10, 12), (t, "jvm", 12, 8, 0, 1, 3, 12), (t, "http-task", 8, 0, 0, 1, 7, 0)])})["②スレッド状態"]
+        self.assertNotIn("jit.total", old.values())
+        self.assertIn("JIT コンパイラーと JFR のスレッドを「JVM 内部」に含めています", old["A2"])
+
+    def test_pack_tar_with_work_fifo_is_read(self):
+        """3.9.2: a pack .tar of perf-metrics.sh 3.1.0 that holds .work/cli.in (a FIFO, when the work directory had to be
+        under perf/) is read; tar.exe on Windows cannot create a FIFO and used to fail the whole archive."""
+        import io
+        import tarfile
+        root = self.out.parent / "fifotar"
+        root.mkdir()
+        archive = root / "perf_task-fifo_20261024_231417.tar"
+        rows = "\n".join(f"{1792800000 + 10 * i},4,0.5" for i in range(3))
+        with tarfile.open(archive, "w") as tar:
+            for name, data in (("perf/cpu_sched.csv", "epoch,cpus,jboss_cpu_cores\n" + rows + "\n"),
+                               ("perf/.work/cli.out", "x\n")):
+                info = tarfile.TarInfo(name)
+                info.size = len(data.encode())
+                tar.addfile(info, io.BytesIO(data.encode()))
+            fifo = tarfile.TarInfo("perf/.work/cli.in")
+            fifo.type = tarfile.FIFOTYPE
+            tar.addfile(fifo)
+        out = root / "out"
+        run_report("-InputPath", archive, "-OutputPath", out, "-NoItemGuide", "-NoRecommendedMetrics")
+        self.assertEqual(1, len(list(out.rglob("perf_report_*.xlsx"))))
+
+    def test_jfr_heading_and_cpu_units_in_legend(self):
+        """3.9.2: the hot-method ranking says it includes JDK methods (top of the stack), the JFR sheet says -From / -To
+        is not applied, and the legend has a table of what 100% means on each sheet (only rows for sheets in the book)."""
+        fixture = SCRIPT.parents[1] / "test/fixtures/perf_sample"
+        out = self.out.parent / "units"
+        out.mkdir()
+        run_report("-InputPath", fixture, "-OutputPath", out / "full.xlsx", "-UseRecordedTime", "-NoItemGuide",
+                   "-From", "2026-10-24 23:12:00", "-To", "2026-10-24 23:13:30")
+        sheets = read_sheets(out / "full.xlsx")
+        jfr = "\n".join(sheets["②JFR上位"].values())
+        self.assertIn("CPU を使ったメソッド（実行サンプルの上位、JDK 内部を含む）", jfr)
+        self.assertIn("-From / -To の期間指定は反映されません", sheets["②JFR上位"]["A2"])
+        legend = sheets["凡例"]
+        rows = {}
+        for ref, text in legend.items():
+            col, row = ref[0], int(ref[1:])
+            rows.setdefault(row, {})[col] = text
+        units = {r.get("A"): r for r in rows.values() if r.get("A") in (
+            "CPU%（1 コア = 100）", "CPU（%、全 CPU）", "CPU（コア）・取り分（vCPU）", "JVM の CPU（%、全 CPU）", "ロードアベレージ")}
+        self.assertEqual(5, len(units), sorted(units))
+        self.assertIn("1 コアを使い切ると 100%", units["CPU%（1 コア = 100）"]["B"])
+        self.assertIn("②JVM統計（JFR）", units["JVM の CPU（%、全 CPU）"]["C"])
+        # A perf/ with only cpu_sched.csv: only the rows (and sheet names) of the sheets in that book.
+        small = self._single_task("unitsmall", {"cpu_sched.csv": ("epoch,cpus,jboss_cpu_cores,load1", [
+            (1792800000 + 10 * i, 4, 0.5, 1.0) for i in range(3)])})
+        names = {text for ref, text in small["凡例"].items() if ref.startswith("A")}
+        self.assertIn("CPU（コア）・取り分（vCPU）", names)
+        self.assertNotIn("CPU%（1 コア = 100）", names)
+        self.assertNotIn("JVM の CPU（%、全 CPU）", names)
+        self.assertFalse(any("③top概要" in text for ref, text in small["凡例"].items() if ref.startswith("C")))
+        # the chart titles carry the same unit words
+        with ZipFile(out / "full.xlsx") as book:
+            charts = "".join(book.read(n).decode("utf-8") for n in book.namelist() if n.startswith("xl/charts/chart"))
+        self.assertIn("JVM の CPU（%、全 CPU）", charts)
+        self.assertIn("CPU の steal・iowait（%、全 CPU）", charts)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows file sharing semantics")
     def test_failed_replace_preserves_previous_workbook(self):
         locked = self.out.parent / "locked.xlsx"

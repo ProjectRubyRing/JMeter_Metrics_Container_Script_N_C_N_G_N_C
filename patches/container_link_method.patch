@@ -109,7 +109,7 @@ diff --git a/docker/base/perf-metrics.sh b/docker/base/perf-metrics.sh
 new file mode 100755
 --- /dev/null
 +++ b/docker/base/perf-metrics.sh
-@@ -0,0 +1,2970 @@
+@@ -0,0 +1,3000 @@
 +#!/bin/sh
 +# =============================================================================
 +# perf-metrics.sh
@@ -235,7 +235,10 @@ new file mode 100755
 +# =============================================================================
 +
 +# 3.1.0: perf_meta.csv の 1 行目に見出し (category,key,value) を書く (レポート 3.9.0 は見出しの無い 3.0.0 の形も読む)
-+PERF_METRICS_VERSION="3.1.0"
++# 3.2.0: 前回の CPU 時間が無い区間 (JBoss の起動直後) の GC・JIT・アプリの CPU と用途別の CPU を 0 ではなく空欄にする。
++#        スレッドの用途の定義を jcmd と /proc で 1 つにする (jvm_thread_states.csv に jit・jfr の行ができる)。
++#        G1 の heap_reserved_kb をヒープ行のアドレスの範囲から求める。pack の tar に作業ディレクトリ .work を含めない
++PERF_METRICS_VERSION="3.2.0"
 +
 +# --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 +: "${PERF_METRICS_ENABLED:=false}"
@@ -1506,9 +1509,32 @@ new file mode 100755
 +# ② jcmd (GC.heap_info・Compiler.codecache・Thread.print・VM.native_memory)・JFR の管理
 +# ④ CPU 数の判断材料 (JVM ごとに 1 回)
 +# =============================================================================
++# スレッド名 → 用途 (jcmd の Thread.print と /proc の両方で使う 1 つの定義)。
++# /proc/<pid>/task/*/comm・top -H のスレッド名は 15 文字で切れるため、名前の先頭で比べる型は
++# 15 文字以内にしてある (フル名にもそのまま一致する)。対応の例:
++#   Thread.print のフル名        /proc の 15 文字      用途
++#   C2 CompilerThread0           C2 CompilerThre       jit
++#   G1 Conc#0                    G1 Conc#0             gc   (Thread.print では Java スレッドではないため数えない)
++#   default task-100             default task-10       http-task
++#   Reference Handler            Reference Handl       vm
++# レポート (New-PerfMetricsReport.ps1) の C# の ThreadGroup も同じ型にしてある (top -H のスレッド名を分類する)。
++PM_TGROUP_AWK='
++function tgroup(n) {
++  if (n ~ /^(GC Thread|G1 |ZWorker|ZDirector|ZDriver|ZUncommit|ZStat|Shenandoah|ParGC|PSPromo|ConcGC)/) return "gc"
++  if (n ~ /^(C1 CompilerThre|C2 CompilerThre|JVMCI)/) return "jit"
++  if (n ~ /^JFR /) return "jfr"
++  if (n ~ /^(VM Thread|VM Periodic|Service Thread|Monitor Deflati|Signal Dispatch|Reference Handl|Finalizer|Common-Cleaner|Notification Th|Attach Listene|Sweeper|process reaper)/) return "vm"
++  if (n ~ /^(MSC service|ServerService|management|DeploymentScan|Transaction|Periodic Recov|IdleRemover|Reference Reape|Controller Boo|ElytronTimer)/) return "jboss"
++  if (n ~ / I\/O-[0-9]*$/ || n ~ / Accept$/) return "http-io"
++  if (n ~ / task-[0-9]*$/) return "http-task"
++  if (n ~ /^(EE-Managed|EJB default|EJB )/) return "ee-ejb"
++  return "other"
++}
++'
++
 +# jcmd は 1 回ごとに JVM を起動するため、間隔ごとのコマンドは -f でまとめて 1 回で実行する。
 +# その出力 (区切り無しで続く) を、各コマンドの決まった書き出しで見分けて CSV にする。
-+PM_JCMD_AWK='
++PM_JCMD_AWK="${PM_TGROUP_AWK}"'
 +function kb(s,    n, u) {
 +  n = s; sub(/[KMGkmgBb]+$/, "", n); u = toupper(substr(s, length(n) + 1, 1))
 +  n = n + 0; if (u == "M") n *= 1024; else if (u == "G") n *= 1048576; else if (u == "B") n = n / 1024
@@ -1516,14 +1542,11 @@ new file mode 100755
 +}
 +function num(line, word,    re, s) { re = word "[ =]+[0-9]+[KMGBkb]*"; if (match(line, re)) { s = substr(line, RSTART, RLENGTH); sub(word "[ =]+", "", s); return kb(s) } return "" }
 +function csvq(s) { if (s ~ /[",\r\n]/) { gsub(/"/, "\"\"", s); return "\"" s "\"" } return s }
-+function jgroup(n) {
-+  if (n ~ /^(MSC service thread|ServerService Thread|management |DeploymentScanner|Transaction Reaper|Transaction Expired|Periodic Recovery|IdleRemover|Reference Reaper|Controller Boot|ElytronTimer)/) return "jboss"
-+  if (n ~ / task-[0-9]+$/) return "http-task"
-+  if (n ~ / I\/O-[0-9]+$/ || n ~ / Accept$/) return "http-io"
-+  if (n ~ /^(EE-Managed|EJB )/) return "ee-ejb"
-+  if (n ~ /^(Reference Handler|Finalizer|Signal Dispatcher|Service Thread|Monitor Deflation|C[12] CompilerThread|Common-Cleaner|Notification Thread|Attach Listener|JFR |Sweeper|process reaper)/) return "jvm"
-+  return "other"
-+}
++function hex(s,    i, n, c) { n = 0; s = toupper(s); sub(/^0X/, "", s); for (i = 1; i <= length(s); i++) { c = index("0123456789ABCDEF", substr(s, i, 1)); if (c == 0) return n; n = n * 16 + c - 1 } return n }
++# Thread.print で数えるのは Java スレッドだけ (GC・VM Thread などは Java の状態が無いため数えない)。
++# 用途は /proc と同じ tgroup。JVM 内部の Java スレッドは、以前の版と同じ列になるよう jvm と書く
++# (3.2.0 から JIT コンパイラ・JFR のスレッドは jvm ではなく jit・jfr)。
++function jgroup(n,    g) { g = tgroup(n); return (g == "vm") ? "jvm" : g }
 +function cnt(g, st, idle) {
 +  if (!(g in TOT)) GO[++NG] = g
 +  TOT[g]++
@@ -1544,6 +1567,12 @@ new file mode 100755
 +  gc = ($0 ~ /garbage-first/) ? "G1" : ($0 ~ /Shenandoah/) ? "Shenandoah" : "Z"
 +  ht = num($0, "total"); hc = num($0, "committed"); hr = num($0, "reserved"); hu = num($0, "used")
 +  if (ht == "" && hc != "") ht = hc
++  # JDK 21 の G1 はヒープ行に reserved の語が無く、予約した範囲を [開始, 終了) のアドレスで書く
++  #   例: garbage-first heap   total 449536K, used 225966K [0x00000000e0000000, 0x0000000100000000)
++  if (hr == "" && match($0, /\[0x[0-9A-Fa-f]+, *0x[0-9A-Fa-f]+\)/)) {
++    s = substr($0, RSTART + 1, RLENGTH - 2); split(s, a, /, */)
++    if (hex(a[2]) > hex(a[1])) hr = int((hex(a[2]) - hex(a[1])) / 1024)
++  }
 +  HEAP = 1; next
 +}
 +/region size/ && !TD {
@@ -2256,7 +2285,7 @@ new file mode 100755
 +PM_JBOSS_PROC_H="timestamp,epoch,pid,threads,fd_count,fd_limit,vm_rss_kb,vm_hwm_kb,rss_anon_kb,rss_file_kb,tcp_sockets,tcp_established,tcp_established_in,tcp_established_out,tcp_close_wait,tcp_listen,tcp_other,tcp_time_wait_all,est_out_ports,est_in_ports"
 +PM_SCHED_H="timestamp,epoch,cpus,cpu_user_pct,cpu_nice_pct,cpu_system_pct,cpu_iowait_pct,cpu_irq_pct,cpu_softirq_pct,cpu_steal_pct,cpu_idle_pct,procs_running,procs_blocked,load1,load5,load15,ctxt_per_sec,psi_some_avg10,psi_full_avg10,psi_some_ms,cfs_periods,cfs_throttled,cfs_throttled_ms,jboss_cpu_cores,jboss_threads_running,gc_cpu_cores,jit_cpu_cores,app_cpu_cores"
 +
-+PM_PROC_AWK='
++PM_PROC_AWK="${PM_TGROUP_AWK}"'
 +function pstat(l,    a, b, n, rest) {
 +  a = index(l, "("); b = 0
 +  for (n = length(l); n > a; n--) if (substr(l, n, 1) == ")") { b = n; break }
@@ -2266,17 +2295,6 @@ new file mode 100755
 +  return 1
 +}
 +function hex(s,    i, n, c) { n = 0; s = toupper(s); for (i = 1; i <= length(s); i++) { c = index("0123456789ABCDEF", substr(s, i, 1)); if (c == 0) return n; n = n * 16 + c - 1 } return n }
-+function grp(n) {
-+  if (n ~ /^(GC Thread|G1 |ZWorker|ZDirector|ZDriver|ZUncommit|ZStat|Shenandoah|ParGC|PSPromo|ConcGC)/) return "gc"
-+  if (n ~ /^(C1 CompilerThre|C2 CompilerThre|JVMCI)/) return "jit"
-+  if (n ~ /^JFR /) return "jfr"
-+  if (n ~ /^(VM Thread|VM Periodic|Service Thread|Monitor Deflati|Signal Dispatch|Reference Handl|Finalizer|Common-Cleaner|Notification Th|Attach Listene|Sweeper)/) return "vm"
-+  if (n ~ /^(MSC service|ServerService|management|DeploymentScan|Transaction|Periodic Recov|IdleRemover|Reference Reape|Controller Boo|ElytronTimer)/) return "jboss"
-+  if (n ~ / I\/O-[0-9]*$/ || n ~ / Accept$/) return "http-io"
-+  if (n ~ / task-[0-9]*$/) return "http-task"
-+  if (n ~ /^(EE-Managed|EJB default|EJB )/) return "ee-ejb"
-+  return "other"
-+}
 +function line(tag, p, l,    a, k, tid) {
 +  if (tag == "prev") { split(l, a, " ")
 +    if (a[1] == "ms") PMS = a[2]; else if (a[1] == "cpu") { for (k = 2; k <= 9; k++) PC[k] = a[k] } else if (a[1] == "ctxt") PCT = a[2]
@@ -2298,7 +2316,7 @@ new file mode 100755
 +    if (a[1] == "Threads") PTHR = a[2]; else if (a[1] == "VmRSS") RSS = a[2]; else if (a[1] == "VmHWM") HWM = a[2]; else if (a[1] == "RssAnon") RANON = a[2]; else if (a[1] == "RssFile") RFILE = a[2]
 +    return }
 +  if (tag == "limits") { if (l ~ /^Max open files/) { split(l, a, /  +/); FDLIM = a[2] } return }
-+  if (tag == "tstat") { if (pstat(l)) { tid = p; sub(/^.*\/task\//, "", tid); sub(/\/.*$/, "", tid); TK[tid] = F[12] + F[13]; TS0[tid] = F[1]; TG[tid] = grp(COMM); TIDS[++NTH] = tid } return }
++  if (tag == "tstat") { if (pstat(l)) { tid = p; sub(/^.*\/task\//, "", tid); sub(/\/.*$/, "", tid); TK[tid] = F[12] + F[13]; TS0[tid] = F[1]; TG[tid] = tgroup(COMM); TIDS[++NTH] = tid } return }
 +  if (tag == "tstatus") { if (l ~ /^nonvoluntary_ctxt_switches:/) { tid = p; sub(/^.*\/task\//, "", tid); sub(/\/.*$/, "", tid); split(l, a, /[: \t]+/); TV[tid] = a[2] } return }
 +  if (tag == "fd") { if (l ~ / -> /) NFD++; if (match(l, /socket:\[[0-9]+\]/)) SOCK[substr(l, RSTART + 8, RLENGTH - 9)] = 1; return }
 +  if (tag == "tcp") {
@@ -2324,6 +2342,9 @@ new file mode 100755
 +{ tag = $1; p = substr($0, length($1) + 2); rd(p, tag) }
 +END {
 +  el = (PMS != "") ? (nowms - PMS) / 1000.0 : 0
++  # 前回の状態に同じ JBoss (PID) のプロセス・スレッドの CPU 時間があるか。無い区間 (JBoss の起動直後・
++  # 再起動の直後) は、合計も用途別も差分を計算できないため空欄にする (0 は計算した結果だけ)
++  jok = (el > 0 && jpid != "" && PPT != "" && (PJPID == "" || PJPID == jpid) && (PTK + 0) >= (PPT + 0)) ? 1 : 0
 +  # ---- JBoss のスレッドを用途別に ----
 +  if (jpid != "") {
 +    for (i = 1; i <= NTH; i++) {
@@ -2332,12 +2353,12 @@ new file mode 100755
 +        if (!(gg in GN)) GO[++NG] = gg
 +        GN[gg]++; s = TS0[t]
 +        if (s == "R") GR[gg]++; else if (s == "S" || s == "I") GS[gg]++; else if (s == "D") GD[gg]++; else GX[gg]++
-+        if (el > 0 && (t in PTT)) { dt = TK[t] - PTT[t]; if (dt > 0) GT[gg] += dt; dv = TV[t] - PTV[t]; if (dv > 0) GV[gg] += dv }
++        if (jok && (t in PTT)) { dt = TK[t] - PTT[t]; if (dt > 0) GT[gg] += dt; dv = TV[t] - PTV[t]; if (dv > 0) GV[gg] += dv }
 +      }
 +    }
 +    for (i = 1; i <= NG; i++) { gg = GO[i]
 +      printf "%s,%s,%s,%s,%d,%d,%d,%d,%d,%s,%s\n", ts, epoch, jpid, gg, GN[gg], GR[gg], GS[gg], GD[gg], GX[gg], \
-+        (el > 0 ? sprintf("%.1f", GT[gg] * 100.0 / (el * hz)) : ""), (el > 0 ? sprintf("%.1f", GV[gg] / el) : "") >> thf }
++        (jok ? sprintf("%.1f", GT[gg] * 100.0 / (el * hz)) : ""), (jok ? sprintf("%.1f", GV[gg] / el) : "") >> thf }
 +    # ---- FD・TCP (JBoss が持っているソケットだけを数える。TIME_WAIT は持ち主が無いのでタスク全体) ----
 +    for (i = 1; i <= NE; i++) { if (EL[i] in LP) { NIN++; IN[EL[i]]++ } else { NOUT++; OUTP[ER[i]]++ } }
 +    printf "%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s\n", ts, epoch, jpid, PTHR, NFD, FDLIM, RSS, HWM, RANON, RFILE, NSOCK, NE, NIN, NOUT, CLOSEW, LISTEN, OTHER, TWALL, \
@@ -2352,13 +2373,13 @@ new file mode 100755
 +    dnp = (NNP != "" && PNP != "" && (NNP + 0) >= (PNP + 0)) ? ((NNP + 0) - (PNP + 0)) : ""
 +    dnt = (NNT != "" && PNT != "" && (NNT + 0) >= (PNT + 0)) ? ((NNT + 0) - (PNT + 0)) : ""
 +    dtu = (NTU != "" && PTU != "" && (NTU + 0) >= (PTU + 0)) ? sprintf("%.1f", ((NTU + 0) - (PTU + 0)) / 1000.0) : ""
-+    jcpu = (jpid != "" && PPT != "" && (PJPID == "" || PJPID == jpid) && (PTK + 0) >= (PPT + 0)) ? sprintf("%.3f", ((PTK + 0) - (PPT + 0)) / hz / el) : ""
++    jcpu = jok ? sprintf("%.3f", ((PTK + 0) - (PPT + 0)) / hz / el) : ""
 +    printf "%s,%s,%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%s,%s,%s,%s,%s,%.0f,%s,%s,%s,%s,%s,%s,%s,%d,%s,%s,%s\n", ts, epoch, cpus, \
 +      d[2] * 100 / tot, d[3] * 100 / tot, d[4] * 100 / tot, d[6] * 100 / tot, d[7] * 100 / tot, d[8] * 100 / tot, d[9] * 100 / tot, d[5] * 100 / tot, \
 +      PRUN, PBLK, L1, L5, L15, dct / el, PSIS, PSIF, dpsi, \
 +      dnp, dnt, dtu, \
 +      jcpu, GR["all"], \
-+      (jpid != "" ? sprintf("%.3f", GT["gc"] / hz / el) : ""), (jpid != "" ? sprintf("%.3f", GT["jit"] / hz / el) : ""), (jpid != "" ? sprintf("%.3f", app / hz / el) : "") >> schedf
++      (jok ? sprintf("%.3f", GT["gc"] / hz / el) : ""), (jok ? sprintf("%.3f", GT["jit"] / hz / el) : ""), (jok ? sprintf("%.3f", app / hz / el) : "") >> schedf
 +  }
 +  printf "ms %s\n", nowms > newstate
 +  printf "cpu" > newstate; for (k = 2; k <= 9; k++) printf " %s", NCPU[k] > newstate; printf "\n" > newstate
@@ -2834,8 +2855,14 @@ new file mode 100755
 +    fi
 +    PM_JPID="$(pm_find_jboss_pid)" || PM_JPID=""
 +    _pm_java="$(pm_java_of_jboss)" || { echo "java が見つかりません"; return 1; }
-+    _pm_src="${PM_W:-/tmp}/PerfJfrCsv.java"
-+    printf '%s\n' "${PM_JFR_JAVA}" > "${_pm_src}" || { echo "${_pm_src} に書けません"; return 1; }
++    # 変換プログラムは作業ディレクトリ (無ければ /tmp) に書く。どちらにも書けなければ出力先の jfr/ に書く
++    # (変換プログラムは持ち帰りの対象で、起動時にも jfr/ に置いている)
++    _pm_src=""
++    for _pm_sd in "${PM_W:-}" /tmp "${PM_JFR_DIR:-${PM_OUT}/jfr}"; do
++        [ -n "${_pm_sd}" ] && [ -d "${_pm_sd}" ] || continue
++        if printf '%s\n' "${PM_JFR_JAVA}" 2>/dev/null > "${_pm_sd}/PerfJfrCsv.java"; then _pm_src="${_pm_sd}/PerfJfrCsv.java"; break; fi
++    done
++    [ -n "${_pm_src}" ] || { echo "変換プログラム PerfJfrCsv.java を書けません (作業ディレクトリ・/tmp・${PM_JFR_DIR:-${PM_OUT}/jfr})"; return 1; }
 +    echo "JFR を CSV に変換しています (${_pm_cnt} ファイル、${_pm_dir} → ${PM_OUT})..."
 +    # 収集中の CPU を奪わないよう優先度を下げる (性能試験の後に実行することを推奨)
 +    _pm_nice=""
@@ -3019,9 +3046,12 @@ new file mode 100755
 +    fi
 +    _pm_par="$(dirname "${PM_OUT}")"
 +    _pm_tgz="${_pm_par}/perf_$(basename "${_pm_par}")_$(date '+%Y%m%d_%H%M%S').tar"
++    # 作業ディレクトリ .work (/tmp・standalone/tmp に書けないときだけ出力先の下に作る) は含めない。
++    # jboss-cli の FIFO (cli.in) が入ると、Windows の tar.exe (bsdtar) は FIFO を作れずに失敗し、
++    # レポートがその tar を展開できない
++    _pm_ex="--exclude=.work"
 +    # .jfr (大きい) は PERF_PACK_JFR=true のときだけ含める (CSV に変換済みのため)
-+    _pm_ex=""
-+    [ "${PERF_PACK_JFR:-false}" = true ] || _pm_ex="--exclude=*.jfr"
++    [ "${PERF_PACK_JFR:-false}" = true ] || _pm_ex="${_pm_ex} --exclude=*.jfr"
 +    if command -v gzip > /dev/null 2>&1; then
 +        # shellcheck disable=SC2086
 +        tar -C "${_pm_par}" ${_pm_ex} -czf "${_pm_tgz}.gz" "$(basename "${PM_OUT}")" && echo "${_pm_tgz}.gz"

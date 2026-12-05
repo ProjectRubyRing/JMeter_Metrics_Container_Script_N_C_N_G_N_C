@@ -13,7 +13,7 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.1.0)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.2.0)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -75,7 +75,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.1.0 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.2.0 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)
@@ -125,7 +125,7 @@ aws ecs execute-command --cluster <クラスター> --task <タスク ID> --cont
 | `perf-metrics.sh jfr-dump` | 記録中の JFR をファイルに書き出す (`perf/jfr/dump/`) |
 | `perf-metrics.sh jfr-csv` | JFR を CSV (`jfr_*.csv`) に変換 (低い優先度で実行。試験の後に実行を推奨) |
 | `perf-metrics.sh stop` | 収集を止める (JFR は JBoss 側で記録を続ける) |
-| `perf-metrics.sh pack` | jfr-csv の後、perf/ を tar 1 ファイルにまとめる (.jfr は `PERF_PACK_JFR=true` のときだけ含める) |
+| `perf-metrics.sh pack` | jfr-csv の後、perf/ を tar 1 ファイルにまとめる (.jfr は `PERF_PACK_JFR=true` のときだけ含める。作業ディレクトリ `.work` は含めない) |
 
 JBoss を止めると、JFR の記録は `perf/jfr/perf_<pid>_<日時>.jfr` に書き出されます。
 
@@ -247,7 +247,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
 | `-UseRecordedTime` | 時刻を PC のタイムゾーンに換算せず、コンテナで記録した時刻のまま表示する |
-| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 / 3.1.0 のものと一致するときだけ実行) |
+| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.2.0 のものと一致するときだけ実行) |
 | `-MaxRows` | 1 シートの最大行数 (既定 200000) |
 | `-Title` / `-Open` | タイトル / 作成後に Excel で開く |
 | `-ChartTimeUnit` | グラフ横軸 (時間軸) の目盛り間隔 (`auto` = 既定・自動 / `1h` = 1時間単位 / `3h` = 3時間単位 / `6h` = 6時間単位 / `12h` = 12時間単位。データは元の計測間隔のまま描画。`1h` 指定時は見やすいようグラフの横幅を広げた 1 列レイアウトに調整) |
@@ -286,6 +286,16 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 
 中央値は 1 つのタスクだけ極端な値でも動きにくいため、サービスの「ふだんの値」の比較に向きます (平均と中央値の差が大きいサービスはタスクによるばらつきがあります)。
 ごく小さい値どうしの倍率で目立たないよう、指標ごとに下限 (例: CPU 0.05 コア) を決め、それより小さい値どうしの差は濃淡・主な差・ばらつきの対象にしません。
+
+**レポート 3.9.2・perf-metrics.sh 3.2.0 の修正 (2026-12-05)**: 外部のレビューの指摘のうち、確かめて妥当だったものを直しました。
+
+- **区間の増分 (レポート)**: jboss-cli が応答しなかった回 (cli_ok=0。値が空の行) の次の行は、直前の行と比べて「区間」(開始したスレッド・アンロードしたクラスなど) が空欄になり、応答しなかった間と次の区間の増分が失われていました。増分・毎秒は、その列の値が取れた最後の行と比べ、毎秒の経過秒もその行からの秒数にします (応答しなかった回の行は今までどおり空欄)。
+- **JBoss の起動直後の CPU (収集・レポート)**: 前回の CPU 時間が無い区間 (JBoss の起動直後・再起動の直後) に、cpu_sched.csv が合計を空欄にしながら GC・JIT・アプリを 0.000 と書き、os_jboss_threads.csv も用途別の CPU を 0.0 と書いていたため、平均・95% 値・グラフに 0 が入っていました。3.2.0 は合計と同じく空欄にします。レポートも、3.1.0 までの cpu_sched.csv で合計が空の行の GC・JIT・アプリを空欄として扱います。
+- **スレッドの用途 (収集・レポート)**: jcmd のスレッドダンプ (②スレッド状態) は JIT コンパイラー (C1・C2) と JFR のスレッドを「JVM 内部」に入れ、/proc (③JBossスレッド) と中身が違っていました。用途の定義を perf-metrics.sh の 1 つの awk 関数 (`tgroup`) にまとめて両方で使い、②にも JIT・JFR の列を出します (GC のスレッドはスレッドダンプでは Java スレッドではないため②には入りません。シートの説明に書きました)。レポートの top -H 用の分類も同じ型にし、`check_report_script.py` で食い違いを調べます。
+- **G1 の予約 (収集)**: JDK 21 の `GC.heap_info` のヒープ行には reserved の語が無いため、②ヒープ（jcmd）の「予約」はいつも空でした。ヒープ行の `[開始, 終了)` のアドレスの差から求めます (サンプルでは 524,288 KB = NMT の Java Heap の予約と同じ)。
+- **pack (収集・レポート)**: /tmp・standalone/tmp に書けず作業ディレクトリが perf/.work になったとき、pack の tar に jboss-cli の FIFO (`.work/cli.in`) が入り、Windows の tar.exe が FIFO を作れずに失敗して、レポートがその tar を使えませんでした。pack は `.work` を含めず、レポートも展開のときに `.work` を除きます (3.1.0 で作った tar も読めます)。jfr-csv の変換プログラムは、作業ディレクトリと /tmp に書けなければ jfr/ に書きます。
+- **説明の文 (レポート)**: ③CPUスケジューリングに、アプリ・GC・JIT は用途の一部で合計と一致しないこと・空欄の意味を書きました。凡例に「CPU の値の単位」の表 (1 コア = 100 の % / 全 CPU = 100 の % / コア / JFR の % / ロードアベレージ。ブックにあるシートの行だけ) を足し、項目説明書の用語集にも同じ説明を載せます。グラフ「JVM の CPU」「CPU の steal・iowait」の見出しと②JVM統計（JFR）の分類を「（%、全 CPU）」にしました。②JFR上位の「CPU を使ったメソッド」は、スタックの先頭のメソッドで JDK 内部を含むことを見出しと説明に書き、-From / -To を付けたときはシートの説明にも反映されないことを書きます。
+- **見直して変えなかった指摘**: GC 時間率 (jstat の GCT) は、G1 では停止時間だけの合計です (`sun.gc.collector.2` は Remark・Cleanup の停止。サンプルでは CGCT 0.810 秒 = JFR の G1Old の停止合計 810.5 ms で、並行マーキングの所要 11.7 秒は含みません)。そのため「アプリが止まっていた割合の目安」の説明と判定は変えていません。累計カウンタが減ったときは今までどおりその回の値を増分にします (減るのは再起動・統計のクリアだけで、半分以上残る減り方をリセットとみなさないと、再起動の直後に正しい増分を消してしまうため)。entrypoint.sh の `-Djavax.net.ssl.truststore` (JVM が読むのは大文字 S の `trustStore`) は、本番の entrypoint と同じ綴りのままにします (2026-12-06 に決定)。
 
 **レポート 3.9.1 の修正 (2026-12-05)**: データシートの値とグラフは 3.9.0 と同じです。処理の速さと、サマリー・比較サマリー・凡例の一部の文と重要度が、次のように変わります。
 
@@ -501,7 +511,8 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 | `test/report/Test-PerfTimestamp.ps1` | timestamp の形式 (ISO 8601 のオフセット・小数秒・epoch 列なし / 空) | **PASS 376 / FAIL 0** (2026-11-09、3.5.0) |
 | 2026-12-04 の再確認 (Linux、PowerShell 7.4) | CSV ヘッダ名による列対応・perf_meta.csv のヘッダ・perf-metrics.sh 3.1.0・パッチの再生成のあと、上の単体・フック・スモーク試験と、レポートの試験を Linux の PowerShell 7.4 で (`-Excel` なし、WinForms を除く) | 単体 **PASS 204 / FAIL 0** (gawk・mawk・busybox awk。RHEL 9 の gawk は未実施)・フック **PASS 138 / FAIL 0**・スモーク **PASS 36 / FAIL 0** (dash・bash --posix・busybox sh)・`Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 379 / FAIL 0**・`test_csv_headers.py` 10 件 OK・`test_report_overview.py` 11 件 OK (1 件 skip)・`make_report_item_guide.py --strict` OK。Windows PowerShell 5.1・Excel・e2e は未実施 |
 | 2026-12-05 の再確認 (Windows 11、レポート 3.9.1) | 「レポート 3.9.1 の修正」(2-5) のあと、レポートの試験を Windows PowerShell 5.1 と PowerShell 7.7 の両方で (`-Excel` なし)。`test_report_overview.py` に 3.9.1 の試験 3 件 (perf_meta.csv が無いときの説明文と「推奨値」の表記、DB 接続プールの「減らせる」の重要度と比較サマリーの「統一」の提案、空白を含むデータソース名の引用) を追加。`test_csv_headers.py` は、Windows PowerShell 5.1 が長い警告を折り返して入れる改行を除いてから比べるよう直した (修正前のスクリプトでも 5.1 では同じ位置で折り返され、引用符の閉じ忘れの試験が不合格になる)。収集側 (変更なし) は WSL の Ubuntu で | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0** (5.1・7 とも。修正前の 3.9.0 も 5.1 で PASS 149)・`Test-PerfTimestamp.ps1` **PASS 379 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfInteractive.ps1` **PASS 102 / FAIL 0** (いずれも 5.1・7 とも)・`test_report_overview.py` 15 件 OK・`test_csv_headers.py` 10 件 OK (5.1・7 とも)・`check_report_script.py` OK・`make_report_item_guide.py --strict` OK・単体 **PASS 204 / FAIL 0** (gawk・mawk・busybox awk)・フック **PASS 138 / FAIL 0**。Excel での確認・e2e は未実施 |
-| `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致 | OK |
+| 2026-12-05 の再確認 (Windows 11、レポート 3.9.2・perf-metrics.sh 3.2.0) | 「レポート 3.9.2・perf-metrics.sh 3.2.0 の修正」(2-5) のあと。`perf_unit_test.sh` に 11 件 (jcmd の JIT・JFR の用途と GC を数えないこと・G1 の予約・用途の定義がフル名と 15 文字で同じこと・JBoss の起動直後と PID の変化で CPU を空欄にすること・pack が .work を含めないこと)、`test_report_overview.py` に 5 件 (jboss-cli が応答しなかった回をはさんだ増分と毎秒・3.1.0 の cpu_sched.csv の内訳・②の JIT / JFR の列と注記・FIFO 入りの pack の tar・JFR の見出しと凡例の単位の表)、`check_report_script.py` にスレッドの用途の定義の照合を追加 (どれも修正前のスクリプトでは不合格になることを確認)。パッチは perf-metrics.sh の部分を作り直し、`git apply` で同じファイルになることを確認 | 単体 **PASS 237 / FAIL 0** (gawk・mawk・busybox awk)・フック **PASS 138 / FAIL 0**・`Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 379 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfInteractive.ps1` **PASS 102 / FAIL 0** (いずれも 5.1・7 とも)・`test_report_overview.py` 20 件 OK・`test_csv_headers.py` 10 件 OK (5.1・7 とも)・`check_report_script.py` OK・`make_report_item_guide.py --strict` OK。スモーク試験 (元のリポジトリが必要)・Excel での確認・e2e は未実施 |
+| `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致・スレッドの用途の定義 (C# の ThreadGroup) が perf-metrics.sh の tgroup と同じ (3.9.2) | OK |
 
 レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒 (以前の版での計測)。
 3.9.1 で同じ PC で 3.9.0 と比べると (2026-12-05、Windows 11・Windows PowerShell 5.1、`-NoItemGuide`、各 3 回)、`test/fixtures/perf_sample` を 24 回つなげた約 12.5 万行の perf/ は、全体 13.8〜15.9 秒 → 10.9〜11.1 秒 (うちブックの作成 12.2〜12.7 秒 → 9.3〜9.5 秒) でした。同梱の `perf_sample` (2.5 分) は約 7.5 秒 → 約 7.3 秒で、起動などの固定の時間が大半です。
