@@ -126,7 +126,10 @@
 # 3.2.0: 前回の CPU 時間が無い区間 (JBoss の起動直後) の GC・JIT・アプリの CPU と用途別の CPU を 0 ではなく空欄にする。
 #        スレッドの用途の定義を jcmd と /proc で 1 つにする (jvm_thread_states.csv に jit・jfr の行ができる)。
 #        G1 の heap_reserved_kb をヒープ行のアドレスの範囲から求める。pack の tar に作業ディレクトリ .work を含めない
-PERF_METRICS_VERSION="3.2.0"
+# 3.3.0: データソースの接続検証とアイドル保持を cli_datasource.csv の末尾に書く
+#        (validate-on-match、background-validation、background-validation-millis、
+#        idle-timeout-minutes、use-fast-fail、no-tx-separate-pool)
+PERF_METRICS_VERSION="3.3.0"
 
 # --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 : "${PERF_METRICS_ENABLED:=false}"
@@ -759,8 +762,8 @@ pm_cli_sample_block() {
     for _pm_t in ds xa; do
         if [ "${_pm_t}" = ds ]; then _pm_r=data-source; else _pm_r=xa-data-source; fi
         pm_cli_q "dsp.${_pm_t}" "/subsystem=datasources/${_pm_r}=*/statistics=pool:read-resource(include-runtime=true)"
-        # 使用率の計算に使う設定。パスワード等を読まないよう属性ごとに読む
-        for _pm_a in jndi-name min-pool-size max-pool-size blocking-timeout-wait-millis; do
+        # 使用率の計算と、接続検証・アイドル保持の評価に使う設定。パスワード等を読まないよう属性ごとに読む
+        for _pm_a in jndi-name min-pool-size max-pool-size blocking-timeout-wait-millis validate-on-match background-validation background-validation-millis idle-timeout-minutes use-fast-fail no-tx-separate-pool; do
             pm_cli_q "dsa.${_pm_t}.${_pm_a}" "/subsystem=datasources/${_pm_r}=*:read-attribute(name=${_pm_a},resolve-expressions=true)"
         done
     done
@@ -825,7 +828,7 @@ function norm(v) {
   return v
 }
 function header_all() {
-  HD["cli_datasource.csv"] = "timestamp,epoch,ds_type,ds_name,jndi_name,statistics_enabled,min_pool_size,max_pool_size,blocking_timeout_ms," POOLC "," XAC
+  HD["cli_datasource.csv"] = "timestamp,epoch,ds_type,ds_name,jndi_name,statistics_enabled,min_pool_size,max_pool_size,blocking_timeout_ms," POOLC "," XAC "," CFG
   HD["cli_undertow.csv"] = "timestamp,epoch,server,listener_type,listener,statistics_enabled,record_request_start_time," WEBC
   HD["cli_session.csv"] = "timestamp,epoch,deployment," SESC
   HD["cli_io_worker.csv"] = "timestamp,epoch,worker," IOWC ",connection-count"
@@ -835,6 +838,7 @@ function header_all() {
 }
 BEGIN {
   POOLC = "ActiveCount,AvailableCount,InUseCount,IdleCount,MaxUsedCount,WaitCount,MaxWaitCount,BlockingFailureCount,TimedOut,CreatedCount,DestroyedCount,AverageGetTime,MaxGetTime,TotalGetTime,AverageBlockingTime,MaxWaitTime,TotalBlockingTime,AverageUsageTime,MaxUsageTime,TotalUsageTime,AverageCreationTime,MaxCreationTime,TotalCreationTime,AveragePoolTime,MaxPoolTime,TotalPoolTime"
+  CFG = "validate_on_match,background_validation,background_validation_millis,idle_timeout_minutes,use_fast_fail,no_tx_separate_pool"
   XAC = "XACommitCount,XACommitAverageTime,XACommitMaxTime,XARollbackCount,XARollbackAverageTime,XAPrepareCount,XAPrepareAverageTime,XAPrepareMaxTime,XAStartCount,XAStartAverageTime,XAStartMaxTime,XAEndCount,XAEndAverageTime,XAEndMaxTime,XARecoverCount,XAForgetCount"
   WEBC = "request-count,error-count,processing-time,max-processing-time"
   SESC = "context-root,active-sessions,sessions-created,expired-sessions,rejected-sessions,max-active-sessions,highest-session-count,session-avg-alive-time,session-max-alive-time"
@@ -1018,7 +1022,9 @@ END {
       st = g("ds", ent SUBSEP "p", "statistics-enabled")
       print pre "," e[1] "," csvq(e[2]) "," gc("ds", ent SUBSEP "a", "jndi-name") "," csvq(st) \
         "," gc("ds", ent SUBSEP "a", "min-pool-size") "," gc("ds", ent SUBSEP "a", "max-pool-size") "," gc("ds", ent SUBSEP "a", "blocking-timeout-wait-millis") \
-        cols("ds", ent SUBSEP "p", POOLC) cols("ds", ent SUBSEP "p", XAC) >> (dir "/cli_datasource.csv")
+        cols("ds", ent SUBSEP "p", POOLC) cols("ds", ent SUBSEP "p", XAC) \
+        "," gc("ds", ent SUBSEP "a", "validate-on-match") "," gc("ds", ent SUBSEP "a", "background-validation") "," gc("ds", ent SUBSEP "a", "background-validation-millis") \
+        "," gc("ds", ent SUBSEP "a", "idle-timeout-minutes") "," gc("ds", ent SUBSEP "a", "use-fast-fail") "," gc("ds", ent SUBSEP "a", "no-tx-separate-pool") >> (dir "/cli_datasource.csv")
       if (enlist != "" && st == "false") print (e[1] == "xa" ? "xa-data-source" : "data-source") "\t" e[2] > enlist
     }
     # HTTP リスナー (転送量 bytes-* は Container Insights のネットワーク転送量と重なるため書かない)

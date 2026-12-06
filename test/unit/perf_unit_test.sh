@@ -72,6 +72,76 @@ for AWK in "${AWKS[@]}"; do
   sed -e 's/"statistics-enabled" => true/"statistics-enabled" => false/' "$FX/cli/sample_wildfly35.out" > "$T/off.out"
   $AWK -v ts=t -v epoch=1 -v cli_ms=1 -v ok=1 -v pid=1 -v osthr=1 -v dir="$T" -v enlist="$T/enable2" -v failf="" -v metaf="$T/meta.csv" -f "$T/cli.awk" "$T/off.out"
   check "統計が無効なデータソースを有効化リストへ (種類<TAB>名前)" 'grep -qx "data-source	ExampleDS" "$T/enable2" && grep -qx "xa-data-source	ExampleXADS" "$T/enable2"'
+  check "接続検証の列は末尾にあり、古い応答では空欄" '[ "$(col "$T/cli_datasource.csv" 2 validate_on_match)" = "" ] && [ "$(col "$T/cli_datasource.csv" 2 no_tx_separate_pool)" = "" ]'
+  mkdir -p "$T/cfg"
+  cat > "$T/cfg.out" <<'EOF'
+PERF_B dsp.xa
+{
+    "outcome" => "success",
+    "result" => [{
+        "address" => [("subsystem" => "datasources"), ("xa-data-source" => "INF_DATA_SOURCE")],
+        "outcome" => "success",
+        "result" => { "InUseCount" => 1, "statistics-enabled" => true }
+    }]
+}
+PERF_B dsa.xa.validate-on-match
+{
+    "outcome" => "success",
+    "result" => [{
+        "address" => [("subsystem" => "datasources"), ("xa-data-source" => "INF_DATA_SOURCE")],
+        "outcome" => "success",
+        "result" => true
+    }]
+}
+PERF_B dsa.xa.background-validation
+{
+    "outcome" => "success",
+    "result" => [{
+        "address" => [("subsystem" => "datasources"), ("xa-data-source" => "INF_DATA_SOURCE")],
+        "outcome" => "success",
+        "result" => true
+    }]
+}
+PERF_B dsa.xa.background-validation-millis
+{
+    "outcome" => "success",
+    "result" => [{
+        "address" => [("subsystem" => "datasources"), ("xa-data-source" => "INF_DATA_SOURCE")],
+        "outcome" => "success",
+        "result" => 60000L
+    }]
+}
+PERF_B dsa.xa.idle-timeout-minutes
+{
+    "outcome" => "success",
+    "result" => [{
+        "address" => [("subsystem" => "datasources"), ("xa-data-source" => "INF_DATA_SOURCE")],
+        "outcome" => "success",
+        "result" => 300
+    }]
+}
+PERF_B dsa.xa.use-fast-fail
+{
+    "outcome" => "success",
+    "result" => [{
+        "address" => [("subsystem" => "datasources"), ("xa-data-source" => "INF_DATA_SOURCE")],
+        "outcome" => "success",
+        "result" => false
+    }]
+}
+PERF_B dsa.xa.no-tx-separate-pool
+{
+    "outcome" => "success",
+    "result" => [{
+        "address" => [("subsystem" => "datasources"), ("xa-data-source" => "INF_DATA_SOURCE")],
+        "outcome" => "success",
+        "result" => true
+    }]
+}
+EOF
+  $AWK -v mode=header -v dir="$T/cfg" -f "$T/cli.awk" /dev/null
+  $AWK -v ts=t -v epoch=1 -v cli_ms=1 -v ok=1 -v pid=1 -v osthr=1 -v dir="$T/cfg" -v enlist="" -v failf="" -v metaf="$T/meta.csv" -f "$T/cli.awk" "$T/cfg.out"
+  check "接続検証の設定をデータソース行へ書く" '[ "$(col "$T/cfg/cli_datasource.csv" 2 ds_name)" = INF_DATA_SOURCE ] && [ "$(col "$T/cfg/cli_datasource.csv" 2 validate_on_match)" = true ] && [ "$(col "$T/cfg/cli_datasource.csv" 2 background_validation)" = true ] && [ "$(col "$T/cfg/cli_datasource.csv" 2 background_validation_millis)" = 60000 ] && [ "$(col "$T/cfg/cli_datasource.csv" 2 idle_timeout_minutes)" = 300 ] && [ "$(col "$T/cfg/cli_datasource.csv" 2 use_fast_fail)" = false ] && [ "$(col "$T/cfg/cli_datasource.csv" 2 no_tx_separate_pool)" = true ]'
   printf 'PERF_S 1\nPERF_B m.product-version\n{\n    "outcome" => "success",\n    "result" => "8.1.0.GA"\n}\nPERF_B m.config-file\n{\n    "outcome" => "success",\n    "result" => "/opt/jboss-eap/standalone/configuration/standalone.xml"\n}\nPERF_E 1\n' > "$T/meta.out"
   $AWK -v mode=meta -v metaf="$T/meta.csv" -v dir="$T" -f "$T/cli.awk" "$T/meta.out"
   check "管理モデルの情報を perf_meta.csv の形で" 'grep -qx "jboss,product-version,8.1.0.GA" "$T/meta.csv" && grep -q "^jboss,config-file,/opt/jboss-eap" "$T/meta.csv"'

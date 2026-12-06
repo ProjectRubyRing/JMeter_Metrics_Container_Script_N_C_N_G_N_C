@@ -6,14 +6,14 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 | 区分 | 道具 | 何が分かるか |
 |---|---|---|
-| ① | jboss-cli | DB 接続プール (使用中・待ち・取得失敗・取得時間・XA)、HTTP リスナー、セッション、IO ワーカー (HTTP 処理スレッド)、EE / EJB スレッドプール、トランザクション、JVM (スレッド・クラス・ヒープ・NIO バッファ・サーバーの状態) |
+| ① | jboss-cli | DB 接続プール (使用中・待ち・取得失敗・取得時間・XA、接続検証とアイドル保持の設定)、HTTP リスナー、セッション、IO ワーカー (HTTP 処理スレッド)、EE / EJB スレッドプール、トランザクション、JVM (スレッド・クラス・ヒープ・NIO バッファ・サーバーの状態) |
 | ② | jstat / jcmd / JFR | ヒープ各領域・GC の回数と時間・GC の原因・セーフポイント・JIT、G1 のリージョン・メタスペース・コードキャッシュ・ネイティブメモリ、スレッドの状態 (DB 接続待ちを含む)、GC ごとの停止時間、CPU を使ったメソッド、ロック待ち、I/O 待ち |
 | ③ | top / ps / proc | プロセス別・JBoss のスレッド別 CPU、JBoss のスレッドの用途別 (HTTP 処理・GC・JIT など) の CPU と状態、FD 数、TCP 接続 (状態・接続先) |
 | ④ | ECS メタデータ・cgroup・jcmd | `-XX:ActiveProcessorCount` の要否の判定と根拠 (このコンテナの CPU の取り分 ⇔ JVM が認識した CPU 数)、CPU の待ち・steal・スロットリングの推移 |
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.2.0)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.0)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -75,7 +75,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.2.0 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.0 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)

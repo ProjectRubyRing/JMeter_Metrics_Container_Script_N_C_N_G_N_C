@@ -563,6 +563,35 @@ class ReportOverview(unittest.TestCase):
             digest = json.loads(ET.fromstring(book.read("customXml/item1.xml")).text)
         self.assertEqual("task-back", digest["who"]["LogId"])
 
+    def test_cli_validation_settings_feed_summary(self):
+        """jboss-cli の接続検証とアイドル保持は、要旨・雑感・評価の材料になる。プロキシの秒数は測定値として書かない。"""
+        t = 1792800000
+        header = ("epoch,ds_name,ds_type,InUseCount,ActiveCount,AvailableCount,max_pool_size,WaitCount,"
+                  "CreatedCount,DestroyedCount,AverageBlockingTime,validate_on_match,background_validation,"
+                  "background_validation_millis,idle_timeout_minutes,use_fast_fail,no_tx_separate_pool")
+        rows = []
+        for i, (inu, avail, wait, cre, des) in enumerate((
+                (1, 14, 0, 2, 0),
+                (15, 0, 0, 2, 0),
+                (15, 0, 4, 6, 4),
+                (8, 7, 4, 8, 6))):
+            rows.append((t + 10 * i, "INF_DATA_SOURCE", "xa", inu, inu, avail, 15, wait, cre, des, 40,
+                         "true", "true", 60000, 300, "false", "true"))
+        sheets = self._single_task("dsval", {"cli_datasource.csv": (header, rows)})
+        text = "\n".join(sheets["サマリー"].values())
+        self.assertIn("validate-on-match と background-validation が両方 true", text)
+        self.assertIn("同時に有効にしない", text)
+        self.assertIn("60000", text)
+        self.assertIn("300", text)
+        self.assertIn("no-tx-separate-pool=true", text)
+        self.assertIn("XA", text)
+        self.assertIn("Aurora MySQL", text)
+        self.assertIn("断定しません", text)
+        self.assertIn("JTL", text)
+        self.assertIn("max-pool-size の合計は 15 本", text)
+        self.assertNotIn("IdleClientTimeout は 30", text)
+        self.assertIn("validate-on-match と background-validation の一方だけを true", text)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

@@ -242,7 +242,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.9.2'
+$Version = '3.9.3'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -3217,6 +3217,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             (C 'xcm' 'XA（ms、累計）' 'コミット最大' 'XACommitMaxTime' 'int' 12 'raw' 'XACommitMaxTime'),
             (C 'mn' '設定' '最小プール' 'min_pool_size' 'int' 8 'raw' 'min_pool_size'),
             (C 'bt' '設定' '取得タイムアウト(ms)' 'blocking_timeout_ms' 'int' 11 'raw' 'blocking_timeout_ms'),
+            (C 'vom' '設定' '貸出時検証' 'validate_on_match' 'textc' 10 'raw' 'validate_on_match'),
+            (C 'bgv' '設定' '定期検証' 'background_validation' 'textc' 10 'raw' 'background_validation'),
+            (C 'bgm' '設定' '定期検証(ms)' 'background_validation_millis' 'int' 12 'raw' 'background_validation_millis'),
+            (C 'idle' '設定' 'アイドル(分)' 'idle_timeout_minutes' 'int' 11 'raw' 'idle_timeout_minutes'),
+            (C 'uff' '設定' '即時失敗' 'use_fast_fail' 'textc' 10 'raw' 'use_fast_fail'),
+            (C 'nsp' '設定' '非TX別プール' 'no_tx_separate_pool' 'textc' 12 'raw' 'no_tx_separate_pool'),
             (C 'jn' '設定' 'JNDI 名' 'jndi_name' 'text' 30 'raw' 'jndi_name'),
             (C 'se' '設定' '統計' 'statistics_enabled' 'textc' 7 'raw' 'statistics_enabled')
         ) @('ds_type', 'ds_name')
@@ -4743,6 +4749,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
 
     # ---------- DB 接続プール ----------
+    $dsCapText = ''; $dsCliIm = ''
     $shD = $SM['ds']; $rawD = $TB['cli_datasource']
     $ioMax = $null; if ($null -ne $SM['iow'] -and $SM['iow'].Groups.Count -gt 0) { $ioMax = ColLast $SM['iow'] 'mp' $SM['iow'].Groups[0] }
     $eeMax = 0.0; if ($null -ne $SM['tp']) { foreach ($g in $SM['tp'].Groups) { $eeMax += (Z (ColLast $SM['tp'] 'mx' $g)) } }
@@ -4754,9 +4761,31 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             'タスク定義: PERF_COLLECTORS に cli を含め、PERF_ENABLE_STATISTICS=true (既定)',
             ('コンテナ内 (その場の確認): ' + $cliCmd + '"/subsystem=datasources/data-source=*/statistics=pool:read-resource(include-runtime=true)" (XA データソースは xa-data-source=*)'))
     } else {
+        function DsAttr([string]$name, [string]$kind, [string]$col) {
+            if ($null -eq $rawD -or -not $rawD.I.ContainsKey($col)) { return '' }
+            $last = ''
+            foreach ($r in $rawD.Rows) {
+                if ($PerfRpt::G($rawD, $r, 'ds_name') -ne $name) { continue }
+                if ($PerfRpt::G($rawD, $r, 'ds_type') -ne $kind) { continue }
+                $v = [string]$PerfRpt::G($rawD, $r, $col)
+                if ($v -ne '') { $last = $v }
+            }
+            return $last
+        }
         foreach ($d in $dsSum) {
-            if (-not $d.Used) { $unusedDs.Add($d.Name + ' (最大 ' + (N0 $d.Max) + ')'); continue }
             $g = $d.G; $dtype = ($g.Key -split "`t")[0]
+            $vom = DsAttr $d.Name $dtype 'validate_on_match'
+            $bgv = DsAttr $d.Name $dtype 'background_validation'
+            $bgm = DsAttr $d.Name $dtype 'background_validation_millis'
+            $idleMin = DsAttr $d.Name $dtype 'idle_timeout_minutes'
+            $fastFail = DsAttr $d.Name $dtype 'use_fast_fail'
+            $sepPool = DsAttr $d.Name $dtype 'no_tx_separate_pool'
+            $bothVal = ($vom -eq 'true' -and $bgv -eq 'true')
+            if (-not $d.Used) {
+                $unusedDs.Add($d.Name + ' (最大 ' + (N0 $d.Max) + ')')
+                if ($bothVal) { AddF 2 'DB 接続プール' ('「' + $d.Name + '」は期間中の使用が無くても、validate-on-match と background-validation が両方 true です。JBoss EAP 6.4 と 7.0 の公式ドキュメントは、この二つを同時に有効にしないと定めています。') }
+                continue
+            }
             # 設定の生の値 (空欄 = 既定値)
             $rawMax = ''; $rawMin = ''; $rawBt = ''; $jndi = ''
             foreach ($r in $rawD.Rows) {
@@ -4824,8 +4853,33 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $t2 = ''
             if ($null -ne $inS) { $t2 += '取得した瞬間の使用中: 最大 ' + (N0 $inS.Max) + '・95% 値 ' + (N0 $inS.P95) + '・平均 ' + (N1 $inS.Avg) + '。' }
             if ($null -ne $maxUsed) { $t2 += '取得の合間を含む最大 (MaxUsedCount、統計の有効化から) ' + (N0 $maxUsed) + '。' }
+            if ($vom -ne '') {
+                $acM = ColMax $shD 'ac' $g; $avS = ColStat $shD 'av' $g
+                if ($null -ne $acM) { $t2 += 'アクティブ接続の最大は ' + (N0 $acM) + '。' }
+                if ($null -ne $avS) { $t2 += '取得可能の最小は ' + (N0 $avS.Min) + '。' }
+            }
             if ($null -ne $d.Uc) { $t2 += '区間の平均使用接続数 (接続を使っていた時間 ÷ 経過時間): 最大 ' + (N2 $d.Uc.Max) + $(if ($null -ne $ucBusy) { '・使っていた区間の平均 ' + (N2 $ucBusy.Avg) } else { '' }) + '。' }
             ARow $dsRows '同時使用' ('最大 ' + (N0 $peakUse) + ' / ' + (N0 $curMax) + ' (' + (P0 $useR) + ')') $t2
+            if ($vom -ne '' -or $bgv -ne '' -or $idleMin -ne '') {
+                $cfg = @()
+                if ($vom -ne '') { $cfg += 'validate-on-match=' + $vom }
+                if ($bgv -ne '') { $cfg += 'background-validation=' + $bgv }
+                if ($bgm -ne '') { $cfg += 'background-validation-millis=' + $bgm }
+                if ($idleMin -ne '') { $cfg += 'idle-timeout-minutes=' + $idleMin }
+                if ($fastFail -ne '') { $cfg += 'use-fast-fail=' + $fastFail }
+                if ($sepPool -ne '') { $cfg += 'no-tx-separate-pool=' + $sepPool }
+                $cfgWhy = 'jboss-cli が読んだ、このデータソースの設定です。'
+                if ($bothVal) { $cfgWhy += ' validate-on-match と background-validation が両方 true です。JBoss EAP 6.4 と 7.0 の公式ドキュメントは、この二つを同時に有効にしないと定めています。EAP 8.1 の設定ガイドの例も、どちらか一方だけを true にしています。' }
+                $idleN = DN $idleMin
+                if ($null -ne $idleN -and $idleN -ge 30) { $cfgWhy += ' アイドル接続の保持は ' + (N0 $idleN) + ' 分です。途中のプロキシがこれより短い無通信でクライアント接続を切ると、プール内の接続が先に無効になります。次の貸出時検証、または定期検証で、破棄と再接続がまとまって起き得ます。プロキシのアイドル秒数はこのレポートには無いため、ここでは断定しません。' }
+                if ($fastFail -eq 'false' -and ($vom -eq 'true' -or $bgv -eq 'true') -and ($d.Wait -gt 0 -or $hitMax)) { $cfgWhy += ' use-fast-fail=false のため、検証に失敗した接続をすぐ捨てず、取得タイムアウトまで待つことがあります。' }
+                if ($sepPool -eq 'true' -and $dtype -eq 'xa') { $cfgWhy += ' no-tx-separate-pool=true のため、トランザクションに参加しない接続は別プールになり、max-pool-size はサブプールごとに適用されます。statistics=pool の ActiveCount はこの内訳を分けません。' }
+                if ($dtype -eq 'xa' -and ($d.Wait -gt 0 -or $hitMax)) { $cfgWhy += ' このデータソースは XA です。Amazon Aurora MySQL の公式ベストプラクティスは、XA トランザクションを避けるよう案内しています。待ちの原因が XA かどうかは、このプール統計だけでは決まりません。' }
+                ARow $dsRows '接続検証' ($cfg -join '、') $cfgWhy
+            }
+            if ($bothVal) {
+                AddF 2 'DB 接続プール' ('「' + $d.Name + '」は validate-on-match と background-validation が両方 true です。JBoss EAP 6.4 と 7.0 の公式ドキュメントは、この二つを同時に有効にしないと定めています。EAP 8.1 の設定ガイドの例も、どちらか一方だけを true にしています。' + $(if ($bgm -ne '') { 'background-validation-millis は ' + $bgm + ' ms です。' } else { '' }))
+            }
             $t3 = ''
             if ($d.Wait -gt 0 -or $d.Fail -gt 0) { $t3 += '平均待ちスレッド数 最大 ' + $(if ($null -ne $d.Bw) { N2 $d.Bw.Max } else { '－' }) + '・最大待ち時間 ' + (N0 $d.MaxWait) + ' ms・平均待ち時間 ' + (N0 $qAb) + ' ms。' }
             $t3 += '接続の平均取得時間 ' + (N0 $d.AvgGet) + ' ms (最大 ' + (N0 $mg) + ' ms)。'
@@ -4874,6 +4928,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 Eval = [string]$dv; Lv = [int]$dlv; RecMax = [double]$recMax; MinRec = $minRec
                 StatsOff = [bool]$d.StatsOff; Leak = [bool]$leak; InLast = $inLast; CrN = [double]$crN; DeN = [double]($deN + $toN)
                 XaRb = [double]$d.XaRb
+                BothVal = [bool]$bothVal; IdleMin = $idleMin; Bgm = $bgm; SepPool = ($sepPool -eq 'true'); IsXa = ($dtype -eq 'xa')
             })
             AddF $dlv '詳細分析: DB 接続プール' ('「' + $d.Name + '」: ' + $dv + '。推奨 max-pool-size=' + (N0 $recMax) + ' (現在 ' + (N0 $curMax) + '・同時使用 最大 ' + (N0 $peakUse) + '・待ち ' + (N0 $d.Wait) + ' 件' + $(if ($null -ne $dMax) { '・必要な接続数 約 ' + (N0 ([Math]::Ceiling($dMax))) } else { '' }) + ')。根拠と改善案は下の「詳細分析: DB 接続プール」。')
             if ($d.StatsOff) {
@@ -4908,6 +4963,22 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                     'AWS CLI: aws pi get-resource-metrics --service-type RDS --identifier <DbiResourceId> --metric-queries ''[{"Metric": "db.load.avg", "GroupBy": {"Group": "db.wait_event"}}]'' --start-time <開始> --end-time <終了> --period-in-seconds 60 (待機イベント別の DB 負荷)',
                     'DB (最大接続数): SHOW max_connections; (PostgreSQL) / SHOW VARIABLES LIKE ''max_connections''; (MySQL) / SELECT value FROM v$parameter WHERE name = ''processes''; (Oracle)',
                     'AWS CLI: aws ecs describe-services --cluster <クラスター> --services <ECS サービス> --query "services[0].runningCount" (タスク数)')
+            }
+        }
+        if ($dgDsList.Count -gt 0) {
+            $cap = 0.0; $sepN = 0
+            foreach ($p in $dgDsList) { $cap += $p.CurMax; if ($p.SepPool -and $p.IsXa) { $sepN++ } }
+            $dsCapText = 'このコンテナで評価したデータソースの max-pool-size の合計は ' + (N0 $cap) + ' 本です（未設定は既定値 20）。'
+            if ($sepN -gt 0) { $dsCapText += ' no-tx-separate-pool=true の XA が ' + $sepN + ' 件あり、サブプールごとに上限が付くため、実接続はこれより多くなり得ます。' }
+            $dsCapText += ' タスクやコンテナをまたいだ合計は、このブックだけでは出ません。'
+            $bothPs = @($dgDsList | Where-Object { $_.BothVal })
+            if ($bothPs.Count -gt 0) {
+                $p0 = $bothPs[0]
+                $dsCliIm = '「' + ((@($bothPs | ForEach-Object { $_.Name })) -join '」「') + '」は、貸出時の検証と定期検証が同時に有効です。'
+                if ($p0.Bgm -ne '') { $dsCliIm += ' 定期検証の周期は ' + $p0.Bgm + ' ms です。' }
+                $idleN = DN $p0.IdleMin
+                if ($null -ne $idleN -and $idleN -ge 30) { $dsCliIm += ' アイドル接続の保持は ' + (N0 $idleN) + ' 分で、途中のプロキシがこれより短い無通信で切ると、プール内の接続が先に無効になります。' }
+                $dsCliIm += ' 無効な接続の破棄、再接続、取得待ちが重なる可能性はあります。プロキシのアイドル秒数と JMeter の JTL 全行はこのレポートに無いため、原因としては断定しません。応答時間がおよそ 1 分ごとに悪化して見えるときは、JTL を全行で見て、抜粋の間隔が周期に見えていないかを確認してください。'
             }
         }
         if ($AnaDs.Count -eq 0) {
@@ -5915,6 +5986,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($dgDsList.Count -gt 0) {
                 $parts = @(foreach ($p in $dgDsList) { '「' + $p.Name + '」は' + $p.Eval + ' (同時使用 最大 ' + (N0 $p.PeakUse) + ' / ' + (N0 $p.CurMax) + '・待ち ' + (N0 $p.Wait) + ' 件' + $(if ($p.Fail -gt 0) { '・取得失敗 ' + (N0 $p.Fail) + ' 件' } else { '' }) + $(if ($p.RecMax -ne $p.CurMax -and -not $p.StatsOff) { '。推奨 max-pool-size=' + (N0 $p.RecMax) } else { '' }) + ')' })
                 $ovKey.Add('・DB 接続プール: ' + ($parts -join '、') + '。')
+                if ($dsCapText -ne '') { $ovKey.Add('・DB 接続の上限: ' + $dsCapText) }
+                $bothNames = @($dgDsList | Where-Object { $_.BothVal } | ForEach-Object { $_.Name })
+                if ($bothNames.Count -gt 0) { $ovKey.Add('・接続検証: 「' + ($bothNames -join '」「') + '」は validate-on-match と background-validation が両方 true です。公式ドキュメントが同時に有効にしないと定める組み合わせです。詳細は下の「接続検証」です。') }
             } else { $ovKey.Add('・DB 接続プール: 使用状況を評価できるデータソースがありません。') }
         }
         if ($null -ne $shI -and $shI.C.ContainsKey('bt') -and $shI.Groups.Count -gt 0) {
@@ -5947,6 +6021,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         $txS = ColStat $SM['tx'] 'tps'
         if ($null -ne $txS) { $ovLines.Add('トランザクションのコミットは平均 ' + (N1 $txS.Avg) + ' 件/秒でした。') }
+        $txTo = $null; $txHs = $null
+        if ($null -ne $SM['tx'] -and $SM['tx'].C.ContainsKey('to')) { $txTo = ColSum $SM['tx'] 'to' }
+        if ($null -ne $SM['tx'] -and $SM['tx'].C.ContainsKey('hs')) { $txHs = ColSum $SM['tx'] 'hs' }
+        if (($null -ne $txTo -and $txTo -gt 0) -or ($null -ne $txHs -and $txHs -gt 0)) {
+            $ovLines.Add('トランザクションのタイムアウトは ' + (N0 (Z $txTo)) + ' 件、ヒューリスティックは ' + (N0 (Z $txHs)) + ' 件です（jboss-cli の transactions）。サーバログの Narayana（com.arjuna）が FATAL だと、この件数はログに出ません。ログレベルはこの値だけでは分かりません。')
+        }
         $ov1 = ($ovLines.ToArray() -join "`n")
 
         # ---- 雑感 (全体の印象と、値の組み合わせから読み取れること) ----
@@ -5976,7 +6056,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($reqAll -gt 0 -and $crAll -ge 100 -and $crAll / $reqAll -ge 0.5) { $im.Add('HTTP リクエスト ' + (N0 $reqAll) + ' 件に対し、新規セッションは ' + (N0 $crAll) + ' 件でした。JMeter の Cookie 管理とアプリでセッションを作る条件を確認してください。') }
         if ($null -ne $twM -and $twM -ge 1000) { $im.Add('TIME_WAIT が最大 ' + (N0 $twM) + ' 本あり、接続の再利用 (Keep-Alive) が効いていない可能性があります。') }
         if ($null -ne $durSec -and $durSec -lt 600) { $im.Add('試験時間が ' + (Dur-Jp $durSec) + ' と短いため、ここでの結論は傾向として扱い、10 分以上の定常負荷で確かめるのがお勧めです。') }
-        $imTxt = @($im | Select-Object -First 3)
+        $imTake = 3
+        if ($dsCliIm -ne '') { $im.Insert(0, $dsCliIm); $imTake = 4 }
+        $imTxt = @($im | Select-Object -First $imTake)
 
         # ---- 次の一手 (優先順。影響の大きさと試しやすさの順) ----
         $act0 = New-Object System.Collections.Generic.List[object]
@@ -5984,6 +6066,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $gRateTx = $(if ($null -ne $gRate) { P1 $gRate } else { '－' })
         if ($null -ne $aFootR -and $aFootR -ge 1.0 -and $null -ne $aMemRec) { ActAdd 3.6 ('コンテナの memory を ' + (N0 $aMemRec) + ' MiB に増やす (JVM 全体のメモリがコンテナの上限を超える危険。OOM で強制終了されるおそれがあります)') }
         foreach ($p in $dgDsList) { if ($p.Fail -gt 0 -and $p.RecMax -gt $p.CurMax) { ActAdd 3.4 ('「' + $p.Name + '」の max-pool-size を ' + (N0 $p.CurMax) + ' → ' + (N0 $p.RecMax) + ' に (接続の取得失敗 ' + (N0 $p.Fail) + ' 件。先に DB の max_connections の余裕を確認)') } }
+        foreach ($p in $dgDsList) {
+            if ($p.BothVal) { ActAdd 3.3 ('「' + $p.Name + '」は validate-on-match と background-validation の一方だけを true にして、同じ負荷でプールの待ちと接続の破棄を比べる（両方を一度に変えない）') }
+        }
         if ($res -eq '要' -and $rec -ne '') { ActAdd 3.0 ('PREPEND_JAVA_OPTS に -XX:ActiveProcessorCount=' + $rec + ' を追加 (JVM のスレッド数を取り分に合わせる。JVM オプションの追加だけで試せます' + $(if ($null -ne $aApcNew -and (DN $rec) -ne $aApcNew -and ($aCpuV -eq '不足' -or $aCpuV -eq '余裕が少ない')) { '。cpu を ' + (N2 $aFinalVcpu) + ' vCPU に増やす場合は -XX:ActiveProcessorCount=' + (N0 $aApcNew) } else { '' }) + ')') }
         if ($aHeapV -eq '不足' -and $null -ne $aXmxRec) { ActAdd 2.7 ('最大ヒープを ' + (N0 $aXmx) + ' → ' + [int]$aXmxRec + ' MB に (-Xms も同じ値に。GC 時間率 ' + $gRateTx + ' を 2% 未満に)') }
         foreach ($p in $dgDsList) { if ($p.Fail -le 0 -and $p.Wait -gt 0 -and $p.RecMax -gt $p.CurMax) { ActAdd 2.6 ('「' + $p.Name + '」の max-pool-size を ' + (N0 $p.CurMax) + ' → ' + (N0 $p.RecMax) + ' に (空き接続の待ち ' + (N0 $p.Wait) + ' 件' + $(if ($null -ne $p.Au -and $p.Au -ge 50) { '。合わせて接続の保持時間 (平均 ' + (N0 $p.Au) + ' ms) の短縮も' } else { '' }) + ')') } }
@@ -8433,6 +8518,12 @@ xp|区間の XA のプリペア (2 フェーズコミットの第 1 段階) の�
 xcm|XA のコミットにかかった最大時間 (累計)。
 mn|最小プール (min-pool-size)。空欄は未設定 (= 0)。
 bt|取得タイムアウト (blocking-timeout-wait-millis)。空欄は既定値 30000 ms。
+vom|貸出の直前に接続を検証するか (validate-on-match)。background-validation と同時に true にしない、と JBoss EAP 6.4 / 7.0 の公式ドキュメントは定めています。EAP 8.1 の設定ガイドの例も、どちらか一方だけを true にしています。
+bgv|一定周期でプール内の接続を検証するか (background-validation)。validate-on-match と同時に true にしない、と上と同じドキュメントが定めています。
+bgm|定期検証の周期 (background-validation-millis、ミリ秒)。
+idle|使われない物理接続をプールに残す時間 (idle-timeout-minutes、分)。途中のプロキシの無通信切断より長いと、プール内の接続が先に切られることがあります。プロキシの秒数はこの列にはありません。
+uff|検証に失敗した接続を、待たずに捨てるか (use-fast-fail)。false のときは取得タイムアウトまで待つことがあります。
+nsp|トランザクションに参加しない接続を別プールにするか (no-tx-separate-pool)。true の XA では、max-pool-size がサブプールごとに適用されます。statistics=pool はこの内訳を分けません。
 jn|JNDI 名 (アプリが接続を探す名前)。
 se|プールの統計の有効 / 無効 (statistics-enabled)。false のときは使用数・待ちが 0 のままです。
 @COL|①HTTP
