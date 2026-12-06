@@ -18,10 +18,20 @@
 //                 おくと判定が確実になる (未指定ならタスクの cpu ÷ JVM のコンテナ数)。
 //   environment : 間隔などを変えたいときだけ。書かなければイメージの既定 (ビルド引数 PERF_INTERVAL、
 //                 無ければ 10 秒)。PERF_METRICS_ENABLED=false で収集だけ止めることもできる。
-//   ECS Exec    : perf-metrics.sh status / cpu-check / threaddump / jfr-dump / pack を実行するときは、
-//                 サービス (update-service) または run-task に --enable-execute-command を付ける
-//                 (タスクロールに ssmmessages:CreateControlChannel など 4 つの権限が必要)。
-//                 initProcessEnabled=true は ECS Exec の推奨設定。
+//   user        : Dockerfile で `USER` を有効化していない場合、このままでは root で起動する。
+//                 本番ベースイメージ本来の実行ユーザーおよび EFS アクセスポイントの POSIX UID/GID
+//                 に合わせて Dockerfile の `USER` か、各コンテナ定義の `"user": "<uid>:<gid>"` を設定する。
+//                 (jstat / jcmd は /tmp 経由で JVM と同一ユーザーまたは root からアタッチする。)
+//   ECS Exec    : 注意 — AWS ECS Exec (SSM Agent) は `readonlyRootFilesystem: true` をサポートしない。
+//                 ・標準運用 (本番と同じ): `readonlyRootFilesystem: true` のまま起動時の自動収集と
+//                   タスク停止時の JFR ダンプを EFS へ書き出し、EFS 経由で回収して Windows 側で
+//                   `New-PerfMetricsReport.ps1` (必要なら `-ConvertJfr`) を実行する。
+//                 ・試験環境限定で ECS Exec (`status` / `cpu-check` / `threaddump` / `jfr-dump` / `pack`)
+//                   を使う場合: 承認された非本番の試験用タスク定義でのみ対象コンテナの
+//                   `readonlyRootFilesystem` を `false` に変更し、サービス (update-service) または
+//                   run-task に `--enable-execute-command` を付ける (タスクロールに
+//                   ssmmessages:CreateControlChannel など 4 つの権限が必要)。`initProcessEnabled: true` は
+//                   ECS Exec の推奨設定 (なお ECS Exec のシェルは通常 root で起動する)。
 //
 // 出力先: EFS の /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf/
 //         (最後に起動したタスクの分は mid/current/perf/ から辿れる。例 /mnt/logs/front/logs/intra-web/mid/current/perf/)
@@ -40,8 +50,9 @@
       "image": "<account>.dkr.ecr.ap-northeast-1.amazonaws.com/intra-web-front:perf",   // ★
       "cpu": 1024,                                                    // ★ 取り分 1 vCPU (④ の判定に使う)
       "memory": 4096,
-      "readonlyRootFilesystem": true,
-      "linuxParameters": { "initProcessEnabled": true },              // ★ ECS Exec の推奨
+      "readonlyRootFilesystem": true,                                 // 標準運用は true (ECS Exec を使う試験専用時のみ false)
+      // "user": "185:0",                                             // ★ Dockerfile で USER 未指定ならベースイメージ / EFS の uid:gid を明示
+      "linuxParameters": { "initProcessEnabled": true },              // ★ ゾンビ回収 / ECS Exec 併用時の推奨
       "environment": [
         { "name": "Service_Name",     "value": "intra-web" },
         { "name": "Component_name",   "value": "intra-web-front" },
@@ -83,8 +94,9 @@
       "image": "<account>.dkr.ecr.ap-northeast-1.amazonaws.com/intra-web-back:perf",    // ★
       "cpu": 1024,                                                    // ★
       "memory": 4096,
-      "readonlyRootFilesystem": true,
-      "linuxParameters": { "initProcessEnabled": true },              // ★
+      "readonlyRootFilesystem": true,                                 // 標準運用は true (ECS Exec を使う試験専用時のみ false)
+      // "user": "185:0",                                             // ★ Dockerfile で USER 未指定ならベースイメージ / EFS の uid:gid を明示
+      "linuxParameters": { "initProcessEnabled": true },              // ★ ゾンビ回収 / ECS Exec 併用時の推奨
       "environment": [
         { "name": "Service_Name",     "value": "intra-web" },
         { "name": "Component_name",   "value": "intra-web-back" },

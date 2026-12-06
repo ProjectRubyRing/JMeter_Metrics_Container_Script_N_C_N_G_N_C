@@ -105,16 +105,127 @@ for f in perf_meta cli_datasource cli_undertow cli_session cli_io_worker cli_thr
         ng "${f}.csv が無い"
     fi
 done
-col_max() { awk -F, -v k="$2" 'NR==1 {for (i = 1; i <= NF; i++) if ($i == k) c = i; next} c && $c+0 > m {m = $c+0} END {print m+0}' "$1"; }
-[ "$(col_max "${OUT}/cli_datasource.csv" WaitCount)" -gt 0 ] && ok "接続待ち (WaitCount) を記録" || ng "WaitCount が 0"
-[ "$(col_max "${OUT}/cli_datasource.csv" XACommitCount)" -gt 0 ] && ok "XA の commit 回数を記録" || ng "XACommitCount が 0"
-[ "$(col_max "${OUT}/cli_undertow.csv" request-count)" -gt 0 ] && ok "HTTP リクエスト数を記録" || ng "request-count が 0"
-[ "$(col_max "${OUT}/cli_transactions.csv" number-of-committed-transactions)" -gt 0 ] && ok "トランザクション数を記録" || ng "トランザクション数が 0"
-[ "$(col_max "${OUT}/cli_io_worker.csv" busy-task-thread-count)" -gt 0 ] && ok "IO ワーカーの処理中スレッドを記録" || ng "busy-task-thread-count が 0"
-[ "$(col_max "${OUT}/jvm_jstat_gc.csv" YGC)" -gt 0 ] && ok "GC 回数 (YGC)" || ng "YGC が 0"
-grep -q 'LGCC' "${OUT}/jvm_jstat_gc.csv" && ok "jstat のカスタムオプション (GC 原因・セーフポイント) を使用" || ng "jstat が -gc にフォールバック"
-[ "$(col_max "${OUT}/cpu_sched.csv" jboss_cpu_cores | cut -d. -f1)" -ge 0 ] && ok "cpu_sched に JBoss の CPU" || ng "cpu_sched"
-grep -q '"要"\|"不要"\|"要検討"\|"設定済み"' "${OUT}/cpu_env.csv" && ok "④ 判定: $(awk -F, '$5=="result"{print $6}' "${OUT}/cpu_env.csv" | tail -n 1)" || ng "④ 判定が無い"
+if ! command -v awk >/dev/null 2>&1; then
+    ng "awk が見つかりません (CSV の検証を実行できません)"
+else
+    col_max() {
+        awk -v k="$2" '
+            function parse_csv(line, out,    i, n, nf, c, v) {
+                sub(/\r$/, "", line)
+                n = length(line); nf = 0; i = 1
+                if (n == 0) return 0
+                while (1) {
+                    v = ""
+                    if (i <= n && substr(line, i, 1) == "\"") {
+                        i++
+                        while (i <= n) {
+                            c = substr(line, i, 1)
+                            if (c == "\"") {
+                                if (substr(line, i + 1, 1) == "\"") { v = v "\""; i += 2 }
+                                else { i++; break }
+                            } else { v = v c; i++ }
+                        }
+                        if (i <= n && substr(line, i, 1) == ",") { out[++nf] = v; i++; continue }
+                        out[++nf] = v; break
+                    } else {
+                        while (i <= n && substr(line, i, 1) != ",") { v = v substr(line, i, 1); i++ }
+                        out[++nf] = v
+                        if (i <= n && substr(line, i, 1) == ",") { i++; continue }
+                        break
+                    }
+                }
+                return nf
+            }
+            NR == 1 {
+                nf = parse_csv($0, f)
+                for (i = 1; i <= nf; i++) if (f[i] == k) { c = i; break }
+                next
+            }
+            c > 0 {
+                nf = parse_csv($0, f)
+                if (c <= nf) {
+                    v = f[c]
+                    gsub(/^[ \t]+|[ \t]+$/, "", v)
+                    if (v ~ /^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)$/) {
+                        nv = v + 0
+                        if (!seen || nv > m) { m = nv; ms = v; seen = 1 }
+                    }
+                }
+            }
+            END {
+                if (!c || !seen) exit 1
+                print ms
+            }
+        ' "$1"
+    }
+    col_max_gt() {
+        _cm_v="$(col_max "$1" "$2")" || return 1
+        awk -v v="${_cm_v}" -v t="$3" 'BEGIN { exit !((v + 0) > (t + 0)) }'
+    }
+    col_max_ge() {
+        _cm_v="$(col_max "$1" "$2")" || return 1
+        awk -v v="${_cm_v}" -v t="$3" 'BEGIN { exit !((v + 0) >= (t + 0)) }'
+    }
+    csv_cpu_env_result() {
+        awk '
+            function parse_csv(line, out,    i, n, nf, c, v) {
+                sub(/\r$/, "", line)
+                n = length(line); nf = 0; i = 1
+                if (n == 0) return 0
+                while (1) {
+                    v = ""
+                    if (i <= n && substr(line, i, 1) == "\"") {
+                        i++
+                        while (i <= n) {
+                            c = substr(line, i, 1)
+                            if (c == "\"") {
+                                if (substr(line, i + 1, 1) == "\"") { v = v "\""; i += 2 }
+                                else { i++; break }
+                            } else { v = v c; i++ }
+                        }
+                        if (i <= n && substr(line, i, 1) == ",") { out[++nf] = v; i++; continue }
+                        out[++nf] = v; break
+                    } else {
+                        while (i <= n && substr(line, i, 1) != ",") { v = v substr(line, i, 1); i++ }
+                        out[++nf] = v
+                        if (i <= n && substr(line, i, 1) == ",") { i++; continue }
+                        break
+                    }
+                }
+                return nf
+            }
+            NR == 1 {
+                nf = parse_csv($0, f)
+                for (i = 1; i <= nf; i++) {
+                    if (f[i] == "category") cc = i
+                    else if (f[i] == "key") ck = i
+                    else if (f[i] == "value") cv = i
+                }
+                next
+            }
+            cc > 0 && ck > 0 && cv > 0 {
+                nf = parse_csv($0, f)
+                if (cc <= nf && ck <= nf && cv <= nf && f[cc] == "judgement" && f[ck] == "result") {
+                    res = f[cv]; found = 1
+                }
+            }
+            END { if (!found) exit 1; print res }
+        ' "$1"
+    }
+    col_max_gt "${OUT}/cli_datasource.csv" WaitCount 0 && ok "接続待ち (WaitCount) を記録" || ng "WaitCount が 0 または未記録"
+    col_max_gt "${OUT}/cli_datasource.csv" XACommitCount 0 && ok "XA の commit 回数を記録" || ng "XACommitCount が 0 または未記録"
+    col_max_gt "${OUT}/cli_undertow.csv" request-count 0 && ok "HTTP リクエスト数を記録" || ng "request-count が 0 または未記録"
+    col_max_gt "${OUT}/cli_transactions.csv" number-of-committed-transactions 0 && ok "トランザクション数を記録" || ng "トランザクション数が 0 または未記録"
+    col_max_gt "${OUT}/cli_io_worker.csv" busy-task-thread-count 0 && ok "IO ワーカーの処理中スレッドを記録" || ng "busy-task-thread-count が 0 または未記録"
+    col_max_gt "${OUT}/jvm_jstat_gc.csv" YGC 0 && ok "GC 回数 (YGC)" || ng "YGC が 0 または未記録"
+    grep -q 'LGCC' "${OUT}/jvm_jstat_gc.csv" && ok "jstat のカスタムオプション (GC 原因・セーフポイント) を使用" || ng "jstat が -gc にフォールバック"
+    col_max_ge "${OUT}/cpu_sched.csv" jboss_cpu_cores 0 && ok "cpu_sched に JBoss の CPU (${_cm_v})" || ng "cpu_sched に有効な jboss_cpu_cores が無い"
+    _jres="$(csv_cpu_env_result "${OUT}/cpu_env.csv" 2>/dev/null || true)"
+    case "${_jres}" in
+        要|不要|要検討|設定済み) ok "④ 判定: ${_jres}" ;;
+        *) ng "④ 判定が不正または未記録 (${_jres:-なし})" ;;
+    esac
+fi
 grep -q 'db-pool-wait' "${OUT}/jvm_thread_states.csv" && ok "スレッドダンプで DB 接続待ちのスレッドを数えた" || echo "  [--]   DB 接続待ちのスレッドはダンプの瞬間にいなかった"
 grep -q 'monitor-enter' "${OUT}/jfr_contention.csv" && ok "JFR でロック待ちを記録" || ng "jfr_contention にロック待ちが無い"
 grep -q 'socket-read' "${OUT}/jfr_io.csv" && ok "JFR でソケット読み込み待ちを記録" || ng "jfr_io にソケットが無い"

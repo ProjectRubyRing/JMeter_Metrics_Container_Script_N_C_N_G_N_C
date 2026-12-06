@@ -76,6 +76,13 @@ cs_groups = [(group, sorted(alternatives(cs_regex.get(name, '?'))))
 if not shell_groups or shell_groups != cs_groups:
     problems.append('report: the C# ThreadGroup %s differs from tgroup of perf-metrics.sh %s' % (cs_groups, shell_groups))
 
+readme_path = os.path.join(ROOT, 'README.md')
+cmp_count = len(re.findall(r"\(CmpDef\s+'[^']+'", s))
+readme_text = io.open(readme_path, encoding='utf-8').read()
+readme_counts = sorted(set(int(x) for x in re.findall(r'([0-9]+)\s*指標', readme_text)))
+if not readme_counts or any(c != cmp_count for c in readme_counts):
+    problems.append('README.md: metric count(s) %s do not match CmpDef count %d' % (readme_counts, cmp_count))
+
 for p in problems:
     print('NG ', p)
 print('report checks: %s (PerfJfrCsv.java sha256 %s...)' % ('NG' if problems else 'OK', expect[:16]))

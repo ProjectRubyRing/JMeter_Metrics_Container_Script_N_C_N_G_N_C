@@ -181,10 +181,105 @@ PERF_PREPEND_JAVA_OPTS=""
 
 PM_SELF="${PERF_METRICS_SCRIPT:-/usr/local/bin/perf-metrics.sh}"
 
-# パスワードらしき値を伏せる (起動コマンド・ps / top・JVM 引数の出力用 sed 式)
-PM_MASK_SED='s/\([A-Za-z0-9_.-]*[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][A-Za-z0-9_.-]*[=:]\)[^ ,]*/\1********/g; s/\([A-Za-z0-9_.-]*[Pp][Aa][Ss][Ss][Ww][Dd][A-Za-z0-9_.-]*[=:]\)[^ ,]*/\1********/g; s/\([A-Za-z0-9_.-]*[Ss][Ee][Cc][Rr][Ee][Tt][A-Za-z0-9_.-]*[=:]\)[^ ,]*/\1********/g'
-# タブ (「キー<TAB>値」の受け渡しに使う。ソースにタブ文字を直接書かないため)
+# タブ・改行 (ソースにタブ文字を直接書かないため / 空白を含むパスの行分割用)
 PM_TAB="$(printf '\t')"
+PM_NL='
+'
+# パスワード・秘密情報らしき値を伏せる (起動コマンド・ps / top・JVM 引数の出力用 POSIX BRE sed 式)
+# 対象語幹: password / passwd / passphrase / secret / token / apikey / api_key / api-key / credential
+# 空値 (例: -Dpassword= や password="") はそのまま残す。
+PM_MASK_SED=""
+_pm_nq="[^ ${PM_TAB},\"';&]"
+for _pm_st in \
+    '[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]' \
+    '[Pp][Aa][Ss][Ss][Ww][Dd]' \
+    '[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]' \
+    '[Ss][Ee][Cc][Rr][Ee][Tt]' \
+    '[Tt][Oo][Kk][Ee][Nn]' \
+    '[Aa][Pp][Ii][Kk][Ee][Yy]' \
+    '[Aa][Pp][Ii][_-][Kk][Ee][Yy]' \
+    '[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]'; do
+    _pm_kp="[A-Za-z0-9_.-]*${_pm_st}[A-Za-z0-9_.-]*"
+    PM_MASK_SED="${PM_MASK_SED}${PM_MASK_SED:+; }s/\\(${_pm_kp}[=:]\\)\"[^\"]*[^\"]\"/\\1********/g"
+    PM_MASK_SED="${PM_MASK_SED}; s/\\(${_pm_kp}[=:]\\)'[^']*[^']'/\\1********/g"
+    PM_MASK_SED="${PM_MASK_SED}; s/\\(${_pm_kp}[=:]\\)${_pm_nq}${_pm_nq}*/\\1********/g"
+    PM_MASK_SED="${PM_MASK_SED}; s/\\(--${_pm_kp}[ ${PM_TAB}][ ${PM_TAB}]*\\)\"[^\"]*[^\"]\"/\\1********/g"
+    PM_MASK_SED="${PM_MASK_SED}; s/\\(--${_pm_kp}[ ${PM_TAB}][ ${PM_TAB}]*\\)'[^']*[^']'/\\1********/g"
+    PM_MASK_SED="${PM_MASK_SED}; s/\\(--${_pm_kp}[ ${PM_TAB}][ ${PM_TAB}]*\\)${_pm_nq}${_pm_nq}*/\\1********/g"
+done
+unset _pm_nq _pm_st _pm_kp
+
+pm_is_secret_key() {
+    case "$1" in
+        *[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]*|*[Pp][Aa][Ss][Ss][Ww][Dd]*|*[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]*|\
+        *[Ss][Ee][Cc][Rr][Ee][Tt]*|*[Tt][Oo][Kk][Ee][Nn]*|\
+        *[Aa][Pp][Ii][Kk][Ee][Yy]*|*[Aa][Pp][Ii]_[Kk][Ee][Yy]*|*[Aa][Pp][Ii]-[Kk][Ee][Yy]*|\
+        *[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]*)
+            return 0 ;;
+    esac
+    return 1
+}
+
+# 引数単位で秘密値を伏せてから空白結合する (値に空白やカンマが含まれていても全体が隠れる)
+pm_mask_args() {
+    _pm_out=""
+    _pm_ns=0
+    for _pm_a in "$@"; do
+        if [ "${_pm_ns}" = 1 ]; then
+            [ -n "${_pm_a}" ] && _pm_a="********"
+            _pm_ns=0
+        else
+            case "${_pm_a}" in
+                --*=*)
+                    _pm_k="${_pm_a%%=*}"; _pm_v="${_pm_a#*=}"
+                    if [ -n "${_pm_v}" ] && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}=********"; fi
+                    ;;
+                --*)
+                    if pm_is_secret_key "${_pm_a}"; then _pm_ns=1; fi
+                    ;;
+                *=*)
+                    _pm_k="${_pm_a%%=*}"; _pm_v="${_pm_a#*=}"
+                    if [ -n "${_pm_v}" ] && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}=********"; fi
+                    ;;
+                *:*)
+                    _pm_k="${_pm_a%%:*}"; _pm_v="${_pm_a#*:}"
+                    case "${_pm_k}" in
+                        *[!A-Za-z0-9_.-]*) ;;
+                        *) if [ -n "${_pm_v}" ] && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}:********"; fi ;;
+                    esac
+                    ;;
+            esac
+            if [ "${_pm_ns}" = 0 ] && pm_is_secret_key "${_pm_a}"; then
+                case "${_pm_a}" in
+                    *=********|*:********) ;;
+                    *=*|*:*)
+                        _pm_a="$(printf '%s' "${_pm_a}" | sed "${PM_MASK_SED}" 2>/dev/null || printf '%s' '********')"
+                        ;;
+                esac
+            fi
+        fi
+        _pm_out="${_pm_out}${_pm_out:+ }${_pm_a}"
+    done
+    printf '%s' "${_pm_out}"
+}
+
+pm_rand8() {
+    _pm_r=""
+    if [ -r /dev/urandom ]; then
+        _pm_r="$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom 2>/dev/null | head -c 8 || true)"
+    fi
+    if [ "${#_pm_r}" -lt 8 ] && [ -r /proc/sys/kernel/random/uuid ]; then
+        _pm_r="$(LC_ALL=C tr -dc 'a-z0-9' < /proc/sys/kernel/random/uuid 2>/dev/null | head -c 8 || true)"
+    fi
+    if [ "${#_pm_r}" -lt 8 ]; then
+        _pm_r="$(awk -v s="$$" -v t="$(date +%s 2>/dev/null || echo 1)" 'BEGIN {
+            srand(s * 1103515245 + t); c = "abcdefghijklmnopqrstuvwxyz0123456789"; o = ""
+            for (i = 0; i < 8; i++) o = o substr(c, int(rand() * 36) + 1, 1)
+            print o
+        }')"
+    fi
+    printf '%s' "${_pm_r}"
+}
 
 # =============================================================================
 # 共通ヘルパー
@@ -293,6 +388,13 @@ pm_setup_tz() {
 # JBoss EAP サーバー JVM の PID (java で、jboss-modules.jar と org.jboss.as.standalone を含む)
 pm_find_jboss_pid() {
     for _pm_d in /proc/[0-9]*; do
+        if [ -r "${_pm_d}/comm" ]; then
+            IFS= read -r _pm_cm < "${_pm_d}/comm" 2>/dev/null || continue
+            case "${_pm_cm}" in
+                java|java.*) ;;
+                *) continue ;;
+            esac
+        fi
         [ -r "${_pm_d}/cmdline" ] || continue
         _pm_c="$(tr '\0' ' ' 2>/dev/null < "${_pm_d}/cmdline")" || continue
         case "${_pm_c}" in
@@ -404,7 +506,7 @@ pm_kill_tree() {  # pid
     case "$-" in *f*) _pm_noglob=1 ;; *) _pm_noglob=0 ;; esac
     while [ "${_pm_pass}" -lt 3 ]; do
         for _pm_d in /proc/[0-9]*; do
-            _pm_st="$(cat "${_pm_d}/stat" 2>/dev/null)" || continue
+            IFS= read -r _pm_st < "${_pm_d}/stat" 2>/dev/null || continue
             _pm_st="${_pm_st##*) }"
             set -f
             # shellcheck disable=SC2086
@@ -426,26 +528,95 @@ pm_kill_tree() {  # pid
     return 0
 }
 
+# /proc/<pid>/stat の starttime (最後の ") " の後ろの第 20 フィールド) を返す
+pm_proc_start() {
+    pm_is_uint "${1:-}" || return 1
+    [ -r "/proc/$1/stat" ] || return 1
+    IFS= read -r _pm_pst < "/proc/$1/stat" 2>/dev/null || return 1
+    case "${_pm_pst}" in
+        *") "*) _pm_prest="${_pm_pst##*) }" ;;
+        *) return 1 ;;
+    esac
+    _pm_ps_og="$-"
+    set -f
+    # shellcheck disable=SC2086
+    set -- ${_pm_prest}
+    case "${_pm_ps_og}" in *f*) ;; *) set +f ;; esac
+    [ "$#" -ge 20 ] || return 1
+    shift 19
+    pm_is_uint "${1:-}" || return 1
+    printf '%s' "$1"
+    return 0
+}
+
+# PID が該当収集プロセス本人として生存しているか判定する。
+#   戻り値: 0=一致し生存 / 1=未起動・終了済み / 2=PID は存在するが別プロセスに再利用済み
+pm_pid_matches() {  # pid start-file
+    _pm_mp="${1:-}"
+    _pm_msf="${2:-}"
+    pm_is_uint "${_pm_mp}" || return 1
+    kill -0 "${_pm_mp}" 2>/dev/null || return 1
+    if [ -n "${_pm_msf}" ] && [ -r "${_pm_msf}" ]; then
+        IFS= read -r _pm_mexp < "${_pm_msf}" 2>/dev/null || _pm_mexp=""
+        if [ -n "${_pm_mexp}" ]; then
+            _pm_mcur="$(pm_proc_start "${_pm_mp}" 2>/dev/null || true)"
+            [ -n "${_pm_mcur}" ] && [ "${_pm_mcur}" = "${_pm_mexp}" ] || return 2
+        fi
+    fi
+    return 0
+}
+
 # 作業ディレクトリの候補 (タスクローカルで書ける所)。同じタスクのフロント / バックが
 # /tmp を共有していてもぶつからないよう、コンポーネント名を名前に入れる。
+# status / stop / pack 実行時に PERF_WORK_DIR や Component_name が未設定でも見つけられるよう、
+# 出力先候補の .perf-metrics.work ポインタと .work も探索する (pm_resolve_work_dir は書き込み用のみ)。
+pm_emit_out_work_candidates() {
+    _pm_od="$1"
+    [ -n "${_pm_od}" ] || return 0
+    if [ -r "${_pm_od}/.perf-metrics.work" ]; then
+        IFS= read -r _pm_pw < "${_pm_od}/.perf-metrics.work" 2>/dev/null || _pm_pw=""
+        [ -n "${_pm_pw}" ] && printf '%s\n' "${_pm_pw}"
+    fi
+    printf '%s\n' "${_pm_od}/.work"
+}
+
 pm_work_candidates() {
+    _pm_mode="${1:-read}"
     _pm_wsfx="$(printf '%s' "${Component_name:-}" | tr -c 'A-Za-z0-9._-' '_')"
     [ -n "${PERF_WORK_DIR}" ] && printf '%s\n' "${PERF_WORK_DIR}"
     printf '%s\n' "/tmp/perf-metrics${_pm_wsfx:+-${_pm_wsfx}}"
     printf '%s\n' "${JBOSS_HOME:-/opt/jboss-eap}/standalone/tmp/perf-metrics"
-    [ -n "${PM_OUT:-}" ] && printf '%s\n' "${PM_OUT}/.work"
+    if [ "${_pm_mode}" = "write" ]; then
+        [ -n "${PM_OUT:-}" ] && printf '%s\n' "${PM_OUT}/.work"
+        return 0
+    fi
+    [ -n "${PM_OUT:-}" ] && pm_emit_out_work_candidates "${PM_OUT}"
+    [ -n "${PERF_OUTPUT_DIR:-}" ] && pm_emit_out_work_candidates "${PERF_OUTPUT_DIR}"
+    [ -n "${JBOSS_LOG_DIR:-}" ] && pm_emit_out_work_candidates "${JBOSS_LOG_DIR}/perf"
+    [ -n "${EFS_LOG_DIR:-}" ] && pm_emit_out_work_candidates "${EFS_LOG_DIR}/mid/current/perf"
+    pm_emit_out_work_candidates "${JBOSS_HOME:-/opt/jboss-eap}/standalone/log/perf"
     return 0
 }
 
-# 状態ファイル (status / stop / pack が使う) を探して読み込む
+# 状態ファイル (status / stop / pack が使う) を探して読み込む (空白を含むパスに対応、サブシェル不可)
 pm_load_state() {
-    for _pm_w in $(pm_work_candidates); do
+    _pm_ls_oifs="${IFS}"
+    _pm_ls_og="$-"
+    set -f
+    IFS="${PM_NL}"
+    _pm_ls_cands="$(pm_work_candidates read)"
+    for _pm_w in ${_pm_ls_cands}; do
+        [ -n "${_pm_w}" ] || continue
         if [ -r "${_pm_w}/perf-metrics.state" ]; then
+            IFS="${_pm_ls_oifs}"
+            case "${_pm_ls_og}" in *f*) ;; *) set +f ;; esac
             # shellcheck disable=SC1090
             . "${_pm_w}/perf-metrics.state"
             return 0
         fi
     done
+    IFS="${_pm_ls_oifs}"
+    case "${_pm_ls_og}" in *f*) ;; *) set +f ;; esac
     return 1
 }
 
@@ -464,16 +635,22 @@ pm_resolve_output_dir() {
     if [ -n "${PERF_OUTPUT_DIR}" ]; then
         PM_OUT="${PERF_OUTPUT_DIR}"
         PM_OUT_NOTE="PERF_OUTPUT_DIR で指定"
+    elif [ -n "${PM_ENTRYPOINT_LOG_DIR:-}" ] && [ -d "${PM_ENTRYPOINT_LOG_DIR}" ]; then
+        # エントリポイントが決めたタスク専用の実体ディレクトリ (JBOSS_LOG_PIN=off や
+        # 独自の -Djboss.server.log.dir 指定時でも共有 mid/current へ戻らない)
+        _pm_cur="$(cd "${PM_ENTRYPOINT_LOG_DIR}" 2>/dev/null && pwd -P)"
+        [ -n "${_pm_cur}" ] && PM_OUT="${_pm_cur}/perf"
+        PM_OUT_NOTE="エントリポイントが決めたタスク専用ディレクトリ"
     elif [ -n "${JBOSS_LOG_DIR:-}" ] && [ -d "${JBOSS_LOG_DIR}" ]; then
         # エントリポイントが決めた、このタスク専用の実体ディレクトリ (mid/<LOG_ID>)
         PM_OUT="${JBOSS_LOG_DIR}/perf"
         PM_OUT_NOTE="JBoss のログと同じタスク専用ディレクトリ"
-    elif [ -n "${EFS_LOG_DIR:-}" ] && [ -d "${EFS_LOG_DIR}/mid/current" ]; then
+    elif [ "${PM_FROM_ENTRYPOINT:-0}" != 1 ] && [ -n "${EFS_LOG_DIR:-}" ] && [ -d "${EFS_LOG_DIR}/mid/current" ]; then
         # 起動時点の current を実体パスへ解決する (以後 current が張り替わっても影響しない)
         _pm_cur="$(cd "${EFS_LOG_DIR}/mid/current" 2>/dev/null && pwd -P)"
         [ -n "${_pm_cur}" ] && PM_OUT="${_pm_cur}/perf"
         PM_OUT_NOTE="起動時点の mid/current を実体パスへ解決"
-    elif [ -d "${JBOSS_HOME:-/opt/jboss-eap}/standalone/log" ]; then
+    elif [ "${PM_FROM_ENTRYPOINT:-0}" != 1 ] && [ -d "${JBOSS_HOME:-/opt/jboss-eap}/standalone/log" ]; then
         _pm_cur="$(cd "${JBOSS_HOME:-/opt/jboss-eap}/standalone/log" 2>/dev/null && pwd -P)"
         [ -n "${_pm_cur}" ] && PM_OUT="${_pm_cur}/perf"
         PM_OUT_NOTE="standalone/log の解決先"
@@ -485,10 +662,23 @@ pm_resolve_output_dir() {
 
 pm_resolve_work_dir() {
     PM_W=""
-    for _pm_w in $(pm_work_candidates); do
+    _pm_rw_oifs="${IFS}"
+    _pm_rw_og="$-"
+    set -f
+    IFS="${PM_NL}"
+    _pm_rw_cands="$(pm_work_candidates write)"
+    for _pm_w in ${_pm_rw_cands}; do
+        [ -n "${_pm_w}" ] || continue
         mkdir -p "${_pm_w}" 2>/dev/null || continue
-        if pm_is_writable "${_pm_w}"; then PM_W="${_pm_w}"; return 0; fi
+        if pm_is_writable "${_pm_w}"; then
+            PM_W="${_pm_w}"
+            IFS="${_pm_rw_oifs}"
+            case "${_pm_rw_og}" in *f*) ;; *) set +f ;; esac
+            return 0
+        fi
     done
+    IFS="${_pm_rw_oifs}"
+    case "${_pm_rw_og}" in *f*) ;; *) set +f ;; esac
     return 1
 }
 
@@ -586,7 +776,26 @@ pm_start_body() {
         pm_say "WARN: 作業ディレクトリ (/tmp・standalone/tmp・出力先/.work) に書き込めないため、収集を行いません" >&2
         return 1
     fi
-    rm -f "${PM_W}"/cli.in "${PM_W}"/cli.out "${PM_W}"/*.pid "${PM_W}"/*.prev "${PM_W}/perf-metrics.state" 2>/dev/null
+    # 既存の生存中コレクタの .pid / .start は保持し、終了済み・PID 再利用済みの古いファイルだけ掃除する
+    _pm_cli_live=0; _pm_top_live=0; _pm_proc_live=0
+    for _pm_pf in "${PM_W}"/*.pid; do
+        [ -e "${_pm_pf}" ] || continue
+        _pm_pc="${_pm_pf##*/}"; _pm_pc="${_pm_pc%.pid}"
+        IFS= read -r _pm_pp < "${_pm_pf}" 2>/dev/null || _pm_pp=""
+        if pm_pid_matches "${_pm_pp}" "${PM_W}/${_pm_pc}.start"; then
+            case "${_pm_pc}" in
+                cli) _pm_cli_live=1 ;;
+                top) _pm_top_live=1 ;;
+                proc) _pm_proc_live=1 ;;
+            esac
+        else
+            rm -f "${_pm_pf}" "${PM_W}/${_pm_pc}.start" 2>/dev/null
+        fi
+    done
+    [ "${_pm_cli_live}" = 0 ] && rm -f "${PM_W}/cli.in" "${PM_W}/cli.out" 2>/dev/null
+    [ "${_pm_top_live}" = 0 ] && rm -f "${PM_W}/proctop.prev" 2>/dev/null
+    [ "${_pm_proc_live}" = 0 ] && rm -f "${PM_W}/proc.prev" 2>/dev/null
+    rm -f "${PM_W}/perf-metrics.state" 2>/dev/null
     PM_LOG_FILE="${PM_OUT}/collector.log"
     PM_SELF="${PERF_METRICS_SCRIPT:-${PM_SELF}}"
 
@@ -677,7 +886,7 @@ pm_start_body() {
     pm_meta container cpus_online "$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
     pm_meta container mem_total_kb "$(sed -n 's/^MemTotal:[[:space:]]*\([0-9]*\).*/\1/p' /proc/meminfo 2>/dev/null)"
     pm_meta container os "$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
-    pm_meta container command "$(printf '%s ' "$@" | sed "${PM_MASK_SED}")"
+    pm_meta container command "$(pm_mask_args "$@")"
     pm_meta_ecs
 
     {
@@ -687,6 +896,8 @@ pm_start_body() {
         printf 'PM_JFR_DIR=%s\n' "$(pm_shq "${PM_JFR_DIR}")"
         printf 'PM_START_TS=%s\n' "$(pm_shq "${PM_TS}")"
     } > "${PM_W}/perf-metrics.state" 2>/dev/null
+    # status / stop / pack から PERF_WORK_DIR を逆引きできるようポインタを残す (pack では除外)
+    printf '%s\n' "${PM_W}" > "${PM_OUT}/.perf-metrics.work" 2>/dev/null || true
 
     # JFR の CSV 変換プログラムを出力先にも置く (PC に持ち帰った .jfr を JDK 17 以降で変換できる)
     if [ "${PERF_JFR}" = "true" ] && [ -d "${PM_JFR_DIR}" ]; then
@@ -726,15 +937,35 @@ pm_start_body() {
     fi
 
     # 収集プロセスを起動 (JBoss の起動とは並行して動き、JVM の出現を待ってから取得する)
+    _pm_seen_cols=""
     for _pm_c in ${PERF_COLLECTORS}; do
         case "${_pm_c}" in
             cli|jstat|jcmd|top|ps|proc) ;;
             none) continue ;;
             *) pm_say "WARN: PERF_COLLECTORS の不明な値を無視します: ${_pm_c}" >&2; continue ;;
         esac
+        case " ${_pm_seen_cols} " in
+            *" ${_pm_c} "*) continue ;;
+        esac
+        _pm_seen_cols="${_pm_seen_cols} ${_pm_c}"
+        if [ -r "${PM_W}/${_pm_c}.pid" ]; then
+            IFS= read -r _pm_ep < "${PM_W}/${_pm_c}.pid" 2>/dev/null || _pm_ep=""
+            if pm_pid_matches "${_pm_ep}" "${PM_W}/${_pm_c}.start"; then
+                pm_log INFO "収集プロセスは既に実行中のため維持します: ${_pm_c} (pid=${_pm_ep})"
+                continue
+            fi
+            rm -f "${PM_W}/${_pm_c}.pid" "${PM_W}/${_pm_c}.start" 2>/dev/null
+        fi
         /bin/sh "${PM_SELF}" run "${_pm_c}" < /dev/null > /dev/null &
-        echo "$!" > "${PM_W}/${_pm_c}.pid" 2>/dev/null
-        pm_log INFO "収集プロセスを起動しました: ${_pm_c} (pid=$!)"
+        _pm_cpid=$!
+        _pm_cst="$(pm_proc_start "${_pm_cpid}" 2>/dev/null || true)"
+        printf '%s\n' "${_pm_cpid}" > "${PM_W}/${_pm_c}.pid" 2>/dev/null
+        if [ -n "${_pm_cst}" ]; then
+            printf '%s\n' "${_pm_cst}" > "${PM_W}/${_pm_c}.start" 2>/dev/null
+        else
+            rm -f "${PM_W}/${_pm_c}.start" 2>/dev/null
+        fi
+        pm_log INFO "収集プロセスを起動しました: ${_pm_c} (pid=${_pm_cpid})"
     done
     return 0
 }
@@ -1632,15 +1863,15 @@ PM_SIDECAR_RE='cloudwatch-agent|cwagent|aws-otel|adot|otel-collector|fluent|fire
 # ④ の判定 (pm_cpu_env から呼ぶ。単体試験でも使う)
 #   入力: tcpu=タスクの vCPU ccpu=コンテナの CPU ユニット napp=JVM のコンテナ数 q=クォータ (コア)
 #         apc=ActiveProcessorCount eff=JVM が認識した CPU 数 gc=選ばれた GC gco=その由来
-#   出力: 結果<TAB>推奨値<TAB>取り分 (vCPU)<TAB>説明
+#   出力: 結果<TAB>推奨値<TAB>取り分 (vCPU)<TAB>取り分の出典<TAB>説明
 PM_JUDGE_AWK='
   function ceil(x) { return (x == int(x)) ? x : int(x) + 1 }
   BEGIN {
-    share = ""; how = ""
+    share = ""; how = ""; src = ""
     # コンテナの cpu が未指定でも、ECS は最小のシェア (2 など) を入れることがあるため 64 未満は未指定と見なす
-    if (ccpu + 0 >= 64) { share = ccpu / 1024; how = "コンテナ定義の cpu " ccpu " ユニット" }
-    else if (tcpu + 0 > 0) { n = (napp + 0 > 0) ? napp : 1; share = tcpu / n; how = "タスクの " tcpu " vCPU を JVM のコンテナ " n " 個で分けた値" }
-    else if (q + 0 > 0) { share = q; how = "cgroup のクォータ" }
+    if (ccpu + 0 >= 64) { share = ccpu / 1024; src = "container"; how = "コンテナ定義の cpu " ccpu " ユニット" }
+    else if (tcpu + 0 > 0) { n = (napp + 0 > 0) ? napp : 1; share = tcpu / n; src = "task-split"; how = "タスクの " tcpu " vCPU を JVM のコンテナ " n " 個で分けた値" }
+    else if (q + 0 > 0) { share = q; src = "cgroup-quota"; how = "cgroup のクォータ" }
     rec = ""
     if (share != "") { rec = int(share + 0.5); if (rec < 1) rec = 1; share = sprintf("%.2f", share); sub(/\.?0+$/, "", share) }
     r = ""; msg = ""
@@ -1663,7 +1894,7 @@ PM_JUDGE_AWK='
       r = "要検討"; msg = "JVM の認識 (" eff " CPU) が取り分 (約 " share " vCPU) より少ないため、-XX:ActiveProcessorCount=" rec " で増やせます"
     }
     if (eff + 0 == 1 && gc == "Serial" && gco ~ /ergonomic/) msg = msg "。CPU 1 と判定されたため SerialGC が自動で選ばれています (2 以上で G1)。ActiveProcessorCount=2 または -XX:+UseG1GC の明示を検討してください"
-    printf "%s\t%s\t%s\t%s\n", r, rec, share, msg
+    printf "%s\t%s\t%s\t%s\t%s\n", r, rec, share, src, msg
   }
 '
 
@@ -1798,22 +2029,46 @@ pm_cpu_env() {
     _pm_j="$(awk -v tcpu="${_pm_tcpu}" -v ccpu="${_pm_ccpu}" -v napp="${_pm_napp}" -v q="${_pm_q}" -v apc="${_pm_apc}" \
               -v eff="${_pm_eff}" -v gc="${_pm_gc}" -v gco="${_pm_gco}" "${PM_JUDGE_AWK}")"
     _pm_jr="$(printf '%s' "${_pm_j}" | cut -f1)"; _pm_jrec="$(printf '%s' "${_pm_j}" | cut -f2)"
-    _pm_jsh="$(printf '%s' "${_pm_j}" | cut -f3)"; _pm_jm="$(printf '%s' "${_pm_j}" | cut -f4-)"
+    _pm_jsh="$(printf '%s' "${_pm_j}" | cut -f3)"; _pm_jsrc="$(printf '%s' "${_pm_j}" | cut -f4)"
+    _pm_jm="$(printf '%s' "${_pm_j}" | cut -f5-)"
     _pm_cr judgement result "${_pm_jr}" "要 / 要検討 / 不要 / 設定済み / 要確認 / 判定不可"
     _pm_cr judgement recommended_active_processor_count "${_pm_jrec}" "目安 (取り分を四捨五入、最小 1)"
     _pm_cr judgement share_vcpu "${_pm_jsh}" "このコンテナの CPU の取り分 (vCPU)"
+    _pm_cr judgement share_source "${_pm_jsrc}" "取り分の出典 (container / task-split / cgroup-quota / 空欄)"
     _pm_cr judgement jvm_cpus "${_pm_eff}" "JVM が認識した CPU 数"
     _pm_cr judgement message "${_pm_jm}" ""
     pm_log RESULT "④ ActiveProcessorCount: ${_pm_jr} — ${_pm_jm} (cpu_env.csv)"
+}
+
+# jcmd の出力を未マスクのまま一時ファイルへ置かず、パイプ上でマスクして保存する
+pm_jcmd_run_masked() {  # out-file command...
+    _pm_mof="$1"; shift
+    _pm_mrc="${PM_W}/jcmd.rc.$$"
+    rm -f "${_pm_mof}" "${_pm_mrc}" 2>/dev/null
+    if { pm_tool_exec "${PM_JPID}" "$@" 2>> "${PM_W}/jcmd.err"; printf '%s' "$?" > "${_pm_mrc}"; } \
+        | sed "${PM_MASK_SED}" > "${_pm_mof}" 2>> "${PM_W}/jcmd.err"; then
+        _pm_jrc="$(cat "${_pm_mrc}" 2>/dev/null)"
+        rm -f "${_pm_mrc}" 2>/dev/null
+        [ "${_pm_jrc}" = 0 ] && return 0
+    else
+        rm -f "${_pm_mrc}" 2>/dev/null
+    fi
+    rm -f "${_pm_mof}" 2>/dev/null
+    return 1
 }
 
 pm_jcmd_once() {  # JVM ごとに 1 回: 版・フラグ・コマンド行・JFR・④
     pm_jcmd_run "${PM_W}/jcmd.tmp" VM.version || return 1
     {
         echo "# $(date '+%Y-%m-%d %H:%M:%S') jcmd ${PM_JPID} VM.version"; cat "${PM_W}/jcmd.tmp"
-        pm_jcmd_run "${PM_W}/jcmd.tmp2" VM.command_line && { echo "# jcmd ${PM_JPID} VM.command_line"; sed "${PM_MASK_SED}" "${PM_W}/jcmd.tmp2"; }
-        pm_jcmd_run "${PM_W}/jcmd.tmp2" VM.flags && { echo "# jcmd ${PM_JPID} VM.flags"; sed "${PM_MASK_SED}" "${PM_W}/jcmd.tmp2"; }
+        if pm_jcmd_run_masked "${PM_W}/jcmd.masked.$$" VM.command_line; then
+            echo "# jcmd ${PM_JPID} VM.command_line"; cat "${PM_W}/jcmd.masked.$$"
+        fi
+        if pm_jcmd_run_masked "${PM_W}/jcmd.masked.$$" VM.flags; then
+            echo "# jcmd ${PM_JPID} VM.flags"; cat "${PM_W}/jcmd.masked.$$"
+        fi
     } >> "${PM_OUT}/jvm_info.txt"
+    rm -f "${PM_W}/jcmd.masked.$$" "${PM_W}/jcmd.tmp2" 2>/dev/null
     pm_meta jvm version "$(sed -n '2p' "${PM_W}/jcmd.tmp")"
     pm_meta jvm pid "${PM_JPID}"
     pm_jfr_ensure
@@ -1892,12 +2147,21 @@ function role(c) {
   if (c ~ /^(\/usr\/bin\/)?ps( |$)/) return "ps"
   return "other"
 }
-function mask(s,    o, k) {
+function mask(s,    o, k, sep, st, re, rs, rl) {
+  st = "([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][Kk][Ee][Yy]|[Aa][Pp][Ii][_-][Kk][Ee][Yy]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll])"
+  re = "([A-Za-z0-9_.-]*" st "[A-Za-z0-9_.-]*[=:]|--[A-Za-z0-9_.-]*" st "[A-Za-z0-9_.-]*[ \t]+)(\"[^\"]+\"|\047[^\047]+\047|[^ \t,\"\047;&]+)"
   o = ""
-  while (match(s, /[A-Za-z0-9_.-]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt])[A-Za-z0-9_.-]*[=:][^ ,]*/)) {
-    k = substr(s, RSTART, RLENGTH); sub(/[=:].*/, "", k)
-    o = o substr(s, 1, RSTART - 1) k substr(s, RSTART + length(k), 1) "********"
-    s = substr(s, RSTART + RLENGTH)
+  while (match(s, re)) {
+    rs = RSTART; rl = RLENGTH
+    k = substr(s, rs, rl)
+    if (match(k, /^--[A-Za-z0-9_.-]+[ \t]+/)) {
+      sep = substr(k, 1, RLENGTH)
+    } else {
+      match(k, /^[A-Za-z0-9_.-]*[=:]/)
+      sep = substr(k, 1, RLENGTH)
+    }
+    o = o substr(s, 1, rs - 1) sep "********"
+    s = substr(s, rs + rl)
   }
   return o s
 }
@@ -1994,9 +2258,27 @@ function pstat(l,    a, b, n, rest) {
   split(rest, F, " ")
   return 1
 }
+function cclean(s) { gsub(/[\t\r\n]/, " ", s); return s }
 function tm(t,    s, m) { s = t / hz; m = int(s / 60); return sprintf("%d:%05.2f", m, s - m * 60) }
-function line(tag, p, l,    k, pid) {
-  if (tag == "prev") { split(l, a, " "); if (a[1] == "ms") PMS = a[2]; else if (a[1] == "cpu") { for (k = 2; k <= 9; k++) PC[k] = a[k] } else if (a[1] == "p") PT[a[2]] = a[3]; else if (a[1] == "t") PTT[a[2]] = a[3]; return }
+function line(tag, p, l,    k, pid, a, ck, p1, p2, p3, p4, r) {
+  if (tag == "pcache") {
+    p1 = index(l, "\t"); if (!p1) return
+    pid = substr(l, 1, p1 - 1); r = substr(l, p1 + 1)
+    p2 = index(r, "\t"); if (!p2) return
+    k = substr(r, 1, p2 - 1); r = substr(r, p2 + 1)
+    p3 = index(r, "\t"); if (!p3) return
+    a[3] = substr(r, 1, p3 - 1); r = substr(r, p3 + 1)
+    p4 = index(r, "\t"); if (!p4) return
+    a[4] = substr(r, 1, p4 - 1) + 0
+    if (cachettl <= 0) cachettl = 60
+    if (epoch + 0 > 0 && (epoch - a[4]) >= 0 && (epoch - a[4]) <= cachettl) {
+      ck = pid SUBSEP k SUBSEP a[3]
+      CC[ck] = substr(r, p4 + 1)
+      CCEP[ck] = a[4]
+    }
+    return
+  }
+  if (tag == "prev") { split(l, a, " "); if (a[1] == "ms") PMS = a[2]; else if (a[1] == "cpu") { for (k = 2; k <= 9; k++) PC[k] = a[k] } else if (a[1] == "p") { PT[a[2]] = a[3]; if (a[4] != "") PTST[a[2]] = a[4] } else if (a[1] == "t") PTT[a[2]] = a[3]; return }
   if (tag == "stat" && l ~ /^cpu /) { split(l, a, " "); for (k = 2; k <= 9; k++) NCPU[k] = a[k]; return }
   if (tag == "loadavg") { split(l, a, " "); L1 = a[1]; L5 = a[2]; L15 = a[3]; return }
   if (tag == "meminfo") { split(l, a, /[: ]+/); MI[a[1]] = a[2]; return }
@@ -2006,15 +2288,27 @@ function line(tag, p, l,    k, pid) {
   if (tag == "pstatus") { if (l ~ /^Uid:/) { pid = p; sub(/^\/proc\//, "", pid); sub(/\/.*$/, "", pid); split(l, a, /[ \t]+/); PU[pid] = a[3] } return }
   if (tag == "tstat") { if (pstat(l)) { k = p; sub(/^.*\/task\//, "", k); sub(/\/.*$/, "", k); TSTA[k] = F[1]; TTK[k] = F[12] + F[13]; TCOMM[k] = COMM; TIDS[++NT] = k } return }
 }
-function rd(p, tag,    l, n, c, pid) {
+function rd(p, tag,    l, n, c, pid, ck, raw) {
   if (tag == "pcmd") {
-    # busybox awk は NUL 区切りの /proc/<pid>/cmdline を getline / gsub(/\000/) で正しく扱えないため tr 経由で読む
+    # busybox awk は NUL 区切りの /proc/<pid>/cmdline を getline / gsub(/\000/) で正しく扱えないため tr 経由で読む。
+    # 同一プロセス (pid, starttime, comm) のマスク済み cmdline を cachettl 秒キャッシュし tr 起動回数を抑える。
     if (p !~ /^\/proc\/[0-9]+\/cmdline$/) return 0
     pid = p; sub(/^\/proc\//, "", pid); sub(/\/.*$/, "", pid)
+    if (PST[pid] != "") {
+      ck = pid SUBSEP PST[pid] SUBSEP cclean(PCOMM[pid])
+      if (ck in CC) {
+        PCMD[pid] = CC[ck]
+        PCMD_EP[pid] = CCEP[ck]
+        return 1
+      }
+    }
     c = "tr \"\\000\" \" \" 2>/dev/null < " p
-    n = 0
-    while ((c | getline l) > 0) { n++; PCMD[pid] = PCMD[pid] (n > 1 ? " " : "") l }
+    n = 0; raw = ""
+    while ((c | getline l) > 0) { n++; if (n > 1) raw = raw " "; raw = raw l }
     close(c)
+    sub(/ +$/, "", raw)
+    PCMD[pid] = mask(raw)
+    PCMD_EP[pid] = epoch + 0
     return n
   }
   n = 0; while ((getline l < p) > 0) { n++; line(tag, p, l) } close(p); return n
@@ -2033,6 +2327,7 @@ END {
         MI["SwapTotal"] / 1024, MI["SwapFree"] / 1024, (MI["SwapTotal"] - MI["SwapFree"]) / 1024, MI["MemAvailable"] / 1024 >> sumf
       for (i = 1; i <= NP; i++) {
         pid = PIDS[i]; if (!(pid in PT)) continue
+        if ((pid in PTST) && PTST[pid] != PST[pid]) continue
         cpu = (PTK[pid] - PT[pid]) * 100.0 / (el * hz); if (cpu < 0) cpu = 0
         cmd = PCMD[pid]; sub(/ +$/, "", cmd); if (cmd == "") cmd = "[" PCOMM[pid] "]"; cmd = mask(cmd)
         u = (PU[pid] in UN) ? UN[PU[pid]] : PU[pid]
@@ -2057,10 +2352,18 @@ END {
         (et > 0 ? cs * 100 / et : 0), (memt > 0 ? PRS[pid] * pagekb * 100 / memt : 0), et, cs, csvq(cmd) >> procf
     }
   }
+  if (cacheout != "") {
+    for (i = 1; i <= NP; i++) {
+      pid = PIDS[i]
+      if (PST[pid] == "" || !(pid in PCMD_EP)) continue
+      printf "%s\t%s\t%s\t%d\t%s\n", pid, PST[pid], cclean(PCOMM[pid]), PCMD_EP[pid], cclean(mask(PCMD[pid])) > cacheout
+    }
+    close(cacheout)
+  }
   if (newstate != "") {
     printf "ms %s\n", nowms > newstate
     printf "cpu" > newstate; for (k = 2; k <= 9; k++) printf " %s", NCPU[k] > newstate; printf "\n" > newstate
-    for (i = 1; i <= NP; i++) printf "p %s %s\n", PIDS[i], PTK[PIDS[i]] > newstate
+    for (i = 1; i <= NP; i++) printf "p %s %s %s\n", PIDS[i], PTK[PIDS[i]], PST[PIDS[i]] > newstate
     for (i = 1; i <= NT; i++) printf "t %s %s\n", TIDS[i], TTK[TIDS[i]] > newstate
     close(newstate)
   }
@@ -2069,6 +2372,7 @@ END {
 
 # 1 回分の /proc の読み取り対象を「種類 パス」の行で書き出す
 pm_proc_list() {  # mode(top|ps) jboss-pid
+    [ -n "${PM_W:-}" ] && [ -r "${PM_W}/pcmd.cache" ] && echo "pcache ${PM_W}/pcmd.cache"
     [ -n "${PM_PREV:-}" ] && [ -r "${PM_PREV}" ] && echo "prev ${PM_PREV}"
     echo "stat /proc/stat"; echo "loadavg /proc/loadavg"; echo "meminfo /proc/meminfo"; echo "passwd /etc/passwd"
     for _pm_d in /proc/[0-9]*; do
@@ -2086,10 +2390,14 @@ pm_proc_top_once() {
     pm_jboss_alive || PM_JPID="$(pm_find_jboss_pid)" || PM_JPID=""
     pm_now
     pm_proc_list top "${PM_JPID}" > "${PM_W}/proctop.list"
+    _pm_ctmp="${PM_W}/pcmd.cache.$$"
     awk -v mode=top -v ts="${PM_TS}" -v epoch="${PM_EPOCH}" -v nowms="$(pm_ms)" -v hz="${PM_HZ}" -v pagekb="${PM_PAGEKB}" \
         -v topn="${PERF_TOP_THREADS}" -v sumf="${PM_OUT}/os_top_summary.csv" -v procf="${PM_OUT}/os_top_process.csv" \
         -v thf="${PM_OUT}/os_top_threads.csv" -v newstate="${PM_W}/proctop.new" \
-        "${pm_role_awk}${PM_PROCTOP_AWK}" "${PM_W}/proctop.list" 2>> "${PM_W}/top.err"
+        -v cacheout="${_pm_ctmp}" -v cachettl=60 \
+        "${pm_role_awk}${PM_PROCTOP_AWK}" "${PM_W}/proctop.list" 2>> "${PM_W}/top.err" \
+        && [ -f "${_pm_ctmp}" ] && mv -f "${_pm_ctmp}" "${PM_W}/pcmd.cache" 2>/dev/null \
+        || rm -f "${_pm_ctmp}" 2>/dev/null
     mv -f "${PM_W}/proctop.new" "${PM_PREV}" 2>/dev/null
 }
 
@@ -2167,9 +2475,13 @@ pm_run_ps() {
         PM_PREV=""
         pm_proc_list ps "" > "${PM_W}/procps.list"
         _pm_up="$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+        _pm_ctmp="${PM_W}/pcmd.cache.$$"
         awk -v mode=ps -v ts="${PM_TS}" -v epoch="${PM_EPOCH}" -v hz="${PM_HZ}" -v pagekb="${PM_PAGEKB}" -v uptime="${_pm_up}" \
             -v procf="${PM_OUT}/os_ps.csv" -v newstate="" \
-            "${pm_role_awk}${PM_PROCTOP_AWK}" "${PM_W}/procps.list" 2>> "${PM_W}/ps.err"
+            -v cacheout="${_pm_ctmp}" -v cachettl=60 \
+            "${pm_role_awk}${PM_PROCTOP_AWK}" "${PM_W}/procps.list" 2>> "${PM_W}/ps.err" \
+            && [ -f "${_pm_ctmp}" ] && mv -f "${_pm_ctmp}" "${PM_W}/pcmd.cache" 2>/dev/null \
+            || rm -f "${_pm_ctmp}" 2>/dev/null
         pm_sleep_tick "${PERF_PS_INTERVAL}"
     done
 }
@@ -2193,7 +2505,7 @@ function line(tag, p, l,    a, k, tid) {
   if (tag == "prev") { split(l, a, " ")
     if (a[1] == "ms") PMS = a[2]; else if (a[1] == "cpu") { for (k = 2; k <= 9; k++) PC[k] = a[k] } else if (a[1] == "ctxt") PCT = a[2]
     else if (a[1] == "psi") PPSI = a[2]; else if (a[1] == "thr") { PNP = a[2]; PNT = a[3]; PTU = a[4] }
-    else if (a[1] == "pt") { if (a[3] != "") { PJPID = a[2]; PPT = a[3] } else { PJPID = ""; PPT = a[2] } }
+    else if (a[1] == "pt") { if (a[3] != "") { PJPID = a[2]; PPT = a[3]; PJPST = a[4] } else { PJPID = ""; PPT = a[2]; PJPST = "" } }
     else if (a[1] == "t") { PTT[a[2]] = a[3]; PTV[a[2]] = a[4] }
     return }
   if (tag == "stat") { split(l, a, " ")
@@ -2205,7 +2517,7 @@ function line(tag, p, l,    a, k, tid) {
     if (l ~ /^full /) { if (match(l, /avg10=[0-9.]+/)) PSIF = substr(l, RSTART + 6, RLENGTH - 6) }
     return }
   if (tag == "cpustat") { split(l, a, " "); if (a[1] == "nr_periods") NNP = a[2]; else if (a[1] == "nr_throttled") NNT = a[2]; else if (a[1] == "throttled_usec") NTU = a[2]; else if (a[1] == "throttled_time") NTU = int(a[2] / 1000); return }
-  if (tag == "pstat") { if (pstat(l)) PTK = F[12] + F[13]; return }
+  if (tag == "pstat") { if (pstat(l)) { PTK = F[12] + F[13]; JPST = F[20] } return }
   if (tag == "pstatus") { split(l, a, /[: \t]+/)
     if (a[1] == "Threads") PTHR = a[2]; else if (a[1] == "VmRSS") RSS = a[2]; else if (a[1] == "VmHWM") HWM = a[2]; else if (a[1] == "RssAnon") RANON = a[2]; else if (a[1] == "RssFile") RFILE = a[2]
     return }
@@ -2238,7 +2550,7 @@ END {
   el = (PMS != "") ? (nowms - PMS) / 1000.0 : 0
   # 前回の状態に同じ JBoss (PID) のプロセス・スレッドの CPU 時間があるか。無い区間 (JBoss の起動直後・
   # 再起動の直後) は、合計も用途別も差分を計算できないため空欄にする (0 は計算した結果だけ)
-  jok = (el > 0 && jpid != "" && PPT != "" && (PJPID == "" || PJPID == jpid) && (PTK + 0) >= (PPT + 0)) ? 1 : 0
+  jok = (el > 0 && jpid != "" && PPT != "" && (PJPID == "" || PJPID == jpid) && (PJPST == "" || JPST == "" || PJPST == JPST) && (PTK + 0) >= (PPT + 0)) ? 1 : 0
   # ---- JBoss のスレッドを用途別に ----
   if (jpid != "") {
     for (i = 1; i <= NTH; i++) {
@@ -2280,7 +2592,7 @@ END {
   printf "ctxt %s\n", NCT > newstate
   if (PSIT != "") printf "psi %s\n", PSIT > newstate
   if (NNP != "") printf "thr %s %s %s\n", NNP, NNT, NTU > newstate
-  if (jpid != "") { printf "pt %s %s\n", jpid, PTK > newstate; for (i = 1; i <= NTH; i++) printf "t %s %s %s\n", TIDS[i], TK[TIDS[i]], TV[TIDS[i]] + 0 > newstate }
+  if (jpid != "") { printf "pt %s %s %s\n", jpid, PTK, JPST > newstate; for (i = 1; i <= NTH; i++) printf "t %s %s %s\n", TIDS[i], TK[TIDS[i]], TV[TIDS[i]] + 0 > newstate }
   close(newstate)
 }
 '
@@ -2354,48 +2666,91 @@ import jdk.jfr.consumer.*;
 public class PerfJfrCsv {
     static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     static final ZoneId ZONE = ZoneId.systemDefault();
-    static final Pattern MASK = Pattern.compile("(?i)([A-Za-z0-9_.-]*(password|passwd|secret)[A-Za-z0-9_.-]*[=:])[^ ,]*");
+    static final Pattern MASK = Pattern.compile(
+            "(?i)(?:([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|apikey|api_key|api-key|credential)[A-Za-z0-9_.-]*[=:])(\"[^\"]+\"|\\x27[^\\x27]+\\x27|[^ \\t,\"\\x27;&]+)"
+            + "|(--[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|apikey|api_key|api-key|credential)[A-Za-z0-9_.-]*[ \\t]+)(\"[^\"]+\"|\\x27[^\\x27]+\\x27|[^ \\t,\"\\x27;&]+))");
     static final Pattern REPO_DIR = Pattern.compile("^\\d{4}_\\d{2}_\\d{2}_\\d{2}_\\d{2}_\\d{2}_(\\d+)$");
     static final Pattern DUMP_FILE = Pattern.compile("^perf_(\\d+)_.*\\.jfr$");
+    static final String[] CSV_NAMES = {
+            "jfr_stats.csv", "jfr_gc.csv", "jfr_hot_methods.csv", "jfr_contention.csv",
+            "jfr_io.csv", "jfr_vm_operations.csv", "jfr_env.csv", "jfr_summary.csv"
+    };
+
+    static final class FileData {
+        final Path path;
+        final int index;
+        final String pid;
+        long events = 0;
+        String status = "ok";
+        Long jvmStartMs = null;
+        final List<Object[]> gcEvents = new ArrayList<>();
+        final Map<Long, double[]> gcHeap = new HashMap<>();
+        FileData(Path path, int index, String pid) { this.path = path; this.index = index; this.pid = pid; }
+    }
 
     static long interval = 10;
+    static int nextFileIdx = 0;
     static final TreeMap<Long, Map<String, Double>> STATS = new TreeMap<>();
-    static final Map<Long, double[]> GC_HEAP = new HashMap<>();          // gcId -> before, after, committed (bytes)
-    static final List<Object[]> GC_EVENTS = new ArrayList<>();          // epoch, gcId, name, cause, sum, longest, duration
+    static final Map<String, double[]> GC_HEAP = new HashMap<>();        // scope:gcId -> before, after, committed (bytes)
+    static final List<Object[]> GC_EVENTS = new ArrayList<>();           // start, gcId, name, cause, sum, longest, duration, heapKey, jvmStartMs
     static final Map<String, Long> HOT = new HashMap<>();
     static long hotTotal = 0;
-    static final Map<String, double[]> CONT = new HashMap<>();          // count, total ms, max ms
-    static final Map<String, double[]> IO = new HashMap<>();            // count, total ms, max ms, bytes
-    static final Map<String, double[]> VMOPS = new HashMap<>();         // count, total ms, max ms
-    static final Map<String, long[]> TYPES = new TreeMap<>();           // count, first epoch, last epoch
+    static final Map<String, double[]> CONT = new HashMap<>();           // count, total ms, max ms
+    static final Map<String, double[]> IO = new HashMap<>();             // count, total ms, max ms, bytes
+    static final Map<String, double[]> VMOPS = new HashMap<>();          // count, total ms, max ms
+    static final Map<String, long[]> TYPES = new TreeMap<>();            // count, first epoch, last epoch
     static final LinkedHashMap<String, String> ENV = new LinkedHashMap<>();
     static final List<String[]> FILES = new ArrayList<>();
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
         if (args.length < 3) {
             System.err.println("usage: java PerfJfrCsv.java <out-dir> <interval-seconds> <jfr dir or file> [...]");
             System.exit(2);
         }
         Path out = Paths.get(args[0]);
-        Files.createDirectories(out);
-        try { interval = Math.max(1, Long.parseLong(args[1])); } catch (NumberFormatException e) { interval = 10; }
-        List<Path> files = pick(Arrays.copyOfRange(args, 2, args.length));
-        if (files.isEmpty()) {
-            System.err.println("no .jfr files found");
+        try {
+            Files.createDirectories(out);
+            try { interval = Math.max(1, Long.parseLong(args[1])); } catch (NumberFormatException e) { interval = 10; }
+            int selected = readSelected(Arrays.copyOfRange(args, 2, args.length));
+            if (selected == 0) {
+                System.err.println("no .jfr files found");
+                System.exit(1);
+            }
+            List<String[]> bad = new ArrayList<>();
+            for (String[] f : FILES) {
+                if (!"ok".equals(f[3])) bad.add(f);
+            }
+            if (!bad.isEmpty()) {
+                System.err.println("JFR conversion aborted: " + bad.size() + " of " + FILES.size() + " file(s) failed; existing CSV files were preserved.");
+                for (String[] f : FILES) {
+                    System.err.println("  [" + f[3] + "] " + f[0] + " (bytes=" + f[1] + ", events=" + f[2] + ")");
+                }
+                System.exit(3);
+            }
+            Path stage = out.resolve(".jfr-csv-" + UUID.randomUUID().toString());
+            Files.createDirectories(stage);
+            try {
+                writeAll(stage);
+                commit(stage, out);
+            } finally {
+                deleteTree(stage);
+            }
+            System.out.println("files=" + FILES.size() + " events=" + TYPES.values().stream().mapToLong(v -> v[0]).sum() + " out=" + out);
+        } catch (IOException | RuntimeException ex) {
+            System.err.println("JFR conversion failed: " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
             System.exit(1);
         }
-        for (Path f : files) read(f);
-        writeAll(out);
-        System.out.println("files=" + files.size() + " events=" + TYPES.values().stream().mapToLong(v -> v[0]).sum() + " out=" + out);
     }
 
-    // Select the recordings to read. For each JVM (pid) use the dump written at exit when it
-    // exists (it already contains every chunk), otherwise the chunks left in the repository
-    // (JVM killed before it could dump). Dumps under a "dump" directory (taken on demand) are
-    // copies of the same data, so they are only used when nothing else is available.
-    static List<Path> pick(String[] roots) throws IOException {
-        Map<String, List<Path>> dumps = new TreeMap<>(), chunks = new TreeMap<>();
-        List<Path> others = new ArrayList<>(), ondemand = new ArrayList<>();
+    // Select and read recordings. Read exit dumps (perf_<pid>_*.jfr) and standalone files first,
+    // recording each ok dump JVM start time (jvmStartMs). Then inspect each repository directory
+    // (YYYY_MM_DD_HH_MM_SS_<pid>): skip it only when already covered by an ok exit dump of the
+    // SAME JVM instance (same jvmStartMs, or same pid when neither has jvmStartTime). This keeps
+    // chunks from an earlier crashed JVM that happened to reuse the same PID.
+    static int readSelected(String[] roots) throws IOException {
+        List<Path> dumps = new ArrayList<>(), others = new ArrayList<>(), ondemand = new ArrayList<>();
+        Map<Path, List<Path>> repoDirs = new TreeMap<>();
+        Map<Path, String> repoPid = new HashMap<>();
         for (String r : roots) {
             Path p = Paths.get(r);
             if (!Files.exists(p)) continue;
@@ -2404,51 +2759,145 @@ public class PerfJfrCsv {
                 try (java.util.stream.Stream<Path> s = Files.walk(p)) {
                     s.filter(x -> Files.isRegularFile(x) && x.getFileName().toString().endsWith(".jfr")).forEach(all::add);
                 }
-            } else all.add(p);
+            } else {
+                all.add(p);
+            }
             for (Path f : all) {
                 String name = f.getFileName().toString();
                 Path parent = f.getParent();
                 String pname = parent == null || parent.getFileName() == null ? "" : parent.getFileName().toString();
                 Matcher m = DUMP_FILE.matcher(name), r2 = REPO_DIR.matcher(pname);
-                if (pname.equals("dump")) ondemand.add(f);
-                else if (m.matches()) dumps.computeIfAbsent(m.group(1), k -> new ArrayList<>()).add(f);
-                else if (r2.matches()) chunks.computeIfAbsent(r2.group(1), k -> new ArrayList<>()).add(f);
-                else others.add(f);
+                if (pname.equals("dump")) {
+                    ondemand.add(f);
+                } else if (m.matches()) {
+                    dumps.add(f);
+                } else if (r2.matches()) {
+                    repoDirs.computeIfAbsent(parent, k -> new ArrayList<>()).add(f);
+                    repoPid.put(parent, r2.group(1));
+                } else {
+                    others.add(f);
+                }
             }
         }
-        List<Path> sel = new ArrayList<>();
-        Set<String> pids = new TreeSet<>(dumps.keySet());
-        pids.addAll(chunks.keySet());
-        for (String pid : pids) {
-            List<Path> l = dumps.containsKey(pid) ? dumps.get(pid) : chunks.get(pid);
-            Collections.sort(l);
-            sel.addAll(l);
-        }
+        Collections.sort(dumps);
         Collections.sort(others);
-        sel.addAll(others);
-        if (sel.isEmpty()) { Collections.sort(ondemand); sel.addAll(ondemand); }
-        return sel;
+        Set<Long> coveredStarts = new HashSet<>();
+        Set<String> coveredPidsNoStart = new HashSet<>();
+        int count = 0;
+        for (Path f : dumps) {
+            Matcher m = DUMP_FILE.matcher(f.getFileName().toString());
+            String pid = m.matches() ? m.group(1) : "";
+            FileData fd = read(f, pid);
+            count++;
+            if ("ok".equals(fd.status)) {
+                if (fd.jvmStartMs != null) coveredStarts.add(fd.jvmStartMs);
+                else if (!pid.isEmpty()) coveredPidsNoStart.add(pid);
+            }
+        }
+        for (Map.Entry<Path, List<Path>> en : repoDirs.entrySet()) {
+            List<Path> list = en.getValue();
+            Collections.sort(list);
+            String pid = repoPid.get(en.getKey());
+            Long dirStart = null;
+            for (Path c : list) {
+                dirStart = peekJvmStartMs(c);
+                if (dirStart != null) break;
+            }
+            if (dirStart != null && coveredStarts.contains(dirStart)) continue;
+            if (dirStart == null && pid != null && coveredPidsNoStart.contains(pid)) continue;
+            for (Path c : list) {
+                read(c, pid == null ? "" : pid);
+                count++;
+            }
+        }
+        for (Path f : others) {
+            read(f, "");
+            count++;
+        }
+        if (count == 0) {
+            Collections.sort(ondemand);
+            for (Path f : ondemand) {
+                read(f, "");
+                count++;
+            }
+        }
+        return count;
     }
 
-    static void read(Path f) {
-        long n = 0;
-        String status = "ok";
+    static Long peekJvmStartMs(Path f) {
+        try (RecordingFile rf = new RecordingFile(f)) {
+            while (rf.hasMoreEvents()) {
+                RecordedEvent e = rf.readEvent();
+                if ("jdk.JVMInformation".equals(e.getEventType().getName())) {
+                    Long ms = extractJvmStartMs(e);
+                    if (ms != null) return ms;
+                }
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+        return null;
+    }
+
+    static Long extractJvmStartMs(RecordedEvent e) {
+        if (!e.hasField("jvmStartTime")) return null;
+        try {
+            return e.getInstant("jvmStartTime").toEpochMilli();
+        } catch (RuntimeException ex) {
+            Object v = val(e, "jvmStartTime");
+            if (v instanceof Number) return ((Number) v).longValue();
+            return null;
+        }
+    }
+
+    static FileData read(Path f, String pid) {
+        FileData fd = new FileData(f, nextFileIdx++, pid);
         try (RecordingFile rf = new RecordingFile(f)) {
             while (rf.hasMoreEvents()) {
                 RecordedEvent e;
-                try { e = rf.readEvent(); } catch (EOFException eof) { status = "truncated"; break; }
-                n++;
-                try { handle(e); } catch (RuntimeException ex) { /* one bad event must not stop the rest */ }
+                try {
+                    e = rf.readEvent();
+                } catch (EOFException eof) {
+                    fd.status = "truncated";
+                    break;
+                }
+                fd.events++;
+                try {
+                    handle(e, fd);
+                } catch (RuntimeException ex) {
+                    /* one bad event must not stop the rest */
+                }
             }
+        } catch (EOFException eof) {
+            fd.status = "truncated";
         } catch (Throwable t) {
-            status = (n > 0 ? "partial: " : "error: ") + t.getClass().getSimpleName() + " " + String.valueOf(t.getMessage());
+            fd.status = (fd.events > 0 ? "partial: " : "error: ") + t.getClass().getSimpleName() + " " + String.valueOf(t.getMessage());
         }
-        FILES.add(new String[] { f.toString(), String.valueOf(fsize(f)), String.valueOf(n), status });
+        mergeGc(fd);
+        FILES.add(new String[] { f.toString(), String.valueOf(fsize(f)), String.valueOf(fd.events), fd.status });
+        return fd;
+    }
+
+    static void mergeGc(FileData fd) {
+        String scope = fd.jvmStartMs != null ? ("s:" + fd.jvmStartMs) : ("f:" + fd.index);
+        for (Map.Entry<Long, double[]> en : fd.gcHeap.entrySet()) {
+            String key = scope + ":" + en.getKey();
+            double[] dst = GC_HEAP.computeIfAbsent(key, k -> new double[] { Double.NaN, Double.NaN, Double.NaN });
+            double[] src = en.getValue();
+            if (!Double.isNaN(src[0])) dst[0] = src[0];
+            if (!Double.isNaN(src[1])) dst[1] = src[1];
+            if (!Double.isNaN(src[2])) dst[2] = src[2];
+        }
+        for (Object[] g : fd.gcEvents) {
+            Double id = (Double) g[1];
+            String key = id == null ? null : (scope + ":" + id.longValue());
+            GC_EVENTS.add(new Object[] { g[0], g[1], g[2], g[3], g[4], g[5], g[6], key, fd.jvmStartMs });
+        }
     }
 
     static long fsize(Path f) { try { return Files.size(f); } catch (IOException e) { return -1; } }
 
-    static void handle(RecordedEvent e) {
+    static void handle(RecordedEvent e, FileData fd) {
         String type = e.getEventType().getName();
         long ep = e.getStartTime().getEpochSecond();
         long[] t = TYPES.computeIfAbsent(type, k -> new long[] { 0, Long.MAX_VALUE, Long.MIN_VALUE });
@@ -2495,13 +2944,13 @@ public class PerfJfrCsv {
                 put(ep, "throttled_ms", ms(e, "cpuThrottledTime"));
                 break;
             case "jdk.GarbageCollection":
-                GC_EVENTS.add(new Object[] { e.getStartTime(), num(e, "gcId"), str(e, "name"), str(e, "cause"),
+                fd.gcEvents.add(new Object[] { e.getStartTime(), num(e, "gcId"), str(e, "name"), str(e, "cause"),
                         ms(e, "sumOfPauses"), ms(e, "longestPause"), (double) e.getDuration().toNanos() / 1e6 });
                 break;
             case "jdk.GCHeapSummary": {
                 Double id = num(e, "gcId");
                 if (id == null) break;
-                double[] h = GC_HEAP.computeIfAbsent(id.longValue(), k -> new double[] { Double.NaN, Double.NaN, Double.NaN });
+                double[] h = fd.gcHeap.computeIfAbsent(id.longValue(), k -> new double[] { Double.NaN, Double.NaN, Double.NaN });
                 Double used = num(e, "heapUsed");
                 String when = str(e, "when");
                 if (used != null && when != null) { if (when.startsWith("Before")) h[0] = used; else h[1] = used; }
@@ -2548,10 +2997,13 @@ public class PerfJfrCsv {
             case "jdk.CompilerConfiguration":
                 env("compiler", "threadCount", e, "threadCount"); env("compiler", "tieredCompilation", e, "tieredCompilation");
                 break;
-            case "jdk.JVMInformation":
+            case "jdk.JVMInformation": {
+                Long sm = extractJvmStartMs(e);
+                if (sm != null && fd.jvmStartMs == null) fd.jvmStartMs = sm;
                 env("jvm", "jvmName", e, "jvmName"); env("jvm", "jvmVersion", e, "jvmVersion"); env("jvm", "pid", e, "pid");
                 env("jvm", "jvmStartTime", e, "jvmStartTime"); env("jvm", "jvmFlags", e, "jvmFlags"); env("jvm", "jvmArguments", e, "jvmArguments");
                 break;
+            }
             case "jdk.OSInformation": env("os", "osVersion", e, "osVersion"); break;
             case "jdk.VirtualizationInformation": env("os", "virtualization", e, "name"); break;
             case "jdk.PhysicalMemory": env("os", "totalSize", e, "totalSize"); break;
@@ -2632,13 +3084,23 @@ public class PerfJfrCsv {
         a[0]++; a[1] += d; a[2] = Math.max(a[2], d);
         if (bytes > 0) a[3] += bytes;
     }
+    static String maskSecrets(String s) {
+        Matcher m = MASK.matcher(s);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String pre = m.group(1) != null ? m.group(1) : m.group(3);
+            m.appendReplacement(sb, Matcher.quoteReplacement(pre) + "********");
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
     static void env(String cat, String key, RecordedEvent e, String f) {
         Object v = val(e, f);
         if (v == null) return;
         if (v instanceof Number && (((Number) v).longValue() == Long.MIN_VALUE || ((Number) v).longValue() == Long.MAX_VALUE)) return;
         String s = String.valueOf(v);
         if (f.equals("jvmStartTime")) { try { s = ts(e.getInstant(f).getEpochSecond()); } catch (RuntimeException ex) { /* keep the raw value */ } }
-        if (f.equals("jvmArguments") || f.equals("jvmFlags")) s = MASK.matcher(s).replaceAll("$1********");
+        if (f.equals("jvmArguments") || f.equals("jvmFlags")) s = maskSecrets(s);
         ENV.put(cat + "\t" + key, s);
     }
 
@@ -2654,17 +3116,65 @@ public class PerfJfrCsv {
         return String.format(Locale.ROOT, "%.3f", d);
     }
     static String ts(long ep) { return TS.format(Instant.ofEpochSecond(ep).atZone(ZONE)); }
-    static PrintWriter open(Path dir, String name) throws IOException {
-        return new PrintWriter(new BufferedWriter(new OutputStreamWriter(Files.newOutputStream(dir.resolve(name)), StandardCharsets.UTF_8)));
+    static BufferedWriter open(Path dir, String name) throws IOException {
+        return new BufferedWriter(new OutputStreamWriter(Files.newOutputStream(dir.resolve(name)), StandardCharsets.UTF_8));
     }
-    static void line(PrintWriter w, String s) { w.print(s); w.print("\n"); }
+    static void line(BufferedWriter w, String s) throws IOException { w.write(s); w.write("\n"); }
+
+    static void moveReplace(Path src, Path dst) throws IOException {
+        try {
+            Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException ex) {
+            Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    static void commit(Path stage, Path out) throws IOException {
+        Path bak = stage.resolve("bak");
+        Files.createDirectories(bak);
+        List<String> backedUp = new ArrayList<>();
+        List<String> moved = new ArrayList<>();
+        try {
+            for (String name : CSV_NAMES) {
+                Path dst = out.resolve(name);
+                if (Files.exists(dst)) {
+                    moveReplace(dst, bak.resolve(name));
+                    backedUp.add(name);
+                }
+            }
+            for (String name : CSV_NAMES) {
+                moveReplace(stage.resolve(name), out.resolve(name));
+                moved.add(name);
+            }
+        } catch (IOException | RuntimeException ex) {
+            for (String name : moved) {
+                try { Files.deleteIfExists(out.resolve(name)); } catch (IOException ignored) { }
+            }
+            for (String name : backedUp) {
+                try {
+                    Path b = bak.resolve(name);
+                    if (Files.exists(b)) moveReplace(b, out.resolve(name));
+                } catch (IOException ignored) { }
+            }
+            throw ex;
+        }
+    }
+
+    static void deleteTree(Path root) {
+        if (root == null || !Files.exists(root)) return;
+        try (java.util.stream.Stream<Path> s = Files.walk(root)) {
+            s.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (IOException ignored) { }
+            });
+        } catch (IOException ignored) { }
+    }
 
     static void writeAll(Path dir) throws IOException {
         String[] sc = { "jvm_user_pct", "jvm_system_pct", "machine_total_pct", "threads_active", "threads_daemon", "threads_peak", "threads_accumulated",
                 "classes_loaded", "classes_unloaded", "compiles", "osr_compiles", "bailouts", "invalidated", "compile_time_ms", "nmethod_code_mb",
                 "code_cache_free_mb", "code_cache_full_count", "throwables", "ctx_switch_per_sec", "rss_mb", "rss_peak_mb",
                 "direct_buffer_count", "direct_buffer_used_mb", "nmt_reserved_mb", "nmt_committed_mb", "throttled_slices", "elapsed_slices", "throttled_ms" };
-        try (PrintWriter w = open(dir, "jfr_stats.csv")) {
+        try (BufferedWriter w = open(dir, "jfr_stats.csv")) {
             line(w, "timestamp,epoch," + String.join(",", sc));
             for (Map.Entry<Long, Map<String, Double>> en : STATS.entrySet()) {
                 Map<String, Double> v = en.getValue();
@@ -2679,20 +3189,25 @@ public class PerfJfrCsv {
                 for (String k : sc) b.append(",").append(n(v.get(k)));
                 line(w, b.toString());
             }
+            w.flush();
         }
         GC_EVENTS.sort(Comparator.comparing(o -> (Instant) o[0]));
-        try (PrintWriter w = open(dir, "jfr_gc.csv")) {
-            line(w, "timestamp,epoch,epoch_ms,gc_id,name,cause,sum_of_pauses_ms,longest_pause_ms,duration_ms,heap_before_mb,heap_after_mb,heap_committed_mb");
+        try (BufferedWriter w = open(dir, "jfr_gc.csv")) {
+            line(w, "timestamp,epoch,epoch_ms,gc_id,name,cause,sum_of_pauses_ms,longest_pause_ms,duration_ms,heap_before_mb,heap_after_mb,heap_committed_mb,jvm_start_ms");
             for (Object[] g : GC_EVENTS) {
                 Instant at = (Instant) g[0];
                 Double id = (Double) g[1];
-                double[] h = id == null ? null : GC_HEAP.get(id.longValue());
+                String key = (String) g[7];
+                Long sm = (Long) g[8];
+                double[] h = key == null ? null : GC_HEAP.get(key);
                 line(w, ts(at.getEpochSecond()) + "," + at.getEpochSecond() + "," + at.toEpochMilli() + "," + n(id) + "," + q((String) g[2]) + "," + q((String) g[3])
                         + "," + n((Double) g[4]) + "," + n((Double) g[5]) + "," + n((Double) g[6])
-                        + "," + (h == null ? "," + "," : n(h[0] / 1048576.0) + "," + n(h[1] / 1048576.0) + "," + n(h[2] / 1048576.0)));
+                        + "," + (h == null ? "," + "," : n(h[0] / 1048576.0) + "," + n(h[1] / 1048576.0) + "," + n(h[2] / 1048576.0))
+                        + "," + (sm == null ? "" : String.valueOf(sm)));
             }
+            w.flush();
         }
-        try (PrintWriter w = open(dir, "jfr_hot_methods.csv")) {
+        try (BufferedWriter w = open(dir, "jfr_hot_methods.csv")) {
             line(w, "rank,method,samples,pct");
             List<Map.Entry<String, Long>> l = new ArrayList<>(HOT.entrySet());
             l.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
@@ -2701,27 +3216,30 @@ public class PerfJfrCsv {
                 if (++r > 50) break;
                 line(w, r + "," + q(en.getKey()) + "," + en.getValue() + "," + n(hotTotal == 0 ? null : 100.0 * en.getValue() / hotTotal));
             }
+            w.flush();
         }
         writeAgg(dir, "jfr_contention.csv", "rank,kind,class,site,count,total_ms,max_ms", CONT, 3, false);
         writeAgg(dir, "jfr_io.csv", "rank,kind,target,count,total_ms,max_ms,bytes", IO, 2, true);
         writeAgg(dir, "jfr_vm_operations.csv", "rank,kind,operation,count,total_ms,max_ms", VMOPS, 2, false);
-        try (PrintWriter w = open(dir, "jfr_env.csv")) {
+        try (BufferedWriter w = open(dir, "jfr_env.csv")) {
             line(w, "category,key,value");
             for (Map.Entry<String, String> en : ENV.entrySet()) {
                 String[] k = en.getKey().split("\t", 2);
                 line(w, q(k[0]) + "," + q(k[1]) + "," + q(en.getValue()));
             }
+            w.flush();
         }
-        try (PrintWriter w = open(dir, "jfr_summary.csv")) {
+        try (BufferedWriter w = open(dir, "jfr_summary.csv")) {
             line(w, "kind,name,count,first,last,detail");
             for (String[] f : FILES) line(w, "file," + q(f[0]) + "," + f[2] + ",,," + q("bytes=" + f[1] + " " + f[3]));
             for (Map.Entry<String, long[]> en : TYPES.entrySet())
                 line(w, "event," + q(en.getKey()) + "," + en.getValue()[0] + "," + ts(en.getValue()[1]) + "," + ts(en.getValue()[2]) + ",");
+            w.flush();
         }
     }
 
     static void writeAgg(Path dir, String name, String header, Map<String, double[]> m, int keyCols, boolean withBytes) throws IOException {
-        try (PrintWriter w = open(dir, name)) {
+        try (BufferedWriter w = open(dir, name)) {
             line(w, header);
             List<Map.Entry<String, double[]>> l = new ArrayList<>(m.entrySet());
             l.sort((a, b) -> Double.compare(b.getValue()[1], a.getValue()[1]));
@@ -2736,6 +3254,7 @@ public class PerfJfrCsv {
                 if (withBytes) b.append(",").append(a[3] > 0 ? n(a[3]) : "");
                 line(w, b.toString());
             }
+            w.flush();
         }
     }
 }'
@@ -2837,8 +3356,13 @@ pm_status() {
     echo "  開始            : ${PM_START_TS}"
     for _pm_c in ${PM_COLLECTOR_NAMES}; do
         [ -r "${PM_W}/${_pm_c}.pid" ] || continue
-        _pm_p="$(cat "${PM_W}/${_pm_c}.pid")"
-        if kill -0 "${_pm_p}" 2>/dev/null; then _pm_s="実行中"; else _pm_s="停止"; fi
+        IFS= read -r _pm_p < "${PM_W}/${_pm_c}.pid" 2>/dev/null || _pm_p=""
+        pm_pid_matches "${_pm_p}" "${PM_W}/${_pm_c}.start"
+        case "$?" in
+            0) _pm_s="実行中" ;;
+            2) _pm_s="停止 (PID は別プロセスに再利用)" ;;
+            *) _pm_s="停止" ;;
+        esac
         echo "  収集 ${_pm_c}: ${_pm_s} (pid=${_pm_p})"
     done
     echo "  ファイル (行数 / 最終行の時刻):"
@@ -2904,11 +3428,18 @@ pm_stop() {
     pm_load_state || { echo "perf-metrics: 実行中の収集が見つかりません"; return 1; }
     for _pm_c in ${PM_COLLECTOR_NAMES}; do
         [ -r "${PM_W}/${_pm_c}.pid" ] || continue
-        _pm_p="$(cat "${PM_W}/${_pm_c}.pid")"
-        if kill -0 "${_pm_p}" 2>/dev/null; then
-            pm_kill_tree "${_pm_p}"
-            echo "停止しました: ${_pm_c} (pid=${_pm_p})"
-        fi
+        IFS= read -r _pm_p < "${PM_W}/${_pm_c}.pid" 2>/dev/null || _pm_p=""
+        pm_pid_matches "${_pm_p}" "${PM_W}/${_pm_c}.start"
+        case "$?" in
+            0)
+                pm_kill_tree "${_pm_p}"
+                echo "停止しました: ${_pm_c} (pid=${_pm_p})"
+                ;;
+            2)
+                echo "スキップしました: ${_pm_c} (pid=${_pm_p} は別プロセスに再利用されています)"
+                ;;
+        esac
+        rm -f "${PM_W}/${_pm_c}.pid" "${PM_W}/${_pm_c}.start" 2>/dev/null
     done
     PM_NAME=stop
     pm_log INFO "perf-metrics.sh stop で収集を停止しました (JFR は JBoss 側で記録を続けます。止めるには jcmd <pid> JFR.stop name=perf-metrics)"
@@ -2931,28 +3462,86 @@ pm_pack() {
             PM_JFR_DIR="${PM_OUT}/jfr"
             PM_W=""
         else
-            echo "perf-metrics: 出力先が分かりません (PERF_OUTPUT_DIR を指定してください)"
+            echo "perf-metrics: 出力先が分かりません (PERF_OUTPUT_DIR を指定してください)" >&2
             return 1
         fi
     fi
+    _pm_jfr_rc=0
     if [ -d "${PM_JFR_DIR}" ] && [ "${1:-}" != "no-jfr-csv" ]; then
-        pm_jfr_csv "${PM_JFR_DIR}" || echo "(JFR の CSV 変換は行いませんでした)"
+        _pm_jcnt="$(find "${PM_JFR_DIR}" -name '*.jfr' -type f 2>/dev/null | wc -l | tr -d ' ')"
+        if [ "${_pm_jcnt:-0}" -gt 0 ]; then
+            _pm_jc_rc=0
+            pm_jfr_csv "${PM_JFR_DIR}" >&2 || _pm_jc_rc=$?
+            if [ "${_pm_jc_rc}" -ne 0 ]; then
+                _pm_jfr_rc=4
+                _pm_has_prev=0
+                for _pm_jf in "${PM_OUT}"/jfr_*.csv; do
+                    if [ -s "${_pm_jf}" ]; then _pm_has_prev=1; break; fi
+                done
+                if [ "${_pm_has_prev}" = 1 ]; then
+                    echo "WARN: jfr-csv-status=kept-previous (JFR の CSV 変換に失敗 rc=${_pm_jc_rc}。既存の jfr_*.csv を保持してパックします)" >&2
+                else
+                    echo "WARN: jfr-csv-status=failed (JFR の CSV 変換に失敗 rc=${_pm_jc_rc}。jfr_*.csv なしでパックします)" >&2
+                fi
+            fi
+        fi
     fi
     _pm_par="$(dirname "${PM_OUT}")"
-    _pm_tgz="${_pm_par}/perf_$(basename "${_pm_par}")_$(date '+%Y%m%d_%H%M%S').tar"
-    # 作業ディレクトリ .work (/tmp・standalone/tmp に書けないときだけ出力先の下に作る) は含めない。
+    _pm_base="$(basename "${PM_OUT}")"
+    _pm_pbase="$(basename "${_pm_par}")"
+    _pm_use_gz=0
+    _pm_ext=".tar"
+    if command -v gzip > /dev/null 2>&1; then
+        _pm_use_gz=1
+        _pm_ext=".tar.gz"
+    fi
+    _pm_final=""
+    _pm_partial=""
+    _pm_try=0
+    while [ "${_pm_try}" -lt 5 ]; do
+        _pm_try=$(( _pm_try + 1 ))
+        _pm_cand="${_pm_par}/perf_${_pm_pbase}_$(date '+%Y%m%d_%H%M%S')_$$_$(pm_rand8)${_pm_ext}"
+        [ -e "${_pm_cand}" ] && continue
+        _pm_pt="${_pm_cand}.partial.$$"
+        if ( set -C; : > "${_pm_pt}" ) 2>/dev/null; then
+            _pm_final="${_pm_cand}"
+            _pm_partial="${_pm_pt}"
+            break
+        fi
+    done
+    if [ -z "${_pm_final}" ]; then
+        echo "ERROR: 一意なパックファイル名を作成できませんでした (${_pm_par})" >&2
+        return 1
+    fi
+    # 作業ディレクトリ .work と .perf-metrics.work ポインタは含めない。
     # jboss-cli の FIFO (cli.in) が入ると、Windows の tar.exe (bsdtar) は FIFO を作れずに失敗し、
     # レポートがその tar を展開できない
-    _pm_ex="--exclude=.work"
+    _pm_ex="--exclude=.work --exclude=.perf-metrics.work"
     # .jfr (大きい) は PERF_PACK_JFR=true のときだけ含める (CSV に変換済みのため)
     [ "${PERF_PACK_JFR:-false}" = true ] || _pm_ex="${_pm_ex} --exclude=*.jfr"
-    if command -v gzip > /dev/null 2>&1; then
+    _pm_tar_ok=0
+    if [ "${_pm_use_gz}" = 1 ]; then
         # shellcheck disable=SC2086
-        tar -C "${_pm_par}" ${_pm_ex} -czf "${_pm_tgz}.gz" "$(basename "${PM_OUT}")" && echo "${_pm_tgz}.gz"
+        tar -C "${_pm_par}" ${_pm_ex} -czf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
     else
         # shellcheck disable=SC2086
-        tar -C "${_pm_par}" ${_pm_ex} -cf "${_pm_tgz}" "$(basename "${PM_OUT}")" && echo "${_pm_tgz}"
+        tar -C "${_pm_par}" ${_pm_ex} -cf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
     fi
+    if [ "${_pm_tar_ok}" != 1 ]; then
+        rm -f "${_pm_partial}" 2>/dev/null
+        return 1
+    fi
+    if ln "${_pm_partial}" "${_pm_final}" 2>/dev/null; then
+        rm -f "${_pm_partial}" 2>/dev/null
+    elif [ ! -e "${_pm_final}" ] && mv -f "${_pm_partial}" "${_pm_final}" 2>/dev/null; then
+        :
+    else
+        rm -f "${_pm_partial}" 2>/dev/null
+        echo "ERROR: パックファイルの確定に失敗しました: ${_pm_final}" >&2
+        return 1
+    fi
+    printf '%s\n' "${_pm_final}"
+    return "${_pm_jfr_rc}"
 }
 
 pm_main() {

@@ -413,16 +413,71 @@ find_foreign_log_dir() {
 # -D<名前>=<値> のうち、名前に pass / secret を含むもの (trustStorePassword など) の
 # 値を **** にする。CloudWatch Logs にパスワードを平文で残さないため
 # (exec する引数そのものは変えない)。値が空なら伏せない (未設定だと分かるように)。
+is_secret_key() {
+    case "$1" in
+        *[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]*|*[Pp][Aa][Ss][Ss][Ww][Dd]*|*[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]*|\
+        *[Ss][Ee][Cc][Rr][Ee][Tt]*|*[Tt][Oo][Kk][Ee][Nn]*|\
+        *[Aa][Pp][Ii][Kk][Ee][Yy]*|*[Aa][Pp][Ii]_[Kk][Ee][Yy]*|*[Aa][Pp][Ii]-[Kk][Ee][Yy]*|\
+        *[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]*)
+            return 0 ;;
+    esac
+    return 1
+}
+
 mask_args() {
     _m=""
+    _next_secret=0
     for _a in "$@"; do
-        case "${_a}" in
-            -D*=?*)
-                case "${_a%%=*}" in
-                    *[Pp][Aa][Ss][Ss]*|*[Ss][Ee][Cc][Rr][Ee][Tt]*) _a="${_a%%=*}=****" ;;
+        if [ "${_next_secret}" = 1 ]; then
+            [ -n "${_a}" ] && _a="****"
+            _next_secret=0
+        else
+            case "${_a}" in
+                --*=*)
+                    _k="${_a%%=*}"; _v="${_a#*=}"
+                    if [ -n "${_v}" ] && is_secret_key "${_k}"; then _a="${_k}=****"; fi
+                    ;;
+                --*)
+                    if is_secret_key "${_a}"; then _next_secret=1; fi
+                    ;;
+                *=*)
+                    _k="${_a%%=*}"; _v="${_a#*=}"
+                    if [ -n "${_v}" ] && is_secret_key "${_k}"; then _a="${_k}=****"; fi
+                    ;;
+                *:*)
+                    _k="${_a%%:*}"; _v="${_a#*:}"
+                    case "${_k}" in
+                        *[!A-Za-z0-9_.-]*) ;;
+                        *) if [ -n "${_v}" ] && is_secret_key "${_k}"; then _a="${_k}:****"; fi ;;
+                    esac
+                    ;;
+            esac
+            if [ "${_next_secret}" = 0 ] && is_secret_key "${_a}"; then
+                case "${_a}" in
+                    *=****|*:****) ;;
+                    *=*|*:*)
+                        _tab="$(printf '\t')"
+                        _nq="[^ ${_tab},\"';&]"
+                        _ms=""
+                        for _st in \
+                            '[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]' \
+                            '[Pp][Aa][Ss][Ss][Ww][Dd]' \
+                            '[Pp][Aa][Ss][Ss][Pp][Hh][Rr][Aa][Ss][Ee]' \
+                            '[Ss][Ee][Cc][Rr][Ee][Tt]' \
+                            '[Tt][Oo][Kk][Ee][Nn]' \
+                            '[Aa][Pp][Ii][Kk][Ee][Yy]' \
+                            '[Aa][Pp][Ii][_-][Kk][Ee][Yy]' \
+                            '[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]'; do
+                            _kp="[A-Za-z0-9_.-]*${_st}[A-Za-z0-9_.-]*"
+                            _ms="${_ms}${_ms:+; }s/\\(${_kp}[=:]\\)\"[^\"]*[^\"]\"/\\1****/g"
+                            _ms="${_ms}; s/\\(${_kp}[=:]\\)'[^']*[^']'/\\1****/g"
+                            _ms="${_ms}; s/\\(${_kp}[=:]\\)${_nq}${_nq}*/\\1****/g"
+                        done
+                        _a="$(printf '%s' "${_a}" | sed "${_ms}" 2>/dev/null || printf '%s' '****')"
+                        ;;
                 esac
-                ;;
-        esac
+            fi
+        fi
         _m="${_m}${_m:+ }${_a}"
     done
     printf '%s' "${_m}"
@@ -1046,8 +1101,14 @@ case "${PERF_METRICS_ENABLED:-false}" in
         if [ -r "${PERF_METRICS_SCRIPT}" ]; then
             # shellcheck disable=SC1090  # 読み込むのは /usr/local/bin/perf-metrics.sh (PERF_METRICS_SCRIPT で変更可)
             . "${PERF_METRICS_SCRIPT}"
+            # JBOSS_LOG_PIN=off や独自の -Djboss.server.log.dir 指定時でも、共有 mid/current を
+            # 再解決して別タスクと競合しないよう、エントリポイントが確保したタスク専用実体パスを渡す
+            # (export せず呼出し直後に unset し、JBoss の環境は変えない)。
+            PM_FROM_ENTRYPOINT=1
+            PM_ENTRYPOINT_LOG_DIR="${LOG_OWN:-${CONCRETE_LOG_DIR:-}}"
             perf_metrics_start "$@" \
                 || echo "[efs-entrypoint] WARN: 性能試験用メトリクス収集を開始できませんでした (JBoss はそのまま起動します)" >&2
+            unset PM_FROM_ENTRYPOINT PM_ENTRYPOINT_LOG_DIR
             case "${1:-}" in
                 */standalone.sh|standalone.sh)
                     # 統計を有効にする引数 (-Dwildfly.datasources / undertow / transactions .statistics-enabled=true)

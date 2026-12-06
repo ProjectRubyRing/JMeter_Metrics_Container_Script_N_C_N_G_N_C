@@ -592,6 +592,438 @@ class ReportOverview(unittest.TestCase):
         self.assertNotIn("IdleClientTimeout は 30", text)
         self.assertIn("validate-on-match と background-validation の一方だけを true", text)
 
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "requires JDK javac/java")
+    def test_b1_b2_perfjfrcsv_staging_and_multijvm(self):
+        """B1/B2: PerfJfrCsv atomic staging, exit 3 on corrupt JFR preserving old CSVs,
+        and multi-JVM jvmStartTime separation + crashed same-PID repo preservation."""
+        import hashlib
+        import re
+        pm_text = (SCRIPT.parents[1] / "docker/base/perf-metrics.sh").read_text(encoding="utf-8")
+        m = re.search(r"PM_JFR_JAVA='(.*?)'\n", pm_text, re.S)
+        self.assertIsNotNone(m)
+        java_src = m.group(1) + "\n"
+        self.assertNotIn("'", java_src)
+        sha = hashlib.sha256(java_src.encode("utf-8")).hexdigest().upper()
+        ps_text = SCRIPT.read_text(encoding="utf-8-sig")
+        self.assertTrue(sha in ps_text, f"SHA {sha} not in $JfrJavaSha256")
+
+        work = self.out.parent / "b1b2"
+        src_dir = work / "src"
+        jfr_dir = work / "jfr"
+        out_dir = work / "out"
+        for d in (src_dir, jfr_dir, out_dir):
+            d.mkdir(parents=True)
+        (src_dir / "PerfJfrCsv.java").write_text(java_src, encoding="utf-8")
+        (src_dir / "GcGen.java").write_text(
+            "public class GcGen { public static void main(String[] a) throws Exception { "
+            "byte[] b = new byte[4*1024*1024]; System.gc(); Thread.sleep(80); System.out.println(b.length); } }\n",
+            encoding="utf-8")
+        subprocess.run(["javac", str(src_dir / "PerfJfrCsv.java"), str(src_dir / "GcGen.java")], check=True)
+
+        j1 = work / "jvm1.jfr"
+        j2 = work / "jvm2.jfr"
+        for jf in (j1, j2):
+            subprocess.run([
+                "java", f"-XX:StartFlightRecording=settings=default,dumponexit=true,filename={jf}",
+                "-Xmx64m", "-cp", str(src_dir), "GcGen"
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Simulate same-PID prior crashed JVM chunk (repo1) + current JVM exit dump & repo2 (must skip repo2, keep repo1)
+        repo1 = jfr_dir / "2026_01_01_00_00_00_1234"
+        repo2 = jfr_dir / "2026_01_01_00_01_00_1234"
+        repo1.mkdir(); repo2.mkdir()
+        shutil.copy2(j1, repo1 / "chunk1.jfr")
+        shutil.copy2(j2, repo2 / "chunk1.jfr")
+        shutil.copy2(j2, jfr_dir / "perf_1234_2026_01_01_00_01_00.jfr")
+
+        r = subprocess.run(["java", "-cp", str(src_dir), "PerfJfrCsv", str(out_dir), "10", str(jfr_dir)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(0, r.returncode, r.stderr)
+        gc_csv = out_dir / "jfr_gc.csv"
+        with gc_csv.open(encoding="utf-8") as fh:
+            gc_rows = list(csv.reader(fh))
+        self.assertEqual("jvm_start_ms", gc_rows[0][-1])
+        starts = {row[-1] for row in gc_rows[1:] if row[-1]}
+        self.assertEqual(2, len(starts), f"expected 2 distinct jvm_start_ms, got {starts}")
+        # Confirm repo2 was skipped (only 1 row per (jvm_start_ms, gc_id))
+        keys = [(row[-1], row[gc_rows[0].index("gc_id")]) for row in gc_rows[1:]]
+        self.assertEqual(len(keys), len(set(keys)), f"duplicate GC rows: {keys}")
+
+        # Corrupt JFR added -> exit 3 AND existing jfr_gc.csv preserved untouched
+        prev_bytes = gc_csv.read_bytes()
+        (jfr_dir / "perf_9999_corrupt.jfr").write_bytes(b"FLR\x00corrupt-truncated")
+        r_bad = subprocess.run(["java", "-cp", str(src_dir), "PerfJfrCsv", str(out_dir), "10", str(jfr_dir)],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(3, r_bad.returncode, r_bad.stderr)
+        self.assertEqual(prev_bytes, gc_csv.read_bytes())
+
+        # Valid 0-event recording -> exit 0
+        j0_dir = work / "j0"; j0_out = work / "j0_out"; j0_dir.mkdir(); j0_out.mkdir()
+        subprocess.run([
+            "java", f"-XX:StartFlightRecording=dumponexit=true,filename={j0_dir / 'empty.jfr'}",
+            "-Xmx32m", "-version"
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        r0 = subprocess.run(["java", "-cp", str(src_dir), "PerfJfrCsv", str(j0_out), "10", str(j0_dir)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(0, r0.returncode, r0.stderr)
+
+        # Report AllocTotals & ②GC（JFR） jvm_start_ms separation (no cross-JVM diff across 3600s downtime or blank row)
+        t0 = 1792800000000
+        sheets = self._single_task("jfrjsm", {
+            "cli_jvm.csv": ("epoch,cli_ok,heap_used,heap_max", [
+                (1792800000, 1, 150 * 1048576, 512 * 1048576),
+            ]),
+            "jfr_gc.csv": (
+                "timestamp,epoch_ms,gc_id,name,cause,pause_ms,heap_before_mb,heap_after_mb,heap_committed_mb,jvm_start_ms", [
+                    ("2026-10-24 00:00:00", t0, 1, "G1New", "Alloc", 10, 200, 100, 512, 1792799900000),
+                    ("2026-10-24 00:00:10", t0 + 10000, 2, "G1New", "Alloc", 10, 250, 100, 512, 1792799900000),
+                    ("2026-10-24 00:00:20", t0 + 20000, 3, "G1New", "Alloc", 10, 250, 100, 512, 1792799900000),
+                    ("2026-10-24 00:00:30", t0 + 30000, 4, "G1New", "Alloc", 10, 250, 100, 512, 1792799900000),
+                    ("2026-10-24 00:30:00", t0 + 1800000, 5, "G1New", "Alloc", 10, 900, 50, 1024, ""),
+                    ("2026-10-24 01:00:00", t0 + 3600000, 1, "G1New", "Alloc", 10, 200, 100, 512, 1792803500000),
+                    ("2026-10-24 01:00:10", t0 + 3610000, 2, "G1New", "Alloc", 10, 250, 100, 512, 1792803500000),
+                    ("2026-10-24 01:00:20", t0 + 3620000, 3, "G1New", "Alloc", 10, 250, 100, 512, 1792803500000),
+                    ("2026-10-24 01:00:30", t0 + 3630000, 4, "G1New", "Alloc", 10, 250, 100, 512, 1792803500000),
+                ])
+        })
+        gc_sh = sheets["②GC（JFR）"]
+        self.assertIn("jvm_start_ms", gc_sh.values())
+        summary_txt = "\n".join(sheets["サマリー"].values())
+        self.assertIn("1 行で jvm_start_ms が空欄", summary_txt)
+        # Two active JVM segments: 6 * 150 MB = 900 MB over 2 * 30 s = 60 s -> 約 15 MB/秒 (NOT diluted by 3600s downtime or +800 MB blank row)
+        self.assertIn("約 15 MB/秒", summary_txt)
+        self.assertIn("合計 900 MB ÷ 60 秒", summary_txt)
+        self.assertIn("GC 8 回", summary_txt)
+
+    def test_b3_a3_sibling_archives_and_anonymous_dedup(self):
+        """B3/A3: verified sibling pack .tar is silently skipped, other .zip is processed,
+        and flat tasks without container.log_id are neither collapsed nor falsely paired in comparison."""
+        import io
+        import tarfile
+        root = self.out.parent / "b3a3"
+        parent = root / "front/logs/intra-web/mid/task-a"
+        perf = parent / "perf"
+        perf.mkdir(parents=True)
+        meta_txt = "category,key,value\ncontainer,log_id,task-a\n"
+        sched_txt = "epoch,cpus,jboss_cpu_cores\n1792800000,2,0.5\n1792800010,2,0.6\n"
+        (perf / "perf_meta.csv").write_text(meta_txt, encoding="utf-8")
+        (perf / "cpu_sched.csv").write_text(sched_txt, encoding="utf-8")
+        # Verified sibling pack .tar matching perf/
+        pack = parent / "perf_task-a_20261024_231417_99_deadbeef.tar"
+        with tarfile.open(pack, "w") as tf:
+            for nm, data in (("perf/perf_meta.csv", meta_txt), ("perf/cpu_sched.csv", sched_txt)):
+                ti = tarfile.TarInfo(nm); b = data.encode("utf-8"); ti.size = len(b)
+                tf.addfile(ti, io.BytesIO(b))
+        # Different task in sibling other-task.zip MUST NOT be skipped
+        other_zip = parent / "other-task.zip"
+        with ZipFile(other_zip, "w") as zf:
+            zf.writestr("front/logs/intra-web/mid/task-b/perf/perf_meta.csv",
+                        "category,key,value\ncontainer,log_id,task-b\n")
+            zf.writestr("front/logs/intra-web/mid/task-b/perf/cpu_sched.csv",
+                        "epoch,cpus,jboss_cpu_cores\n1792800020,2,0.7\n1792800030,2,0.8\n")
+        out = root / "out"
+        stdout = run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
+        self.assertNotIn(".tar", stdout)
+        reports = list(out.rglob("perf_report_*.xlsx"))
+        self.assertEqual(2, len(reports), [p.name for p in reports])
+
+        # Two anonymous flat tasks lacking container.log_id -> NOT deduped into 1, NOT paired in byTid
+        anon_root = root / "anon"
+        for sub, cpu in (("run1/perf", 0.3), ("run2/perf", 0.9)):
+            d = anon_root / sub
+            d.mkdir(parents=True)
+            write_csv(d / "cpu_sched.csv", "epoch,cpus,jboss_cpu_cores",
+                      [(1792800000, 2, cpu), (1792800010, 2, cpu)])
+        anon_out = root / "anon_out"
+        run_report("-InputPath", anon_root, "-OutputPath", anon_out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
+        self.assertEqual(2, len(list(anon_out.rglob("perf_report_*.xlsx"))))
+
+    def test_b4_make_patches_atomic_on_errors(self):
+        """B4: make_patches.py fails non-zero on missing/partial base or broken anchor and keeps existing .patch bytes."""
+        import hashlib
+        repo = SCRIPT.parents[1]
+        work = self.out.parent / "b4"
+        fake_repo = work / "repo"
+        (fake_repo / "patches").mkdir(parents=True)
+        shutil.copy2(repo / "patches/make_patches.py", fake_repo / "patches/make_patches.py")
+        for rel in ("docker/base/entrypoint.sh", "docker/base/perf-metrics.sh",
+                    "docker/front/Dockerfile", "docker/back/Dockerfile", "ecs/taskdef-perf.example.jsonc"):
+            dst = fake_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo / rel, dst)
+        p_pin = fake_repo / "patches/pin_method.patch"
+        p_cl = fake_repo / "patches/container_link_method.patch"
+        p_pin.write_bytes(b"ORIG-PIN\n")
+        p_cl.write_bytes(b"ORIG-CL\n")
+        h_pin = hashlib.sha256(p_pin.read_bytes()).hexdigest()
+        h_cl = hashlib.sha256(p_cl.read_bytes()).hexdigest()
+        # 1) missing src
+        r1 = subprocess.run([sys.executable, "-B", str(fake_repo / "patches/make_patches.py"), str(work / "missing")],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(0, r1.returncode)
+        # 2) partial pin_method (missing Dockerfiles)
+        base = work / "base"
+        (base / "pin_method/docker/base").mkdir(parents=True)
+        (base / "pin_method/docker/base/entrypoint.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        r2 = subprocess.run([sys.executable, "-B", str(fake_repo / "patches/make_patches.py"), str(base)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(0, r2.returncode)
+        # 3) broken anchor in base Dockerfile
+        for prefix in (base / "pin_method", base):
+            for rel in ("docker/base/entrypoint.sh", "docker/front/Dockerfile",
+                        "docker/back/Dockerfile", "ecs/taskdef-perf.example.jsonc"):
+                dst = prefix / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text("dummy without anchor\n", encoding="utf-8")
+        r3 = subprocess.run([sys.executable, "-B", str(fake_repo / "patches/make_patches.py"), str(base)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(0, r3.returncode)
+        self.assertEqual(h_pin, hashlib.sha256(p_pin.read_bytes()).hexdigest())
+        self.assertEqual(h_cl, hashlib.sha256(p_cl.read_bytes()).hexdigest())
+        self.assertEqual([], list((fake_repo / "patches").glob("*.tmp.*")))
+
+    def test_r1_maxrows_keeps_full_period_jstat_gc_totals(self):
+        """R1: -MaxRows truncation does not alter full-period jstat GC counter totals or digest metrics."""
+        t = 1792800000
+        # 8 rows with a counter reset after row 3 (YGC: 10->12->15->20, reset 1->5->9->15; total Δ=10+14=24)
+        rows = [
+            (t + 0, 10, 0.10, 1, 0.20, 1000, 10000, 50000, 50000),
+            (t + 10, 12, 0.14, 1, 0.20, 1000, 10000, 50000, 50000),
+            (t + 20, 15, 0.20, 2, 0.40, 1000, 10000, 50000, 50000),
+            (t + 30, 20, 0.30, 2, 0.40, 1000, 10000, 50000, 50000),
+            (t + 40, 1, 0.02, 0, 0.00, 1000, 10000, 50000, 50000),
+            (t + 50, 5, 0.10, 0, 0.00, 1000, 10000, 50000, 50000),
+            (t + 60, 9, 0.18, 1, 0.30, 1000, 10000, 50000, 50000),
+            (t + 70, 15, 0.30, 1, 0.30, 1000, 10000, 50000, 50000),
+        ]
+        hdr = "epoch,YGC,YGCT,FGC,FGCT,EU,EC,OU,OC"
+        digests = {}
+        for tag, extra in (("full", []), ("trunc", ["-MaxRows", "2"])):
+            root = self.out.parent / f"r1_{tag}"
+            perf = root / "front/logs/intra-web/mid/task-r1/perf"
+            perf.mkdir(parents=True)
+            write_csv(perf / "jvm_jstat_gc.csv", hdr, rows)
+            out = root / "out"
+            run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide",
+                       "-NoRecommendedMetrics", *extra)
+            book_path = next(out.rglob("perf_report_*.xlsx"))
+            with ZipFile(book_path) as book:
+                digests[tag] = json.loads(ET.fromstring(book.read("customXml/item1.xml")).text)
+        for k in ("ygcm", "ygca", "fgc"):
+            self.assertIsNotNone(digests["full"]["metrics"].get(k), k)
+            self.assertEqual(digests["full"]["metrics"].get(k), digests["trunc"]["metrics"].get(k), k)
+
+    def test_r2_r3_r4_r10_jfr_ms_http500_record_flag_colkey(self):
+        """R2/R3/R4/R10: sub-second jfr_gc -From/-To + dtms, HTTP 500 error-count wording,
+        mixed/unknown record_request_start_time + KRow + CLI name, ①HTTP row 6 wrapText & height."""
+        t0 = 1792800000  # 2026-10-24 00:00:00 UTC
+        root = self.out.parent / "r23410"
+        perf = root / "front/logs/intra-web/mid/task-r2/perf"
+        perf.mkdir(parents=True)
+        write_csv(perf / "perf_meta.csv", "category,key,value", [("perf", "utc_offset", "+0000")])
+        write_csv(perf / "jfr_gc.csv", "epoch_ms,gc_id,name,cause,pause_ms,heap_before_mb,heap_after_mb", [
+            (t0 * 1000 + 100, 1, "G1New", "Alloc", 5, 100, 50),
+            (t0 * 1000 + 500, 2, "G1New", "Alloc", 7, 120, 60),
+            (t0 * 1000 + 900, 3, "G1New", "Alloc", 9, 140, 70),
+        ])
+        out_jfr = root / "out_jfr"
+        run_report("-InputPath", root, "-OutputPath", out_jfr, "-UseRecordedTime", "-NoItemGuide",
+                   "-NoRecommendedMetrics", "-From", "2026-10-24 00:00:00.200", "-To", "2026-10-24 00:00:00.800")
+        jfr_book = next(out_jfr.rglob("perf_report_*.xlsx"))
+        gc_sh = read_sheets(jfr_book)["②GC（JFR）"]
+        self.assertEqual(["2"], self._column(gc_sh, "gc_id"))
+        with ZipFile(jfr_book) as zf:
+            styles_xml = zf.read("xl/styles.xml").decode("utf-8")
+            self.assertIn("yyyy/mm/dd hh:mm:ss.000", styles_xml)
+
+        # R3 / R4 / R10
+        sheets_root = self.out.parent / "r3410"
+        p2 = sheets_root / "front/logs/intra-web/mid/task-r3/perf"
+        p2.mkdir(parents=True)
+        write_csv(p2 / "cli_undertow.csv",
+                  "epoch,server,listener_type,listener,record_request_start_time,request-count,error-count,processing-time", [
+                      (t0, "default-server", "http", "my-http", "true", 100, 0, 1_000_000_000),
+                      (t0 + 10, "default-server", "http", "my-http", "true", 200, 5, 3_000_000_000),
+                      (t0 + 20, "default-server", "http", "my-http", "false", 250, 5, 3_000_000_000),
+                      (t0, "default-server", "http", "unk-http", "", 10, 0, 0),
+                      (t0 + 10, "default-server", "http", "unk-http", "", 20, 0, 0),
+                  ])
+        out2 = sheets_root / "out"
+        run_report("-InputPath", sheets_root, "-OutputPath", out2, "-UseRecordedTime", "-NoItemGuide",
+                   "-NoRecommendedMetrics")
+        b2 = next(out2.rglob("perf_report_*.xlsx"))
+        all_sheets = read_sheets(b2)
+        all_text = "\n".join(v for sh in all_sheets.values() for v in sh.values())
+        self.assertNotIn("500 番台", all_text)
+        self.assertIn("HTTP 500", all_text)
+        self.assertIn("my-http", all_text)
+        self.assertIn("記録状態不明", all_text)
+        self.assertIn("20", "\n".join(all_sheets["サマリー"].values()))
+        http_sh = all_sheets["①HTTP"]
+        self.assertIn("Δ error÷Δ request", http_sh.values())
+        with ZipFile(b2) as zf:
+            styles_xml = zf.read("xl/styles.xml").decode("utf-8")
+            self.assertNotIn('shrinkToFit="1"', styles_xml)
+            self.assertIn('wrapText="1"', styles_xml)
+            wb = ET.fromstring(zf.read("xl/workbook.xml")).findall(".//m:sheet", NS)
+            idx = next(i for i, s in enumerate(wb, 1) if s.get("name") == "①HTTP")
+            sxml = ET.fromstring(zf.read(f"xl/worksheets/sheet{idx}.xml"))
+            r6 = sxml.find(".//m:sheetData/m:row[@r='6']", NS)
+            self.assertIsNotNone(r6)
+            self.assertGreater(float(r6.get("ht", "0")), 13.5)
+
+    def test_r5_filtered_jfr_io_and_partial_overall(self):
+        """R5: filtered jfr_io socket-read goes to reference note (not scored bottleneck ranking),
+        and partial-series overall finding names evaluated/unobserved series."""
+        t0 = 1792800000
+        sheets = self._single_task("r5", {
+            "perf_meta.csv": ("category,key,value", [("perf", "utc_offset", "+0000")]),
+            "cpu_sched.csv": ("epoch,cpus,jboss_cpu_cores", [
+                (t0, 4, 0.1), (t0 + 10, 4, 0.1), (t0 + 20, 4, 0.1), (t0 + 60, 4, 0.1)]),
+            "jfr_io.csv": ("kind,target,count,total_ms,max_ms,bytes", [
+                ("socket-read", "db.internal:3306", 500, 180000, 1200, 102400)]),
+            "jfr_contention.csv": ("monitor_class,count,total_ms,max_ms", [
+                ("com.example.Lock", 200, 90000, 500)]),
+        }, "-From", "2026-10-24 00:00:00", "-To", "2026-10-24 00:00:30")
+        txt = "\n".join(sheets["サマリー"].values())
+        self.assertIn("【参考・記録全体（イベント時刻なし）】", txt)
+        self.assertIn("未観測", txt)
+
+    def test_r6_epoch_only_latest_per_service_dir_and_zip(self):
+        """R6: epoch-only cpu_sched.csv without perf.start_time picks A-new over Z-old for dir and ZIP."""
+        for mode in ("dir", "zip"):
+            root = self.out.parent / f"r6_{mode}"
+            root.mkdir()
+            tasks = [("A-new", 1792900000), ("Z-old", 1792800000)]
+            if mode == "dir":
+                for name, ep in tasks:
+                    d = root / f"front/logs/intra-web/mid/{name}/perf"
+                    d.mkdir(parents=True)
+                    write_csv(d / "cpu_sched.csv", "epoch,cpus,jboss_cpu_cores", [(ep, 2, 0.4), (ep + 10, 2, 0.4)])
+                inp = root
+            else:
+                inp = root / "bundle.zip"
+                with ZipFile(inp, "w") as zf:
+                    for name, ep in tasks:
+                        zf.writestr(f"front/logs/intra-web/mid/{name}/perf/cpu_sched.csv",
+                                    f"epoch,cpus,jboss_cpu_cores\n{ep},2,0.4\n{ep+10},2,0.4\n")
+            out = root / "out"
+            run_report("-InputPath", inp, "-OutputPath", out, "-LatestPerService", "1",
+                       "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
+            reports = list(out.rglob("perf_report_*.xlsx"))
+            self.assertEqual(1, len(reports), mode)
+            self.assertIn("A-new", reports[0].name, mode)
+
+    def test_r7_fargate_sizes_and_pv_and_overflow(self):
+        """R7: Fargate table covers 32 vCPU (61440/122880/249856 MiB), enforces PV 1.4.0 for 8+ vCPU, returns null past max."""
+        import re
+        ps_text = SCRIPT.read_text(encoding="utf-8-sig")
+        m = re.search(r"(function Fg-StepMems.*?function FgMemDesc.*?\r?\n\})", ps_text, re.S)
+        self.assertIsNotNone(m, "Fg-StepMems..FgMemDesc block not found")
+        probe = self.out.parent / "fg_probe.ps1"
+        probe.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            + m.group(1) + "\n"
+            "$m32 = FgMatch 20 100000 '1.4.0'\n"
+            "$out = [ordered]@{\n"
+            "  p16 = (FgPick 16 '1.4.0')[0]\n"
+            "  p32 = (FgPick 32 '1.4.0')[0]\n"
+            "  p33 = (FgPick 33 '1.4.0')\n"
+            "  pv13_8 = (FgPick 8 '1.3.0')\n"
+            "  m244 = (FgForMem 249856 '1.4.0')[0]\n"
+            "  m245 = (FgForMem 249857 '1.4.0')\n"
+            "  match32_v = $m32.Vcpu\n"
+            "  match32_m = $m32.Mem\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n",
+            encoding="utf-8-sig")
+        res = subprocess.run([SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(0, res.returncode, res.stderr)
+        data = json.loads(res.stdout.strip())
+        self.assertEqual(16, data["p16"])
+        self.assertEqual(32, data["p32"])
+        self.assertIsNone(data["p33"])
+        self.assertIsNone(data["pv13_8"])
+        self.assertEqual(32, data["m244"])
+        self.assertIsNone(data["m245"])
+        self.assertEqual(32, data["match32_v"])
+        self.assertEqual(122880, data["match32_m"])
+
+    def test_r9_a1_a2_share_source_and_item_guide_complete(self):
+        """R9/A1/A2: cgroup-quota share_source suppresses ECS container-cpu suggestion in both task and summary,
+        and runtime Item Guide has 0 missing descriptions for new cpu_env/jfr_gc columns."""
+        t0 = 1792800000
+        root = self.out.parent / "r9a1a2"
+        perf = root / "front/logs/intra-web/mid/task-cg/perf"
+        perf.mkdir(parents=True)
+        write_csv(perf / "cpu_env.csv", "timestamp,epoch,pid,category,key,value,note", [
+            ("2026-10-24 00:00:00", t0, 100, "cgroup", "quota_cpus", "2.0", ""),
+            ("2026-10-24 00:00:00", t0, 100, "jvm", "effective_cpus", "4", ""),
+            ("2026-10-24 00:00:00", t0, 100, "judgement", "result", "要", ""),
+            ("2026-10-24 00:00:00", t0, 100, "judgement", "recommended", "2", ""),
+            ("2026-10-24 00:00:00", t0, 100, "judgement", "share", "2", ""),
+            ("2026-10-24 00:00:00", t0, 100, "judgement", "share_source", "cgroup-quota", ""),
+        ])
+        write_csv(perf / "cpu_sched.csv", "epoch,cpus,jboss_cpu_cores", [(t0, 4, 1.8), (t0 + 10, 4, 1.9)])
+        write_csv(perf / "jfr_gc.csv", "epoch_ms,gc_id,name,cause,pause_ms,heap_before_mb,heap_after_mb,jvm_start_ms", [
+            (t0 * 1000, 1, "G1New", "Alloc", 5, 100, 50, (t0 - 10) * 1000),
+        ])
+        out = root / "out"
+        stdout = run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoRecommendedMetrics")
+        self.assertNotIn("説明が未登録", stdout)
+        task_txt = "\n".join(read_sheets(next(out.rglob("perf_report_*.xlsx")))["サマリー"].values())
+        self.assertNotIn("コンテナ定義に cpu を指定", task_txt)
+        sum_books = list(out.rglob("perf_summary_*.xlsx"))
+        if sum_books:
+            sum_txt = "\n".join(v for sh in read_sheets(sum_books[0]).values() for v in sh.values())
+            self.assertNotIn("コンテナ定義に cpu を明示指定", sum_txt)
+        guide_book = next(out.rglob("*item_guide*.xlsx"))
+        guide_txt = "\n".join(v for sh in read_sheets(guide_book).values() for v in sh.values())
+        self.assertIn("share_source", guide_txt)
+        self.assertIn("jvm_start_ms", guide_txt)
+
+    def test_r11_datasource_used_and_flat_prior_maxused(self):
+        """R11: InUseCount>0 counts as Used; flat carried-over MaxUsedCount neither expands nor shrinks (>=30%)."""
+        t0 = 1792800000
+        hdr = "epoch,ds_name,ds_type,InUseCount,ActiveCount,AvailableCount,MaxUsedCount,max_pool_size,WaitCount"
+        sheets = self._single_task("r11", {
+            "cli_datasource.csv": (hdr, [
+                # Flat carried-over MaxUsedCount=18 on pool=20, InUse=1, Active=0 -> Used, no expand, withhold shrink
+                (t0, "FlatDS", "ds", 1, 0, 19, 18, 20, 0),
+                (t0 + 10, "FlatDS", "ds", 1, 0, 19, 18, 20, 0),
+                (t0 + 20, "FlatDS", "ds", 1, 0, 19, 18, 20, 0),
+                # In-period MaxUsedCount jump 5 -> 19
+                (t0, "GrowDS", "ds", 2, 2, 18, 5, 20, 0),
+                (t0 + 10, "GrowDS", "ds", 4, 4, 16, 19, 20, 0),
+            ])
+        })
+        txt = "\n".join(sheets["サマリー"].values())
+        self.assertIn("縮小推奨は控えています", txt)
+        self.assertIn("期間内に更新された累計最大 (MaxUsedCount) 19", txt)
+
+    def test_p2_large_nested_zip_spills_to_disk_and_cleans_up(self):
+        """P2: nested ZIP > 8 MiB is processed via temp FileStream spill without leaking temp files."""
+        import zipfile
+        root = self.out.parent / "p2"
+        root.mkdir()
+        inner = root / "inner.zip"
+        with ZipFile(inner, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("front/logs/intra-web/mid/task-p2/perf/cpu_sched.csv",
+                        "epoch,cpus,jboss_cpu_cores\n1792800000,2,0.5\n1792800010,2,0.6\n")
+            zf.writestr("padding.bin", b"\x00" * (9 * 1024 * 1024))
+        outer = root / "outer.zip"
+        with ZipFile(outer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(inner, "nested/inner.zip")
+        inner.unlink()
+        tmp_dir = Path(tempfile.gettempdir())
+        before = set(tmp_dir.glob("perf_nzip_*"))
+        out = root / "out"
+        run_report("-InputPath", outer, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoRecommendedMetrics")
+        after = set(tmp_dir.glob("perf_nzip_*"))
+        self.assertEqual(1, len(list(out.rglob("perf_report_*.xlsx"))))
+        self.assertEqual(before, after)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

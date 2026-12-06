@@ -96,6 +96,14 @@ RUN case "${PERF_METRICS_ENABLED}" in \
             echo "ERROR: --build-arg PERF_METRICS_ENABLED は true か false で指定してください (指定値: ${PERF_METRICS_ENABLED})" >&2; \
             exit 1 ;; \
     esac
+# 注意 (実行ユーザー / UID・GID):
+#   直下の `# USER jboss` は雛形のためコメントアウトされています。このままビルドすると
+#   root (UID 0) で起動します。本番・試験ともベースイメージ本来の実行ユーザー
+#   (`docker inspect --format '{{.Config.User}}' <base_image>` 等で確認) に合わせて
+#   `USER` を有効化するか、ECS タスク定義の `user` (uid:gid) を明示してください。
+#   確認事項: (1) EFS アクセスポイントの POSIX UID/GID と一致し /mnt/logs に書けること、
+#   (2) configuration-seed の読み取り権限があること、(3) jstat / jcmd は /tmp 経由で JVM と
+#   同一ユーザー (または root) からのみアタッチ可能なこと (ECS Exec は通常 root で入ります)。
 
 # 実行ユーザーへ戻す (本番ベースイメージのユーザーに合わせること)
 # USER jboss

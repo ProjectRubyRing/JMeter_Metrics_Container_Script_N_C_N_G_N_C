@@ -95,7 +95,7 @@ DESC = {
         'l': 'Undertow のサーバー / リスナーの種類 (http・https・ajp) / リスナー名。',
         'rq': '区間に処理したリクエストの数。',
         'rps': '1 秒あたりのリクエスト数 (スループット)。',
-        'er': '区間のエラー (500 番台の応答) の数。',
+        'er': '区間のエラー (Undertow が返した HTTP 500 応答、error-count。502/503/504 や LB 応答は含まない) の数。',
         'erp': '区間のエラー ÷ 区間のリクエスト。',
         'avg': '区間の 1 リクエストあたりの平均処理時間。リスナーの record-request-start-time=true のときだけ値が入ります。',
         'max': '最大の処理時間 (統計の有効化から)。record-request-start-time=true のときだけ値が入ります。',
@@ -284,6 +284,7 @@ DESC = {
         'hf': 'GC で回収した量。',
         'hc': 'ヒープの確保量。',
         'mh': '最大ヒープ (グラフの基準線。最大ヒープが分かるときだけ)。',
+        'jsm': 'JVM の起動時刻 (UNIX エポックミリ秒、jdk.JVMInformation の jvmStartTime。JVM 再起動時の GC 番号衝突・割り当て速度の誤結合を防ぐ識別子)。',
     },
     '②JVM統計（JFR）': {
         'ju': 'JVM プロセスの CPU 使用率 (user。この JVM が見ている CPU 全体を 100%)。',
@@ -472,7 +473,7 @@ def dynamic_rows(sheet):
                          calc='<分類>.committed_kb × 1/1024 (KB → MB)',
                          desc='分類ごとのコミット量。最後の時刻のコミットが大きい順に並びます。Java Heap = ヒープ、Class = クラスの情報 (メタスペース)、Thread = スレッドのスタック、Code = JIT のコード、GC = GC の管理領域、Internal・Other = JVM 内部・ダイレクトバッファなど。'))
     elif sheet == '②スレッド状態':
-        for g in ('http-task', 'http-io', 'ee-ejb', 'jboss', 'jvm', 'other'):
+        for g in ('http-task', 'http-io', 'ee-ejb', 'jboss', 'jit', 'jfr', 'jvm', 'other'):
             lb, d = GL[g]
             rows.append(dict(id=g + '.t', cat=lb, label='合計', key=g + '.total', fmt='int', calc='取得した値そのまま', desc=d + ' の数。'))
             rows.append(dict(id=g + '.b', cat=lb, label='処理中', key=g + '.busy', fmt='int', calc='取得した値そのまま', desc=d + ' のうち、仕事を待っていない (処理中の) 数。'))
@@ -574,7 +575,7 @@ def read_report():
 # 計算方法・表示形式・強調表示の文
 # ------------------------------------------------------------------------------------------------
 FACTOR = {'$MB': 'バイト → MB', '$KM': 'KB → MB', '0.000001': 'ナノ秒 → ミリ秒', '1000': '秒 → ミリ秒', '0.001': 'ミリ秒 → 秒', '0.01': '% → コア'}
-FMT = {'int': '整数', 'dec1': '小数 1 桁', 'dec2': '小数 2 桁', 'dec3': '小数 3 桁', 'pct': '%', 'dt': '日時', 'text': '文字', 'textc': '文字', 'wrap': '文字'}
+FMT = {'int': '整数', 'dec1': '小数 1 桁', 'dec2': '小数 2 桁', 'dec3': '小数 3 桁', 'pct': '%', 'dt': '日時', 'dts': '日時', 'dtms': '日時（ミリ秒）', 'text': '文字', 'textc': '文字', 'wrap': '文字'}
 SEV = {0: '要対応', 1: '注意', 2: '参考'}
 
 

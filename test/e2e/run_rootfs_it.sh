@@ -36,11 +36,48 @@ unshare --user --map-root-user --mount --pid --fork bash -c '
 ' _ "${R}" "${LOAD_SEC}" "${VCPU}" "${CU}" | tee "${R}/tmp/it/result.txt"
 rc=${PIPESTATUS[0]}
 if [ -n "${COPY_TO}" ]; then
-    out="$(sed -n 's/^OUT=//p' "${R}/tmp/it/result.txt" | tail -n 1)"
-    rm -rf "${COPY_TO}"; mkdir -p "${COPY_TO}"
-    [ -n "${out}" ] && cp -r "${R}${out}" "${COPY_TO}/perf"
-    cp "${R}"/tmp/it/*.txt "${R}"/tmp/it/console.log "${COPY_TO}/" 2>/dev/null
-    ls "${R}"/mnt/logs/front/logs/intra-web/mid/2*/perf_*.tar* >/dev/null 2>&1 && cp "${R}"/mnt/logs/front/logs/intra-web/mid/2*/perf_*.tar* "${COPY_TO}/"
-    echo "copied to ${COPY_TO}"
+    copy_rc=0
+    mkdir -p "${COPY_TO}" || copy_rc=1
+    run_base="${COPY_TO}/$(date '+%Y%m%d_%H%M%S')-$$"
+    dest=""
+    if [ "${copy_rc}" -eq 0 ]; then
+        if mkdir "${run_base}" 2>/dev/null; then
+            dest="${run_base}"
+        else
+            for _seq in $(seq 1 99); do
+                if mkdir "${run_base}-${_seq}" 2>/dev/null; then
+                    dest="${run_base}-${_seq}"
+                    break
+                fi
+            done
+        fi
+        [ -n "${dest}" ] || { echo "ERROR: コピー先サブディレクトリを作成できません: ${run_base}" >&2; copy_rc=1; }
+    fi
+    if [ "${copy_rc}" -eq 0 ]; then
+        out="$(sed -n 's/^OUT=//p' "${R}/tmp/it/result.txt" | tail -n 1)"
+        if [ -n "${out}" ] && [ -d "${R}${out}" ]; then
+            cp -r "${R}${out}" "${dest}/perf" || copy_rc=1
+        else
+            echo "WARN: OUT= の perf ディレクトリが見つかりません: '${out}'" >&2
+            copy_rc=1
+        fi
+        for _f in "${R}"/tmp/it/*.txt "${R}/tmp/it/console.log"; do
+            [ -e "${_f}" ] || continue
+            cp "${_f}" "${dest}/" || copy_rc=1
+        done
+        for _f in "${R}"/mnt/logs/front/logs/intra-web/mid/2*/perf_*.tar*; do
+            [ -e "${_f}" ] || continue
+            cp "${_f}" "${dest}/" || copy_rc=1
+        done
+        if [ "${copy_rc}" -eq 0 ]; then
+            : > "${dest}/COMPLETE" || copy_rc=1
+        fi
+    fi
+    if [ "${copy_rc}" -eq 0 ]; then
+        echo "copied to ${dest}"
+    else
+        echo "ERROR: 結果のコピーに失敗しました (rc=${copy_rc}, dest=${dest:-${COPY_TO}})" >&2
+        [ "${rc}" -eq 0 ] && exit 2
+    fi
 fi
 exit "${rc}"

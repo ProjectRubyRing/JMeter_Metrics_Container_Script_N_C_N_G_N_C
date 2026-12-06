@@ -42,6 +42,8 @@ for a in "$@"; do echo "ARG[$a]"; done
 echo "JBOSS_LOG_DIR=${JBOSS_LOG_DIR:-<unset>}"
 echo "PREPEND_JAVA_OPTS=${PREPEND_JAVA_OPTS:-<unset>}"
 echo "JAVA_OPTS=${JAVA_OPTS:-<unset>}"
+echo "PM_FROM_ENTRYPOINT=${PM_FROM_ENTRYPOINT:-<unset>}"
+echo "PM_ENTRYPOINT_LOG_DIR=${PM_ENTRYPOINT_LOG_DIR:-<unset>}"
 SS
   chmod +x "$JH/bin/standalone.sh"
 }
@@ -188,6 +190,35 @@ SS
   check "cpu-check: 収集が無いときは 1" '[ $RC -eq 1 ]'
   OUT=$($SH "$PM" bogus 2>&1); RC=$?
   check "不明なコマンドは使い方を出して 2" '[ $RC -eq 2 ] && grep -q "usage:" <<<"$OUT"'
+
+  echo "  [13] B5: entrypoint からの出力先固定と内部変数の非リーク"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=true -- "$JH/bin/standalone.sh" -b 0.0.0.0
+  D=$(own_dir)
+  check "PM_FROM_ENTRYPOINT / PM_ENTRYPOINT_LOG_DIR が JBoss 環境へ漏れない" '[ "$(penv PM_FROM_ENTRYPOINT)" = "<unset>" ] && [ "$(penv PM_ENTRYPOINT_LOG_DIR)" = "<unset>" ] && [ -d "$D/perf" ]'
+  mkdir -p "$R/own" "$R/other"
+  ln -sfn "$R/other" "$MID/current"
+  RES_DIR=$(env -i PATH="$PATH" JBOSS_HOME="$JH" PM_FROM_ENTRYPOINT=1 PM_ENTRYPOINT_LOG_DIR="$R/own" $SH -c '. "$1"; pm_resolve_output_dir && printf "%s" "$PM_OUT"' sh "$PM")
+  check "PM_FROM_ENTRYPOINT=1 時は mid/current ではなく PM_ENTRYPOINT_LOG_DIR/perf を返す" '[ "$RES_DIR" = "$R/own/perf" ]'
+  RES_EMPTY=$(env -i PATH="$PATH" JBOSS_HOME="$JH" EFS_LOG_DIR="$EFS" PM_FROM_ENTRYPOINT=1 $SH -c '. "$1"; pm_resolve_output_dir; rc=$?; printf "OUT=%s\nRC=%s\n" "${PM_OUT:-}" "$rc"' sh "$PM" 2>/dev/null)
+  check "PM_FROM_ENTRYPOINT=1 かつ LOG_DIR 空では mid/current にフォールバックしない" 'grep -q "^RC=1$" <<<"$RES_EMPTY" && ! grep -q "$R/other" <<<"$RES_EMPTY"'
+  rm -rf "$R"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=true JBOSS_LOG_PIN=off -- "$JH/bin/standalone.sh" -b 0.0.0.0
+  D=$(own_dir)
+  check "JBOSS_LOG_PIN=off でも自タスクの LOG_OWN/perf に作成し内部変数を残さない" '[ $RC -eq 0 ] && [ -d "$D/perf" ] && [ "$(penv PM_FROM_ENTRYPOINT)" = "<unset>" ] && [ "$(penv PM_ENTRYPOINT_LOG_DIR)" = "<unset>" ]'
+  rm -rf "$R"
+
+  echo "  [14] I3: entrypoint.sh の mask_args (9 語幹・空白区切り・引用符・空値・-p 非マスク)"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=false -- "$JH/bin/standalone.sh" \
+    -Dpassword=s1 -Dpasswd=s2 -Dpassphrase=s3 -Dsecret=s4 -Dtoken=s5 \
+    -Dapikey=s6 -Dapi_key=s7 -Dapi-key=s8 -Dcredential=s9 \
+    --db-token s10 '-Dapp.secret="q val"' -Dempty.password= -p 8080
+  EXEC_LINE=$(grep 'preflight OK\. starting:' <<<"$OUT" || true)
+  check "9 語幹と --db-token と引用符付き秘匿値を **** で伏せ、-p 8080 と空値は保持" \
+    '[ -n "$EXEC_LINE" ] && ( for v in s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 "q val"; do grep -qF "$v" <<<"$EXEC_LINE" && exit 1; done; true ) && grep -qF -- "-Dpassword=****" <<<"$EXEC_LINE" && grep -qF -- "--db-token ****" <<<"$EXEC_LINE" && grep -qF -- "-Dempty.password=" <<<"$EXEC_LINE" && ! grep -qF -- "-Dempty.password=****" <<<"$EXEC_LINE" && grep -qF -- "-p 8080" <<<"$EXEC_LINE"'
+  rm -rf "$R"
 done
 
 echo

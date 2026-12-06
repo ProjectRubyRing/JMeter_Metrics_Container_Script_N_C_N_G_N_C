@@ -331,6 +331,8 @@ EOF
   check "メタデータもクォータも無い → 判定不可" '[ "$(J -v tcpu= -v ccpu= -v napp= -v q= -v apc=-1 -v eff=4 | cut -f1)" = 判定不可 ]'
   check "クォータ 1.5 → 推奨 2" '[ "$(J -v q=1.50 -v apc=-1 -v eff=2 | cut -f1,2)" = "不要	2" ]'
   check "CPU 1 と判定され SerialGC が自動選択 → 説明を足す" '$AWK -v tcpu=1 -v napp=1 -v apc=-1 -v eff=1 -v gc=Serial -v gco={ergonomic} "$PM_JUDGE_AWK" | grep -q SerialGC'
+  check "R9: share_source (第 4 列) が container / task-split / cgroup-quota / 空欄 を返す" \
+    '[ "$($AWK -v tcpu=1 -v ccpu=512 -v napp=2 -v q= -v apc=-1 -v eff=4 "$PM_JUDGE_AWK" | cut -f4)" = "container" ] && [ "$($AWK -v tcpu=2 -v ccpu=2 -v napp=2 -v q= -v apc=-1 -v eff=4 "$PM_JUDGE_AWK" | cut -f4)" = "task-split" ] && [ "$($AWK -v tcpu= -v ccpu= -v napp= -v q=1.50 -v apc=-1 -v eff=2 "$PM_JUDGE_AWK" | cut -f4)" = "cgroup-quota" ] && [ "$($AWK -v tcpu= -v ccpu= -v napp= -v q= -v apc=-1 -v eff=4 "$PM_JUDGE_AWK" | cut -f4)" = "" ]'
 
   echo "  [6] ③ top -b / top -H / ps (procps-ng 3.3.17) → CSV"
   printf '%s\n' "$PM_TOP_SUM_H" > "$T/sum.csv"; printf '%s\n' "$PM_TOP_PROC_H" > "$T/proc.csv"; printf '%s\n' "$PM_TOP_TH_H" > "$T/th.csv"; printf '%s\n' "$PM_PS_H" > "$T/ps.csv"
@@ -445,8 +447,185 @@ EOF
   check "pack: 状態ファイルが無くても PERF_OUTPUT_DIR でアーカイブ作成できる" '[ -f "$pack_out" ]'
   check "pack: 作業ディレクトリ .work (FIFO を含む) を tar に入れず、CSV は入れる" 'tar -tf "$pack_out" > "$T/pack.list" && ! grep -q "\.work" "$T/pack.list" && grep -qx "perf/cpu_env.csv" "$T/pack.list"'
 
+  echo "  [9] B7 / I2 / I3 / P3 / A8 / I5 の回帰試験"
+  # I3: AWK / sed / pm_mask_args / pm_jcmd_run_masked の 9 語幹・引用符・空白区切り・空値・-p 非マスク
+  printf '  2     0 root     S        1  10  20  0.0  0.0     5 00:00:00 java -Dpassword=v1 -Dpasswd=v2 -Dpassphrase=v3 -Dsecret=v4 -Dtoken=v5 -Dapikey=v6 -Dapi_key=v7 -Dapi-key=v8 -Dcredential=v9 --db-password v10 -Dapp.token="q tok" -Dempty.password= -Dempty2.secret="" -p 8080\n' > "$T/ps_i3.txt"
+  $AWK -v ts=t -v epoch=1 "${pm_role_awk}${PM_PS_AWK}" "$T/ps_i3.txt" > "$T/ps_i3.csv"
+  check "I3: AWK mask が 9 語幹・--db-password・引用符を伏せ、空値と -p 8080 を保持" \
+    '( for v in v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 "q tok"; do grep -qF "$v" "$T/ps_i3.csv" && exit 1; done; true ) && grep -qF -- "--db-password ********" "$T/ps_i3.csv" && grep -qF -- "-Dempty.password= " "$T/ps_i3.csv" && ! grep -qF -- "-Dempty.password=********" "$T/ps_i3.csv" && grep -qF -- "-p 8080" "$T/ps_i3.csv"'
+  ma_out="$(pm_mask_args java '-Dsecret=has space,comma' --api-key k99 '-Dpassword=' -p 8080)"
+  check "I3: pm_mask_args が空白/カンマ入り秘匿値・--api-key を伏せ、空値と -p を保持" \
+    '! grep -qF "has space" <<<"$ma_out" && ! grep -qF "comma" <<<"$ma_out" && ! grep -qF "k99" <<<"$ma_out" && grep -qF -- "-Dsecret=********" <<<"$ma_out" && grep -qF -- "--api-key ********" <<<"$ma_out" && grep -qF -- "-Dpassword=" <<<"$ma_out" && ! grep -qF -- "-Dpassword=********" <<<"$ma_out" && grep -qF -- "-p 8080" <<<"$ma_out"'
+  mkdir -p "$T/jm"
+  ( PM_W="$T/jm"; PM_JPID=123; pm_tool_exec() { shift; printf '%s\n' "$@"; }
+    pm_jcmd_run_masked "$T/jcmd_masked.txt" '-Djavax.net.ssl.trustStorePassword=mysec --token rawtok -p 9990' )
+  ( PM_W="$T/jm"; PM_JPID=123; pm_tool_exec() { shift; printf '%s\n' "$@"; }; sed() { return 1; }
+    pm_jcmd_run_masked "$T/jcmd_bad.txt" '-Dpassword=leak' ) && jcmd_bad_rc=0 || jcmd_bad_rc=$?
+  check "I3: pm_jcmd_run_masked が生値を書かずにマスク済みファイルだけ残し、sed 失敗時は出力を破棄" \
+    '[ -f "$T/jcmd_masked.txt" ] && ! grep -qF "mysec" "$T/jcmd_masked.txt" && ! grep -qF "rawtok" "$T/jcmd_masked.txt" && grep -qF "trustStorePassword=********" "$T/jcmd_masked.txt" && grep -qF -- "--token ********" "$T/jcmd_masked.txt" && grep -qF -- "-p 9990" "$T/jcmd_masked.txt" && [ "$jcmd_bad_rc" -ne 0 ] && [ ! -e "$T/jcmd_bad.txt" ]'
+
+  # A8: PM_PROC_AWK は同一 PID でも starttime が変われば別プロセスとみなして CPU を空欄にする
+  mkdir -p "$T/a8"
+  (
+    JP=$$
+    PATH="$(dirname "$(command -v ${AWK%% *})"):$PATH"; pm_hz_page
+    for f in os_jboss_threads:$PM_JBOSS_TH_H cpu_sched:$PM_SCHED_H; do printf '%s\n' "${f#*:}" > "$T/a8/${f%%:*}.csv"; done
+    { echo "stat /proc/stat"; echo "loadavg /proc/loadavg"
+      echo "pstat /proc/$JP/stat"; echo "pstatus /proc/$JP/status"
+      for t in /proc/$JP/task/[0-9]*; do echo "tstat $t/stat"; echo "tstatus $t/status"; done; } > "$T/a8/list"
+    $AWK -v ts=a1 -v epoch=1 -v nowms=1000 -v hz="$PM_HZ" -v cpus=4 -v jpid="$JP" -v thf="$T/a8/os_jboss_threads.csv" -v procf=/dev/null \
+        -v schedf="$T/a8/cpu_sched.csv" -v newstate="$T/a8/prev" "$PM_PROC_AWK" "$T/a8/list"
+    sed -e "s/^pt $JP \([0-9][0-9]*\).*/pt $JP \1 999999999/" "$T/a8/prev" > "$T/a8/prev.mod"
+    mv -f "$T/a8/prev.mod" "$T/a8/prev"
+    { echo "prev $T/a8/prev"; cat "$T/a8/list"; } > "$T/a8/list2"
+    $AWK -v ts=a2 -v epoch=2 -v nowms=2000 -v hz="$PM_HZ" -v cpus=4 -v jpid="$JP" -v thf="$T/a8/os_jboss_threads.csv" -v procf=/dev/null \
+        -v schedf="$T/a8/cpu_sched.csv" -v newstate="$T/a8/new" "$PM_PROC_AWK" "$T/a8/list2"
+  )
+  check "A8: 同一 PID でも starttime が異なれば jboss/gc/jit/app CPU を空欄にする" \
+    '[ "$(col "$T/a8/cpu_sched.csv" 2 jboss_cpu_cores)|$(col "$T/a8/cpu_sched.csv" 2 gc_cpu_cores)|$(col "$T/a8/cpu_sched.csv" 2 app_cpu_cores)" = "||" ]'
+
+  # P3: pcmd.cache ヒットで tr 呼び出しを抑止し、キャッシュにはマスク済みのみ保存・非キャッシュ出力と完全一致・PID 再利用時は行をスキップ
+  mkdir -p "$T/p3/bin" "$T/p3/w"
+  REAL_TR="$(command -v tr)"
+  printf '#!/bin/sh\necho 1 >> "%s/tr.cnt"\nexec "%s" "$@"\n' "$T/p3" "$REAL_TR" > "$T/p3/bin/tr"
+  chmod +x "$T/p3/bin/tr"
+  sh -c 'sleep 30' sh -Dpassword=cachedsecret &
+  P3PID=$!
+  printf 'MemTotal: 1000000 kB\n' > "$T/p3/meminfo"
+  printf 'cpu 100 0 50 1000 0 0 0 0\n' > "$T/p3/stat1"
+  printf 'cpu 150 0 70 1100 0 0 0 0\n' > "$T/p3/stat2"
+  printf '0.1 0.1 0.1 1/1 %s\n' "$P3PID" > "$T/p3/load"
+  { echo "stat $T/p3/stat1"; echo "loadavg $T/p3/load"; echo "meminfo $T/p3/meminfo"
+    echo "pstat /proc/$P3PID/stat"; echo "pstatm /proc/$P3PID/statm"; echo "pstatus /proc/$P3PID/status"; echo "pcmd /proc/$P3PID/cmdline"; } > "$T/p3/l1"
+  { echo "pcache $T/p3/w/pcmd.cache"; echo "prev $T/p3/prev"; echo "stat $T/p3/stat2"; echo "loadavg $T/p3/load"; echo "meminfo $T/p3/meminfo"
+    echo "pstat /proc/$P3PID/stat"; echo "pstatm /proc/$P3PID/statm"; echo "pstatus /proc/$P3PID/status"; echo "pcmd /proc/$P3PID/cmdline"; } > "$T/p3/l2"
+  { echo "prev $T/p3/prev"; echo "stat $T/p3/stat2"; echo "loadavg $T/p3/load"; echo "meminfo $T/p3/meminfo"
+    echo "pstat /proc/$P3PID/stat"; echo "pstatm /proc/$P3PID/statm"; echo "pstatus /proc/$P3PID/status"; echo "pcmd /proc/$P3PID/cmdline"; } > "$T/p3/l2_nocache"
+  printf '%s\n' "$PM_TOP_SUM_H" > "$T/p3/sum.csv"; printf '%s\n' "$PM_TOP_PROC_H" > "$T/p3/proc.csv"; printf '%s\n' "$PM_TOP_PROC_H" > "$T/p3/proc_nocache.csv"
+  PATH="$T/p3/bin:$PATH" $AWK -v mode=top -v ts=t1 -v epoch=100 -v nowms=100000 -v hz=100 -v pagekb=4 -v topn=0 -v sumf="$T/p3/sum.csv" -v procf="$T/p3/proc.csv" -v thf=/dev/null -v newstate="$T/p3/prev" -v cacheout="$T/p3/w/pcmd.cache" -v cachettl=60 "${pm_role_awk}${PM_PROCTOP_AWK}" "$T/p3/l1"
+  tr1="$(wc -l < "$T/p3/tr.cnt" 2>/dev/null || echo 0)"
+  PATH="$T/p3/bin:$PATH" $AWK -v mode=top -v ts=t2 -v epoch=105 -v nowms=105000 -v hz=100 -v pagekb=4 -v topn=0 -v sumf="$T/p3/sum.csv" -v procf="$T/p3/proc.csv" -v thf=/dev/null -v newstate="$T/p3/prev2" -v cacheout="$T/p3/w/pcmd.cache.2" -v cachettl=60 "${pm_role_awk}${PM_PROCTOP_AWK}" "$T/p3/l2"
+  tr2="$(wc -l < "$T/p3/tr.cnt" 2>/dev/null || echo 0)"
+  $AWK -v mode=top -v ts=t2 -v epoch=105 -v nowms=105000 -v hz=100 -v pagekb=4 -v topn=0 -v sumf=/dev/null -v procf="$T/p3/proc_nocache.csv" -v thf=/dev/null -v newstate="" "${pm_role_awk}${PM_PROCTOP_AWK}" "$T/p3/l2_nocache"
+  check "P3: pcmd.cache ヒットで 2 回目の tr 呼び出しが 0 増、生パスワードは書かず非キャッシュ出力と一致" \
+    '[ "$tr1" -eq 1 ] && [ "$tr2" -eq 1 ] && [ -s "$T/p3/w/pcmd.cache" ] && ! grep -qF "cachedsecret" "$T/p3/w/pcmd.cache" && grep -qF "password=********" "$T/p3/w/pcmd.cache" && [ "$(rows "$T/p3/proc.csv")" = 1 ] && cmp -s "$T/p3/proc.csv" "$T/p3/proc_nocache.csv"'
+  # PID 再利用 (同一 PID で前回 starttime が異なる -> 区間差分行をスキップして CPU% をスパイクさせない)
+  sed -e "s/^p $P3PID .*/p $P3PID 0 999999999/" "$T/p3/prev" > "$T/p3/prev.reuse"
+  mv -f "$T/p3/prev.reuse" "$T/p3/prev"
+  printf '%s\n' "$PM_TOP_PROC_H" > "$T/p3/proc_reuse.csv"
+  $AWK -v mode=top -v ts=t3 -v epoch=110 -v nowms=110000 -v hz=100 -v pagekb=4 -v topn=0 -v sumf=/dev/null -v procf="$T/p3/proc_reuse.csv" -v thf=/dev/null -v newstate="$T/p3/prev3" "${pm_role_awk}${PM_PROCTOP_AWK}" "$T/p3/l2"
+  kill "$P3PID" 2>/dev/null; wait "$P3PID" 2>/dev/null || true
+  check "P3: proctop.prev の starttime 不一致 (PID 再利用) で CPU% 差分行をスキップ" \
+    '[ "$(rows "$T/p3/proc_reuse.csv")" = 0 ]'
+
+  # B7: pm_pack の同秒一意ファイル名・.perf-metrics.work 除外・壊れた .jfr の rc=4 と stderr/stdout 分離
+  mkdir -p "$T/b7/perf/jfr"
+  printf 'a,b\n1,2\n' > "$T/b7/perf/cpu_env.csv"
+  printf '/tmp/dummy\n' > "$T/b7/perf/.perf-metrics.work"
+  p1="$(PERF_WORK_DIR="$T/no" PERF_OUTPUT_DIR="$T/b7/perf" sh -c '. "$1"; pm_pack no-jfr-csv' sh "$PM")"
+  p2="$(PERF_WORK_DIR="$T/no" PERF_OUTPUT_DIR="$T/b7/perf" sh -c '. "$1"; pm_pack no-jfr-csv' sh "$PM")"
+  check "B7: 連続 pm_pack で衝突しない一意名・.perf-metrics.work を除外" \
+    '[ -f "$p1" ] && [ -f "$p2" ] && [ "$p1" != "$p2" ] && ! tar -tf "$p1" | grep -q "\.perf-metrics\.work"'
+  printf 'NOT_A_JFR' > "$T/b7/perf/jfr/broken.jfr"
+  p_fail="$(PERF_WORK_DIR="$T/no" PERF_OUTPUT_DIR="$T/b7/perf" sh -c '. "$1"; pm_jfr_csv() { echo "jfr err"; return 3; }; pm_pack' sh "$PM" 2>"$T/b7/err1")"; rc_f=$?
+  check "B7: JFR 変換失敗 (既存 CSV なし) は rc=4・stdout はパスのみ・stderr に jfr-csv-status=failed" \
+    '[ "$rc_f" -eq 4 ] && [ -f "$p_fail" ] && [ "$(printf "%s\n" "$p_fail" | wc -l)" = 1 ] && grep -q "WARN: jfr-csv-status=failed" "$T/b7/err1"'
+  printf 'epoch_ms,gc_id\n1000,1\n' > "$T/b7/perf/jfr_gc.csv"
+  p_kept="$(PERF_WORK_DIR="$T/no" PERF_OUTPUT_DIR="$T/b7/perf" sh -c '. "$1"; pm_jfr_csv() { echo "jfr err"; return 3; }; pm_pack' sh "$PM" 2>"$T/b7/err2")"; rc_k=$?
+  check "B7: JFR 変換失敗 (既存 CSV あり) は rc=4・stderr に jfr-csv-status=kept-previous" \
+    '[ "$rc_k" -eq 4 ] && [ -f "$p_kept" ] && grep -q "WARN: jfr-csv-status=kept-previous" "$T/b7/err2"'
+
+  # I2: 空白入り PERF_WORK_DIR・.perf-metrics.work 再発見・重複コレクタ除去・再利用 PID 非 kill
+  mkdir -p "$T/i2/work with space" "$T/i2/out"
+  sleep 30 &
+  SLPID=$!
+  printf "PM_OUT='%s'\nPM_W='%s'\nPM_LOG_FILE='%s'\nPM_JFR_DIR='%s'\nPM_START_TS='t'\n" \
+    "$T/i2/out" "$T/i2/work with space" "$T/i2/out/collector.log" "$T/i2/out/jfr" > "$T/i2/work with space/perf-metrics.state"
+  printf '%s\n' "$T/i2/work with space" > "$T/i2/out/.perf-metrics.work"
+  printf '%s\n' "$SLPID" > "$T/i2/work with space/cli.pid"
+  printf '999999999\n' > "$T/i2/work with space/cli.start"
+  st_i2="$(PERF_WORK_DIR="$T/none" PERF_OUTPUT_DIR="$T/i2/out" sh -c '. "$1"; pm_status' sh "$PM" 2>&1 || true)"
+  sp_i2="$(PERF_WORK_DIR="$T/none" PERF_OUTPUT_DIR="$T/i2/out" sh -c '. "$1"; pm_stop' sh "$PM" 2>&1)"
+  alive_after=0; kill -0 "$SLPID" 2>/dev/null && alive_after=1
+  kill "$SLPID" 2>/dev/null; wait "$SLPID" 2>/dev/null || true
+  check "I2: 空白入り作業領域を .perf-metrics.work から再発見し、再利用 PID を status 報告・stop で kill しない" \
+    '[ "$alive_after" -eq 1 ] && grep -q "再利用" <<<"$st_i2" && grep -q "スキップしました: cli" <<<"$sp_i2" && [ ! -e "$T/i2/work with space/cli.pid" ]'
+  # 重複 PERF_COLLECTORS と再 start 時の稼働中コレクタ維持
+  mkdir -p "$T/i2r/w" "$T/i2r/out"
+  sleep 30 &
+  KEEPPID=$!
+  KEEPST="$(pm_proc_start "$KEEPPID")"
+  printf "PM_OUT='%s'\nPM_W='%s'\nPM_LOG_FILE='%s'\nPM_JFR_DIR='%s'\nPM_START_TS='t'\n" \
+    "$T/i2r/out" "$T/i2r/w" "$T/i2r/out/collector.log" "$T/i2r/out/jfr" > "$T/i2r/w/perf-metrics.state"
+  printf '%s\n' "$KEEPPID" > "$T/i2r/w/proc.pid"
+  printf '%s\n' "$KEEPST" > "$T/i2r/w/proc.start"
+  ( PERF_METRICS_ENABLED=true PERF_WORK_DIR="$T/i2r/w" PERF_OUTPUT_DIR="$T/i2r/out" PERF_COLLECTORS="proc,proc" PERF_JFR=false \
+      sh -c '. "$1"; pm_loop_proc() { sleep 30; }; perf_metrics_start' sh "$PM" >/dev/null 2>&1 )
+  after_pid="$(cat "$T/i2r/w/proc.pid" 2>/dev/null || true)"
+  kill "$KEEPPID" 2>/dev/null; wait "$KEEPPID" 2>/dev/null || true
+  check "I2: 重複 PERF_COLLECTORS でも再 start 時に稼働中の一致 PID を維持する" '[ "$after_pid" = "$KEEPPID" ]'
+
+  # I5: rootfs_it_inner.sh の col_max / col_max_gt / col_max_ge / csv_cpu_env_result を各 $AWK で検証
+  python3 - "$REPO/test/e2e/rootfs_it_inner.sh" "$T/i5_fn.sh" <<'PY'
+import sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+start = next(i for i, l in enumerate(lines) if l.startswith("    col_max() {"))
+end = next(i for i in range(start, len(lines)) if lines[i].startswith("    col_max_gt \"${OUT}/"))
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(l[4:] for l in lines[start:end]) + "\n")
+PY
+  cat > "$T/i5.csv" <<'EOF'
+name,val,empty_num
+"a,1","1.25","-"
+"b,""2""","12.50","n/a"
+"c",3.5,
+EOF
+  cat > "$T/i5_env.csv" <<'EOF'
+timestamp,epoch,pid,category,key,value,note
+t,1,10,ecs,info,"ok","judgement,result,要"
+t,1,10,judgement,result,"不要","memo"
+EOF
+  i5_ok=0
+  (
+    awk() { $AWK "$@"; }
+    # shellcheck disable=SC1090
+    . "$T/i5_fn.sh"
+    [ "$(col_max "$T/i5.csv" val)" = "12.50" ] || exit 1
+    col_max_gt "$T/i5.csv" val 12.4 || exit 1
+    ! col_max_gt "$T/i5.csv" val 12.5 || exit 1
+    col_max_ge "$T/i5.csv" val 12.5 || exit 1
+    ! col_max "$T/i5.csv" no_such_col >/dev/null || exit 1
+    ! col_max "$T/i5.csv" empty_num >/dev/null || exit 1
+    [ "$(csv_cpu_env_result "$T/i5_env.csv")" = "不要" ] || exit 1
+  ) && i5_ok=1
+  check "I5: rootfs_it_inner.sh の quote 対応 col_max / 欠損列 / 非数値 / csv_cpu_env_result" '[ "$i5_ok" -eq 1 ]'
+
   rm -rf "$T"
 done
+
+echo "################ I4: run_rootfs_it.sh の非破壊コピーと終了コード"
+T4=$(mktemp -d /tmp/pmi4.XXXXXX)
+mkdir -p "$T4/bin" "$T4/r/usr/bin" "$T4/r/opt/jboss-eap/bin" "$T4/r/opt/jboss-eap-standalone-pristine" "$T4/r/mnt/logs/task1/perf" "$T4/copy"
+printf '#!/bin/sh\nexit 0\n' > "$T4/r/usr/bin/bash"
+printf '#!/bin/sh\nexit 0\n' > "$T4/r/opt/jboss-eap/bin/standalone.sh"
+chmod +x "$T4/r/usr/bin/bash" "$T4/r/opt/jboss-eap/bin/standalone.sh"
+printf 'keep-me\n' > "$T4/copy/existing.txt"
+printf 'a\n1\n' > "$T4/r/mnt/logs/task1/perf/cpu_env.csv"
+cat > "$T4/bin/unshare" <<'EOF'
+#!/bin/sh
+printf 'OUT=%s\n' "${FAKE_OUT:-/mnt/logs/task1/perf}"
+exit "${FAKE_RC:-0}"
+EOF
+chmod +x "$T4/bin/unshare"
+PATH="$T4/bin:$PATH" ROOTFS="$T4/r" FAKE_OUT="/mnt/logs/task1/perf" FAKE_RC=0 bash "$REPO/test/e2e/run_rootfs_it.sh" 1 1 512 "$T4/copy" >/dev/null 2>&1; r4_ok=$?
+sub_ok="$(find "$T4/copy" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+check "I4: 既存ファイルを消さずにサブディレクトリへコピーし COMPLETE を書く (rc=0)" \
+  '[ "$r4_ok" -eq 0 ] && [ "$(cat "$T4/copy/existing.txt")" = "keep-me" ] && [ -n "$sub_ok" ] && [ -f "$sub_ok/COMPLETE" ] && [ -f "$sub_ok/perf/cpu_env.csv" ]'
+PATH="$T4/bin:$PATH" ROOTFS="$T4/r" FAKE_OUT="/mnt/logs/missing" FAKE_RC=0 bash "$REPO/test/e2e/run_rootfs_it.sh" 1 1 512 "$T4/copy" >/dev/null 2>&1; r4_cpfail=$?
+check "I4: 試験成功・コピー失敗時は rc=2 かつ COMPLETE なし" \
+  '[ "$r4_cpfail" -eq 2 ] && [ "$(find "$T4/copy" -name COMPLETE | wc -l)" = 1 ]'
+PATH="$T4/bin:$PATH" ROOTFS="$T4/r" FAKE_OUT="/mnt/logs/missing" FAKE_RC=7 bash "$REPO/test/e2e/run_rootfs_it.sh" 1 1 512 "$T4/copy" >/dev/null 2>&1; r4_both=$?
+check "I4: 試験失敗・コピー失敗時は元の試験終了コード (7) を優先" '[ "$r4_both" -eq 7 ]'
+rm -rf "$T4"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
