@@ -1024,6 +1024,173 @@ class ReportOverview(unittest.TestCase):
         self.assertEqual(1, len(list(out.rglob("perf_report_*.xlsx"))))
         self.assertEqual(before, after)
 
+    def test_cpu_charts_task_edge_cases_and_summary(self):
+        """New CPU charts cover ungraphed task-level CPU metrics, conditional PSI/throttling,
+        hot-method ranking, CPU judgement bars, and all 10 summary CPU metrics + composite bars."""
+        import re
+        cns = {
+            "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
+            "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+        }
+
+        def parse_charts(xlsx_path):
+            out_charts = []
+            with ZipFile(xlsx_path) as zf:
+                names = sorted(
+                    [n for n in zf.namelist() if re.fullmatch(r"xl/charts/chart\d+\.xml", n)],
+                    key=lambda x: int(re.search(r"\d+", x).group()),
+                )
+                for n in names:
+                    root = ET.fromstring(zf.read(n))
+                    title = "".join(t.text or "" for t in root.findall("./c:chart/c:title//a:t", cns))
+                    bdir_el = root.find(".//c:barDir", cns)
+                    series = [
+                        "".join(t.text or "" for t in s.findall("./c:tx//c:v", cns))
+                        for s in root.findall(".//c:ser", cns)
+                    ]
+                    out_charts.append((title, bdir_el.attrib["val"] if bdir_el is not None else "scatter", series, root))
+            return out_charts
+
+        # 1. Full fixture: verify new CPU charts, horizontal bar axis rules, blank startup jcr, and item guide.
+        fixture = SCRIPT.parents[1] / "test/fixtures/perf_sample"
+        full_out = self.out.parent / "cpu_charts_full"
+        stdout = run_report("-InputPath", fixture, "-OutputPath", full_out, "-UseRecordedTime")
+        self.assertNotIn("説明の無い項目", stdout)
+        full_book = next(full_out.rglob("perf_report_*.xlsx"))
+        full_sheets = read_sheets(full_book)
+        self.assertEqual(29, len(full_sheets))
+        by_title = {t: (k, s, r) for t, k, s, r in parse_charts(full_book)}
+        for expected_title in (
+            "ロードアベレージ・CPU 数（JVM）",
+            "JVM の CPU（%、全 CPU）",
+            "CPU を使ったメソッド上位（割合 %、記録全体）",
+            "ロードアベレージ・実行中のタスク",
+            "CPU の内訳（%、全 CPU）",
+            "上位スレッドの CPU（%、1 コア = 100）",
+            "JBoss の CPU（コア、補助用途別）",
+            "JBoss の CPU 使用率（%、対取り分）",
+            "VM の CPU 内訳（%、全 CPU）",
+            "CPU の nice・割り込み（%、全 CPU）",
+            "実行可能なスレッドと CPU 数",
+            "ロードアベレージ（1 分、CPU スケジューリング）",
+            "コンテキストスイッチ（毎秒、CPU スケジューリング）",
+            "CPU 数の比較（取り分・推奨値・JVM・OS）",
+            "CPU 使用量の実測サマリー（コア）",
+        ):
+            self.assertIn(expected_title, by_title, expected_title)
+        self.assertIn("JVM 合計", by_title["JVM の CPU（%、全 CPU）"][1])
+        self.assertIn("15 分", by_title["ロードアベレージ・実行中のタスク"][1])
+        self.assertIn("id", by_title["CPU の内訳（%、全 CPU）"][1])
+        self.assertIn("I/O 待ち（全体）", by_title["実行可能なスレッドと CPU 数"][1])
+        self.assertEqual(["最大", "95% 値", "平均", "最小"], by_title["CPU 使用量の実測サマリー（コア）"][1])
+        # Horizontal bar chart axis crossing must anchor bars at 0 on the left with #1 at top.
+        hot_kind, _, hot_root = by_title["CPU を使ったメソッド上位（割合 %、記録全体）"]
+        self.assertEqual("bar", hot_kind)
+        self.assertEqual("maxMin", hot_root.find(".//c:catAx/c:scaling/c:orientation", cns).attrib["val"])
+        self.assertEqual("autoZero", hot_root.find(".//c:catAx/c:crosses", cns).attrib["val"])
+        self.assertEqual("ctr", hot_root.find(".//c:catAx/c:lblAlgn", cns).attrib["val"])
+        self.assertEqual("max", hot_root.find(".//c:valAx/c:crosses", cns).attrib["val"])
+        # Row 7 of cpu_sched has blank jboss_cpu_cores (startup interval) -> derived jcr must stay blank.
+        cpu_sh = full_sheets["③CPUスケジューリング"]
+        jcr_col = next(re.fullmatch(r"([A-Z]+)6", k)[1] for k, v in cpu_sh.items()
+                       if re.fullmatch(r"[A-Z]+6", k) and v == "jboss_cpu_cores÷取り分×100")
+        self.assertEqual("", cpu_sh.get(jcr_col + "7", ""))
+        self.assertAlmostEqual(148.0, float(cpu_sh[jcr_col + "8"]), places=1)
+        self.assertAlmostEqual(292.2, float(cpu_sh[jcr_col + "9"]), places=1)
+        # Item guide has zero missing explanations.
+        guide_sheets = read_sheets(next(full_out.rglob("perf_item_guide_*.xlsx")))
+        guide_all = "\n".join(v for sh in guide_sheets.values() for v in sh.values())
+        self.assertNotIn("この項目の説明はまだありません", guide_all)
+
+        # 2. Conditional CPU charts + negative load guard + samples-only hot methods + non-overlapping top_threads.
+        t0 = 1792800000
+        edge_root = self.out.parent / "cpu_charts_edge"
+        edge_perf = edge_root / "front/logs/intra-web/mid/edge1/perf"
+        edge_perf.mkdir(parents=True)
+        write_csv(edge_perf / "cli_jvm.csv", "epoch,available_processors,system_load_average", [
+            (t0, 2, -1.0), (t0 + 10, 2, -1.0),
+        ])
+        write_csv(edge_perf / "jfr_stats.csv", "epoch,jvm_user_pct,jvm_system_pct,throttled_slices,throttled_ms", [
+            (t0, 10.0, 2.0, 0, 0.0), (t0 + 10, 20.0, 4.0, 3, 45.0),
+        ])
+        write_csv(edge_perf / "jfr_hot_methods.csv", "rank,method,samples", [
+            (1, "com.example.App.work", 40), (2, "com.example.App.parse", 12),
+        ])
+        write_csv(edge_perf / "cpu_sched.csv",
+                  "epoch,cpus,jboss_cpu_cores,psi_some_avg10,psi_full_avg10,psi_some_ms,cfs_periods,cfs_throttled,cfs_throttled_ms", [
+            (t0, 2, 0.8, 12.5, 2.5, 120.0, 100, 4, 50.0),
+            (t0 + 10, 2, 1.1, 18.0, 4.0, 210.0, 100, 8, 95.0),
+        ])
+        write_csv(edge_perf / "os_top_summary.csv", "epoch,cpu_us,cpu_sy,cpu_id", [
+            (t0, 30.0, 5.0, 65.0), (t0 + 10, 40.0, 6.0, 54.0),
+        ])
+        # Non-overlapping epoch in os_top_threads -> must not inject all-blank t1/tsum columns.
+        write_csv(edge_perf / "os_top_threads.csv", "epoch,rank,tid,thread,cpu_pct", [
+            (t0 + 5, 1, 101, "worker-1", 55.0),
+        ])
+        edge_out = self.out.parent / "cpu_charts_edge_out"
+        edge_stdout = run_report("-InputPath", edge_root, "-OutputPath", edge_out, "-UseRecordedTime",
+                                 "-From", "2026-10-24 00:00:00", "-To", "2026-10-24 00:01:00")
+        self.assertNotIn("説明の無い項目", edge_stdout)
+        edge_book = next(edge_out.rglob("perf_report_*.xlsx"))
+        edge_charts = {t: (k, s, r) for t, k, s, r in parse_charts(edge_book)}
+        self.assertEqual(["CPU 数（JVM）"], edge_charts["ロードアベレージ・CPU 数（JVM）"][1])
+        self.assertIn("CPU スロットリング（JFR、区間）", edge_charts)
+        self.assertIn("CPU を使ったメソッド上位（サンプル数、記録全体）", edge_charts)
+        self.assertIn("PSI full avg10 (%)", edge_charts["CPU の待ち（PSI）・スロットリング"][1])
+        self.assertIn("CPU の待ち時間（PSI、区間 ms）", edge_charts)
+        self.assertIn("CPU スロットリング周期（区間）", edge_charts)
+        self.assertNotIn("上位スレッドの CPU（%、1 コア = 100）", edge_charts)
+        edge_sheets = read_sheets(edge_book)
+        self.assertNotIn("os_top_threads max(cpu_pct)", edge_sheets["③top概要"].values())
+        chart_sheet_txt = "\n".join(edge_sheets["グラフ"].values())
+        self.assertIn("-From / -To の期間指定は反映されません", chart_sheet_txt)
+
+        # 3. Comparison summary: all populated CPU metrics graphed for both service and task + composite CPU charts.
+        cmp_root = self.out.parent / "cpu_charts_cmp"
+        for svc, tid, core, gc_c, psi_v, st_v in (
+            ("intra-web", "t1", 0.6, 0.1, 5.0, 1.0),
+            ("intra-web", "t2", 1.2, 0.2, 12.0, 2.0),
+            ("sf-api", "t3", 0.4, 0.05, 3.0, 0.5),
+        ):
+            pd = cmp_root / f"front/logs/{svc}/mid/{tid}/perf"
+            pd.mkdir(parents=True)
+            write_csv(pd / "perf_meta.csv", "category,key,value", [
+                ("ecs", "container.Limits.CPU", "1024"),
+            ])
+            write_csv(pd / "cli_undertow.csv", "epoch,server,listener_type,listener,request-count,error-count", [
+                (t0, "default-server", "http", "default", 0, 0),
+                (t0 + 10, "default-server", "http", "default", 200, 0),
+            ])
+            write_csv(pd / "cpu_sched.csv",
+                      "epoch,cpus,jboss_cpu_cores,gc_cpu_cores,psi_some_avg10,cpu_steal_pct", [
+                (t0, 2, core, gc_c, psi_v, st_v),
+                (t0 + 10, 2, core * 1.1, gc_c, psi_v, st_v),
+            ])
+        cmp_out = self.out.parent / "cpu_charts_cmp_out"
+        run_report("-InputPath", cmp_root, "-OutputPath", cmp_out, "-UseRecordedTime", "-NoItemGuide")
+        sum_book = next(cmp_out.rglob("perf_summary_*.xlsx"))
+        sum_charts = parse_charts(sum_book)
+        self.assertTrue(all(k == "col" for _, k, _, _ in sum_charts))
+        title_counts = {}
+        for t, _, _, _ in sum_charts:
+            title_counts[t] = title_counts.get(t, 0) + 1
+        self.assertEqual(1, title_counts.get("CPU 比較（中央値：使用量 95% 値・取り分・推奨コア数）", 0))
+        self.assertEqual(1, title_counts.get("CPU 比較（使用量 95% 値・取り分・推奨コア数）", 0))
+        for metric_label in (
+            "JBoss の CPU 使用量（平均）",
+            "JBoss の CPU 使用量（95% 値）",
+            "JBoss の CPU 使用量（最大）",
+            "CPU の取り分",
+            "CPU 使用率（負荷中の 95% 値 ÷ 取り分）",
+            "うち GC の CPU（平均）",
+            "1 リクエストあたりの CPU",
+            "CPU の待ち（PSI some avg10、95% 値）",
+            "CPU の steal（95% 値）",
+            "推奨コア数",
+        ):
+            self.assertEqual(2, title_counts.get(metric_label, 0), metric_label)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

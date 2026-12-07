@@ -2655,6 +2655,37 @@ function Sec-Xml($sec, [double[]]$widths, [ref]$r, [System.Collections.Generic.L
     $r.Value = $row + 1
     return $sb.ToString()
 }
+function Get-SectionLayout($secs, [double[]]$widths, [bool]$hasSub, [bool]$hasNote) {
+    $nc = $widths.Length
+    foreach ($sec in $secs) { if ($null -ne $sec) { $nc = [Math]::Max($nc, $sec.Head.Count) } }
+    $r = 2
+    if ($hasSub) { $r++ }
+    if ($hasNote) { $r++ }
+    $r++
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($sec in $secs) {
+        if ($null -eq $sec) { continue }
+        if ($sec.Title -ne '') { $r++ }
+        if ($sec.Note -ne '') { $r++ }
+        $colOf = @{}
+        if ($null -ne $sec.Head -and $sec.Head.Count -gt 0) {
+            $pos = 1
+            for ($i = 0; $i -lt $sec.Head.Count -and $pos -le $nc; $i++) {
+                $sp = Sec-Span $sec.Fmt[$i] $pos $nc
+                $hKey = [string]$sec.Head[$i]
+                if ($hKey -ne '' -and -not $colOf.ContainsKey($hKey)) { $colOf[$hKey] = $pos }
+                $pos += $sp[1] + 1
+            }
+            $r++
+        }
+        $r1 = $r
+        $r += $sec.Rows.Count
+        $r2 = $r - 1
+        $out.Add([pscustomobject]@{ Sec = $sec; Title = [string]$sec.Title; R1 = $r1; R2 = $r2; ColOf = $colOf })
+        $r++
+    }
+    return $out
+}
 function Write-SectionsSheet([int]$sheetIdx, [string]$name, [string]$title, [string]$note, [double[]]$widths, $secs, [string]$tab, [string]$orient, [bool]$selected, [string]$sub = '') {
     $nc = $widths.Length
     foreach ($sec in $secs) { $nc = [Math]::Max($nc, $sec.Head.Count) }
@@ -2689,8 +2720,9 @@ $LineStyles = @(
 function C-Title([string]$t, [int]$sz) {
     return '<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="' + $sz + '" b="1"><a:solidFill><a:srgbClr val="000000"/></a:solidFill>' + $FONT + '</a:defRPr></a:pPr><a:r><a:rPr lang="ja-JP" altLang="en-US" sz="' + $sz + '" b="1"><a:solidFill><a:srgbClr val="000000"/></a:solidFill>' + $FONT + '</a:rPr><a:t>' + (X $t) + '</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
 }
-function Ax-Title([string]$t) {
-    return '<c:title><c:tx><c:rich><a:bodyPr rot="-5400000" vert="horz"/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="800" b="0"><a:solidFill><a:srgbClr val="404040"/></a:solidFill>' + $FONT + '</a:defRPr></a:pPr><a:r><a:rPr lang="ja-JP" altLang="en-US" sz="800" b="0"><a:solidFill><a:srgbClr val="404040"/></a:solidFill>' + $FONT + '</a:rPr><a:t>' + (X $t) + '</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
+function Ax-Title([string]$t, [bool]$horizontal = $false) {
+    $bp = $(if ($horizontal) { '<a:bodyPr/>' } else { '<a:bodyPr rot="-5400000" vert="horz"/>' })
+    return '<c:title><c:tx><c:rich>' + $bp + '<a:lstStyle/><a:p><a:pPr><a:defRPr sz="800" b="0"><a:solidFill><a:srgbClr val="404040"/></a:solidFill>' + $FONT + '</a:defRPr></a:pPr><a:r><a:rPr lang="ja-JP" altLang="en-US" sz="800" b="0"><a:solidFill><a:srgbClr val="404040"/></a:solidFill>' + $FONT + '</a:rPr><a:t>' + (X $t) + '</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
 }
 function Tx-Pr([int]$sz, [string]$rot) {
     return '<c:txPr><a:bodyPr' + $(if ($rot -ne '') { ' rot="' + $rot + '" vert="horz"' } else { '' }) + '/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="' + $sz + '"><a:solidFill><a:srgbClr val="404040"/></a:solidFill>' + $FONT + '</a:defRPr></a:pPr><a:endParaRPr lang="ja-JP"/></a:p></c:txPr>'
@@ -2906,13 +2938,14 @@ function Get-YAxis($ss, [string]$yfmt, $ymax) {
     }
     return [pscustomobject]@{ Max = $ymax; Major = $ymaj; Fmt = $yfmt; Dec = $dec }
 }
-# 棒グラフ (比較サマリー。縦棒・集合)。系列: N = 名前、Ref = 値の範囲、M = 最大、I = すべて整数。cat = 項目名の範囲。
-# fmt = 値の書式 (int / dec1 / dec2 / pct)。rot = 項目名の角度 ('' または '-2700000')。labels = 棒の上に値を表示する
-function Add-BarChart([string]$title, [string]$ytitle, [string]$fmt, [object[]]$series, [string]$cat, [string]$desc, [string]$rot, [bool]$labels) {
+# 棒グラフ (集合縦棒 / horizontal=$true で横棒)。系列: N = 名前、Ref = 値の範囲、M = 最大、I = すべて整数 (任意で S = 元のシート名)。
+# cat = 項目名の範囲。fmt = 値の書式 (int / dec1 / dec2 / pct)。rot = 項目名の角度 ('' または '-2700000')。labels = 棒の外側に値を表示する
+function Add-BarChart([string]$title, [string]$ytitle, [string]$fmt, [object[]]$series, [string]$cat, [string]$desc, [string]$rot, [bool]$labels, [bool]$horizontal = $false) {
     $ss = @($series | Where-Object { $null -ne $_ })
     if ($ss.Count -eq 0) { return }
     # 棒の上に値を表示するときは、最大の棒の上にその分の余白を取る (値がグラフのタイトルに重ならないように)
-    $axs = @($ss | ForEach-Object { [pscustomobject]@{ M = $(if ($labels) { $_.M * 1.12 } else { $_.M }); I = $_.I } })
+    $pad = $(if ($horizontal) { 1.18 } else { 1.12 })
+    $axs = @($ss | ForEach-Object { [pscustomobject]@{ M = $(if ($labels) { $_.M * $pad } else { $_.M }); I = $_.I } })
     $ax = Get-YAxis $axs $(if ($fmt -eq 'int') { '#,##0' } else { '#,##0.0' }) $null
     $yfmt = $ax.Fmt
     if ($fmt -eq 'pct') {
@@ -2921,12 +2954,14 @@ function Add-BarChart([string]$title, [string]$ytitle, [string]$fmt, [object[]]$
         $yfmt = '0' + $(if ($d -gt 0) { '.' + ('0' * $d) } else { '' }) + '%'
     }
     $lf = switch ($fmt) { 'int' { '#,##0' } 'dec1' { '#,##0.0' } 'pct' { '0.0%' } default { '#,##0.00' } }
-    $ChartSecs[$ChartSecs.Count - 1].Charts.Add([pscustomobject]@{ Kind = 'bar'; Title = $title; YTitle = $ytitle; YFmt = $yfmt; Series = $ss; YMax = $ax.Max; YMajor = $ax.Major; Desc = $desc; Cat = $cat; Rot = $rot; Labels = $labels; LFmt = $lf })
+    $ChartSecs[$ChartSecs.Count - 1].Charts.Add([pscustomobject]@{ Kind = 'bar'; Horizontal = $horizontal; Title = $title; YTitle = $ytitle; YFmt = $yfmt; Series = $ss; YMax = $ax.Max; YMajor = $ax.Major; Desc = $desc; Cat = $cat; Rot = $rot; Labels = $labels; LFmt = $lf })
 }
 $BarFills = @('595959', 'BFBFBF', '262626', '8C8C8C')
 function Bar-Xml($ch, [int]$n) {
+    $isH = ($null -ne $ch.PSObject.Properties['Horizontal'] -and [bool]$ch.Horizontal)
     $ax1 = 500000 + $n * 10 + 1; $ax2 = $ax1 + 1
-    $plot = '<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>'
+    $barDir = $(if ($isH) { 'bar' } else { 'col' })
+    $plot = '<c:barChart><c:barDir val="' + $barDir + '"/><c:grouping val="clustered"/><c:varyColors val="0"/>'
     $i = 0
     foreach ($s in $ch.Series) {
         $plot += '<c:ser><c:idx val="' + $i + '"/><c:order val="' + $i + '"/><c:tx><c:v>' + (X $s.N) + '</c:v></c:tx>'
@@ -2941,17 +2976,25 @@ function Bar-Xml($ch, [int]$n) {
         $plot += '<c:cat><c:strRef><c:f>' + (X $ch.Cat) + '</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>' + (X $s.Ref) + '</c:f></c:numRef></c:val></c:ser>'
         $i++
     }
-    $plot += '<c:gapWidth val="60"/><c:axId val="' + $ax1 + '"/><c:axId val="' + $ax2 + '"/></c:barChart>'
-    # X (項目)
-    $plot += '<c:catAx><c:axId val="' + $ax1 + '"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:numFmt formatCode="General" sourceLinked="0"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="low"/>' + $AXLN + (Tx-Pr 800 $ch.Rot)
+    $gapW = $(if ($isH) { '45' } else { '60' })
+    $plot += '<c:gapWidth val="' + $gapW + '"/><c:axId val="' + $ax1 + '"/><c:axId val="' + $ax2 + '"/></c:barChart>'
+    # 項目軸 (縦棒 = 下、横棒 = 左・上位を上にするため maxMin。crosses は直交する値軸を横切る位置なので autoZero = 0 起点)
+    $catOrient = $(if ($isH) { 'maxMin' } else { 'minMax' })
+    $catPos = $(if ($isH) { 'l' } else { 'b' })
+    $catTickPos = $(if ($isH) { 'nextTo' } else { 'low' })
+    $catSz = $(if ($isH) { 700 } else { 800 })
+    $catRot = $(if ($isH) { '' } else { $ch.Rot })
+    $plot += '<c:catAx><c:axId val="' + $ax1 + '"/><c:scaling><c:orientation val="' + $catOrient + '"/></c:scaling><c:delete val="0"/><c:axPos val="' + $catPos + '"/><c:numFmt formatCode="General" sourceLinked="0"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="' + $catTickPos + '"/>' + $AXLN + (Tx-Pr $catSz $catRot)
     $plot += '<c:crossAx val="' + $ax2 + '"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx>'
-    # Y
+    # 値軸 (縦棒 = 左、横棒 = 下。横棒で項目軸を maxMin にしたときは valAx.crosses="max" で下端に配置)
+    $valPos = $(if ($isH) { 'b' } else { 'l' })
+    $valCross = $(if ($isH) { 'max' } else { 'autoZero' })
     $yMaxTxt = Axis-Num $ch.YMax $true
     $yMajTxt = Axis-Num $ch.YMajor $true
-    $plot += '<c:valAx><c:axId val="' + $ax2 + '"/><c:scaling><c:orientation val="minMax"/>' + $(if ($yMaxTxt -ne '') { '<c:max val="' + $yMaxTxt + '"/>' } else { '' }) + '<c:min val="0"/></c:scaling><c:delete val="0"/><c:axPos val="l"/>' + $GRID
-    if ($ch.YTitle -ne '') { $plot += Ax-Title $ch.YTitle }
+    $plot += '<c:valAx><c:axId val="' + $ax2 + '"/><c:scaling><c:orientation val="minMax"/>' + $(if ($yMaxTxt -ne '') { '<c:max val="' + $yMaxTxt + '"/>' } else { '' }) + '<c:min val="0"/></c:scaling><c:delete val="0"/><c:axPos val="' + $valPos + '"/>' + $GRID
+    if ($ch.YTitle -ne '') { $plot += Ax-Title $ch.YTitle $isH }
     $plot += '<c:numFmt formatCode="' + (X $ch.YFmt) + '" sourceLinked="0"/><c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/>' + $AXLN + (Tx-Pr 800 '')
-    $plot += '<c:crossAx val="' + $ax1 + '"/><c:crosses val="autoZero"/><c:crossBetween val="between"/>' + $(if ($yMajTxt -ne '') { '<c:majorUnit val="' + $yMajTxt + '"/>' } else { '' }) + '</c:valAx>'
+    $plot += '<c:crossAx val="' + $ax1 + '"/><c:crosses val="' + $valCross + '"/><c:crossBetween val="between"/>' + $(if ($yMajTxt -ne '') { '<c:majorUnit val="' + $yMajTxt + '"/>' } else { '' }) + '</c:valAx>'
     $legend = $(if ($ch.Series.Count -gt 1) { '<c:legend><c:legendPos val="b"/><c:overlay val="0"/>' + (Tx-Pr 800 '') + '</c:legend>' } else { '' })
     return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:date1904 val="0"/><c:lang val="ja-JP"/><c:roundedCorners val="0"/><c:chart>' + (C-Title $ch.Title 1000) + '<c:autoTitleDeleted val="0"/><c:plotArea><c:layout/>' + $plot + '<c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr></c:plotArea>' + $legend + '<c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart><c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="A6A6A6"/></a:solidFill></a:ln></c:spPr><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="900">' + $FONT + '</a:defRPr></a:pPr><a:endParaRPr lang="ja-JP"/></a:p></c:txPr></c:chartSpace>'
 }
@@ -5656,6 +5699,43 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $shCpu.Note += '　' + $(if ($AT.ContainsKey('cpu_env')) { 'cpu_env.csv に値が無いため' } else { 'cpu_env.csv が無いため' }) + '、取り分・JVM の CPU 数は詳細分析と同じ方法で ' + (@($addSrc | Select-Object -Unique) -join '・') + ' から求めています (6 行目に元を示しています)。'
             $shCpu.Src = @(@($shCpu.Src) + $addSrc | Select-Object -Unique)
         }
+        if ($shCpu.C.ContainsKey('jc') -and $shCpu.C.ContainsKey('sh') -and $shCpu.C.ContainsKey('t')) {
+            $ctC = [int]$shCpu.C['t'] - 1; $cjC = [int]$shCpu.C['jc'] - 1; $csC = [int]$shCpu.C['sh'] - 1
+            $jcrBy = @{}
+            foreach ($row in $shCpu.Rows) {
+                $tv = $row[$ctC]; $jv0 = $row[$cjC]; $sv0 = $row[$csC]
+                if ($null -eq $tv -or $tv -isnot [double] -or $null -eq $jv0 -or $jv0 -is [string] -or $null -eq $sv0 -or $sv0 -is [string]) { continue }
+                if ([double]$sv0 -le 0.0) { continue }
+                $jcrBy[$tv] = [Math]::Round(([double]$jv0 / [double]$sv0) * 100.0, 2)
+            }
+            if ($jcrBy.Count -gt 0) {
+                $afterCpu = $(if ($shCpu.C.ContainsKey('jv')) { 'jv' } else { 'sh' })
+                Add-ValCol $shCpu 'jcr' $afterCpu 'JBoss の CPU（対取り分）' '使用率(%)' 'jboss_cpu_cores÷取り分×100' 'dec1' 10 $jcrBy 'JBoss の CPU 使用量 (合計、コア) ÷ 取り分 (vCPU) × 100。100% が取り分ちょうど。'
+            }
+        }
+    }
+    # ③top概要 に ③topスレッド (os_top_threads.csv) の時刻ごとの 1 位・上位合計 CPU% を差し込み、グラフ化する
+    $shTop0 = $SM['tops']; $shTopt0 = $SM['topt']
+    if ($null -ne $shTop0 -and $null -ne $shTopt0 -and $shTop0.C.ContainsKey('t') -and $shTopt0.C.ContainsKey('t') -and $shTopt0.C.ContainsKey('cpu')) {
+        $topTimes = @{}; $ctTop = [int]$shTop0.C['t'] - 1
+        foreach ($row in $shTop0.Rows) { $tv = $row[$ctTop]; if ($tv -is [double]) { $topTimes[$tv] = $true } }
+        $ctT = [int]$shTopt0.C['t'] - 1; $ccT = [int]$shTopt0.C['cpu'] - 1
+        $top1By = @{}; $topSumBy = @{}
+        foreach ($row in $shTopt0.Rows) {
+            $tv = $row[$ctT]; $cv = $row[$ccT]
+            if ($null -eq $tv -or $tv -isnot [double] -or -not $topTimes.ContainsKey($tv) -or $null -eq $cv -or $cv -is [string]) { continue }
+            $dv = [double]$cv
+            if (-not $top1By.ContainsKey($tv) -or $dv -gt [double]$top1By[$tv]) { $top1By[$tv] = $dv }
+            $topSumBy[$tv] = $(if ($topSumBy.ContainsKey($tv)) { [double]$topSumBy[$tv] } else { 0.0 }) + $dv
+        }
+        if ($top1By.Count -gt 0) {
+            foreach ($tk in @($top1By.Keys)) { $top1By[$tk] = [Math]::Round([double]$top1By[$tk], 1) }
+            foreach ($tk in @($topSumBy.Keys)) { $topSumBy[$tk] = [Math]::Round([double]$topSumBy[$tk], 1) }
+            $afterTop = $(if ($shTop0.C.ContainsKey('po')) { 'po' } elseif ($shTop0.C.ContainsKey('pc')) { 'pc' } elseif ($shTop0.C.ContainsKey('pj')) { 'pj' } else { 'st' })
+            Add-ValCol $shTop0 't1' $afterTop '上位スレッド CPU（%、1 コア = 100）' '1 位スレッド' 'os_top_threads max(cpu_pct)' 'dec1' 10 $top1By '同じ時刻の os_top_threads.csv (top -H) の cpu_pct の最大値 (最も CPU を使った 1 スレッド)。'
+            Add-ValCol $shTop0 'tsum' 't1' '上位スレッド CPU（%、1 コア = 100）' '上位合計' 'os_top_threads sum(cpu_pct)' 'dec1' 9 $topSumBy '同じ時刻の os_top_threads.csv (top -H) に記録された上位スレッドの cpu_pct の合計。'
+            $shTop0.Src = @(@($shTop0.Src) + 'os_top_threads.csv' | Select-Object -Unique)
+        }
     }
 
     # ---- 概況 (各グラフの下に載せる、そのグラフから読み取れる状況) を作る関数。値は各シートの列から求める ----
@@ -5916,6 +5996,22 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             elseif ($cliFail -eq 0) { $t4 += '負荷中も管理インターフェースは応答しており、収集の遅れはありません。' }
         }
         Add-Chart 'jboss-cli の応答時間（ミリ秒）' 'ミリ秒' '#,##0' @((Sr '応答時間' $sh 'ms')) -desc $t4
+        $laS = ColStat $sh 'la'; $apL = ColLast $sh 'ap'
+        $laSr = $(if ($null -ne $laS -and $laS.Max -ge 0) { Sr 'ロードアベレージ' $sh 'la' } else { $null })
+        $apSr = $(if ($null -ne $apL -and [double]$apL -gt 0) { Sr 'CPU 数（JVM）' $sh 'ap' } else { $null })
+        if ($null -ne $laSr -or $null -ne $apSr) {
+            $t5 = ''
+            if ($null -ne $laSr) {
+                $t5 = SD 'ロードアベレージ (直近 1 分、jboss-cli)' $sh 'la' $null ''
+                if ($null -ne $apSr) {
+                    $t5 += '、JVM が認識している CPU 数 (availableProcessors) は ' + (N0 $apL) + ' です。'
+                    $t5 += $(if ($laS.Max -gt [double]$apL) { 'JVM の CPU 数を超えた時間があり、CPU または I/O の待ちが発生していた可能性があります。' } else { 'JVM の CPU 数以内でした。' })
+                } else { $t5 += ' でした。' }
+            } else {
+                $t5 = 'JVM が認識している CPU 数 (availableProcessors) は ' + (N0 $apL) + ' でした (ロードアベレージは未取得または対象外)。'
+            }
+            Add-Chart 'ロードアベレージ・CPU 数（JVM）' '' '#,##0.0' @($laSr, $apSr) -desc $t5
+        }
     }
     # ---- ② ヒープ・GC (jstat) ----
     $sh = $SM['js']
@@ -5999,7 +6095,14 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($null -ne $jtS) { $t3 = 'JVM (user + system) は最大 ' + (N1 $jtS.Max) + '%' + (PeakP $shF 'jt') + '・平均 ' + (N1 $jtS.Avg) + '%' }
             if ($null -ne $mtS) { $t3 += $(if ($t3 -ne '') { '、' } else { '' }) + 'マシン全体は最大 ' + (N1 $mtS.Max) + '%' }
             if ($t3 -ne '') { $t3 += ' でした (この JVM が見ている CPU 全体を 100% とした値)。' }
-            Add-Chart 'JVM の CPU（%、全 CPU）' '%' '#,##0' @((Sr 'JVM user' $shF 'ju'), (Sr 'JVM system' $shF 'js'), (Sr 'マシン全体' $shF 'mt')) 100 -desc $t3
+            Add-Chart 'JVM の CPU（%、全 CPU）' '%' '#,##0' @((Sr 'JVM 合計' $shF 'jt'), (Sr 'JVM user' $shF 'ju'), (Sr 'JVM system' $shF 'js'), (Sr 'マシン全体' $shF 'mt')) 100 -desc $t3
+            $thsSr = Sr 'スロットリング回数' $shF 'ths'; $tmsSr = Sr 'スロットリング ms' $shF 'tms'
+            if ($null -ne $thsSr -or $null -ne $tmsSr) {
+                $thsSum = Z (ColSum $shF 'ths'); $tmsSum = Z (ColSum $shF 'tms')
+                $tThr = 'JFR の CPU スロットリング (cgroup 上限による制限) は期間中 ' + (N0 $thsSum) + ' 回・合計 ' + (N1 $tmsSum) + ' ms'
+                $tThr += $(if ($thsSum -gt 0 -or $tmsSum -gt 0) { ' でした。CPU の上限で JVM が止められた時間があります (注意)。' } else { ' でした (制限は発生していません)。' })
+                Add-Chart 'CPU スロットリング（JFR、区間）' '回 / ミリ秒' '#,##0.0' @($thsSr, $tmsSr) -desc $tThr
+            }
             $exS = ColStat $shF 'exs'; $t4 = ''
             if ($null -ne $exS) { $t4 = (SD '例外の発生' $shF 'exs' $null ' 件/秒') + $(if ($exS.Avg -ge 100) { ' で、平均が毎秒 100 件を超えています。スタックトレースの作成で CPU を使っているため、JFR を JDK Mission Control で開いて発生源を確認してください。' } else { ' で、多くはありません (目安: 平均 100 件/秒 未満)。' }) }
             Add-Chart '例外の発生（毎秒）' '件/秒' '#,##0' @((Sr '例外' $shF 'exs')) -desc $t4
@@ -6014,6 +6117,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             Add-Chart 'コンテキストスイッチ（毎秒、OS 全体）' '回/秒' '#,##0' @((Sr 'コンテキストスイッチ' $shF 'cs')) -desc $t6
         }
     }
+    $jfrTopInsertIdx = $ChartSecs.Count
     # ---- ② スレッドの状態 (jcmd) ----
     $sh = $SM['ts']
     if ($null -ne $sh) {
@@ -6077,21 +6181,23 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $ncpu = DN (M 'container.cpus_online'); if ($null -eq $ncpu -and $null -ne $SM['cpu']) { $ncpu = ColLast $SM['cpu'] 'cpus' }
         $t1 = SD 'ロードアベレージ (1 分)' $sh 'l1' $null ''
         if ($t1 -ne '') {
+            $l15m = ColMax $sh 'l15'; if ($null -ne $l15m) { $t1 += '・15 分は最大 ' + (NumTxt $l15m) }
             if ($null -ne $ncpu) { $t1 += '、CPU 数は ' + (N0 $ncpu) + ' です。' + $(if ((Z (ColMax $sh 'l1')) -gt $ncpu) { 'CPU 数を超えた時間があり、CPU (またはディスク I/O) を待つ処理がありました。' } else { 'CPU 数以内です。' }) }
             else { $t1 += ' でした。' }
             $t1 += 'ロードアベレージは VM (タスク) 全体の、実行中・実行待ち・I/O 待ちのプロセスの数の平均です。'
         }
-        Add-Chart 'ロードアベレージ・実行中のタスク' '' '#,##0.0' @((Sr '1 分' $sh 'l1'), (Sr '5 分' $sh 'l5'), (Sr '実行中のタスク' $sh 'tr')) -desc $t1
+        Add-Chart 'ロードアベレージ・実行中のタスク' '' '#,##0.0' @((Sr '1 分' $sh 'l1'), (Sr '5 分' $sh 'l5'), (Sr '15 分' $sh 'l15'), (Sr '実行中のタスク' $sh 'tr')) -desc $t1
         $t2 = ''
         if ($sh.C.ContainsKey('us')) {
-            $t2 = 'us (アプリ) は最大 ' + (N1 (ColMax $sh 'us')) + '%・sy (カーネル) は最大 ' + (N1 (ColMax $sh 'sy')) + '%・wa (I/O 待ち) は最大 ' + (N1 (ColMax $sh 'wa')) + '%・st (steal) は最大 ' + (N1 (ColMax $sh 'st')) + '% でした (VM 全体の CPU を 100%)。'
+            $idMin = $null; $idS = ColStat $sh 'id'; if ($null -ne $idS) { $idMin = $idS.Min }
+            $t2 = 'us (アプリ) は最大 ' + (N1 (ColMax $sh 'us')) + '%・sy (カーネル) は最大 ' + (N1 (ColMax $sh 'sy')) + '%・wa (I/O 待ち) は最大 ' + (N1 (ColMax $sh 'wa')) + '%・st (steal) は最大 ' + (N1 (ColMax $sh 'st')) + '%' + $(if ($null -ne $idMin) { '・id (アイドル) は最小 ' + (N1 $idMin) + '%' } else { '' }) + ' でした (VM 全体の CPU を 100%)。'
             $cu0 = [int]$sh.C['us'] - 1; $cs0 = $(if ($sh.C.ContainsKey('sy')) { [int]$sh.C['sy'] - 1 } else { -1 }); $busyMax = 0.0
             foreach ($row in $sh.Rows) { $u0 = $row[$cu0]; if ($null -eq $u0 -or $u0 -is [string]) { continue }; $y0 = 0.0; if ($cs0 -ge 0 -and $null -ne $row[$cs0] -and $row[$cs0] -isnot [string]) { $y0 = [double]$row[$cs0] }; if ([double]$u0 + $y0 -gt $busyMax) { $busyMax = [double]$u0 + $y0 } }
             if ($busyMax -ge 90) { $t2 += 'us + sy が 90% 以上になった時間があり、VM の CPU をほぼ使い切っています。' } else { $t2 += 'us + sy の最大は ' + (N0 $busyMax) + '% で、VM の CPU には空きがあります。' }
             $stS = ColStat $sh 'st'; if ($null -ne $stS -and $stS.P95 -ge 10) { $t2 += 'steal が多く、ほかの VM に CPU を取られています。' }
             if ((Z (ColMax $sh 'wa')) -ge 10) { $t2 += 'I/O 待ちが多い時間があります。' }
         }
-        Add-Chart 'CPU の内訳（%、全 CPU）' '%' '#,##0' @((Sr 'us' $sh 'us'), (Sr 'sy' $sh 'sy'), (Sr 'wa' $sh 'wa'), (Sr 'st' $sh 'st')) 100 -desc $t2
+        Add-Chart 'CPU の内訳（%、全 CPU）' '%' '#,##0' @((Sr 'us' $sh 'us'), (Sr 'sy' $sh 'sy'), (Sr 'wa' $sh 'wa'), (Sr 'st' $sh 'st'), (Sr 'id' $sh 'id')) 100 -desc $t2
         $t3 = SD 'JBoss' $sh 'pj' $null '%'
         if ($t3 -ne '') {
             $t3 += ' (100% = CPU 1 個分)'
@@ -6101,6 +6207,30 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $t3 += ' でした。収集処理は jboss-cli・jstat・jcmd・perf-metrics (このレポートのための収集) の負荷です。'
         }
         Add-Chart 'プロセス別の CPU（%、1 コア = 100）' '%' '#,##0' @((Sr 'JBoss' $sh 'pj'), (Sr '収集処理' $sh 'pc'), (Sr 'その他' $sh 'po')) -desc $t3
+        if ($sh.C.ContainsKey('t1')) {
+            $t4 = SD '1 位スレッド' $sh 't1' $null '%'
+            $tsumS = ColStat $sh 'tsum'
+            if ($null -ne $tsumS) { $t4 += '、上位スレッド合計は最大 ' + (NumTxt $tsumS.Max) + '%・平均 ' + (NumTxt $tsumS.Avg) + '%' }
+            if ($t4 -ne '') { $t4 += ' でした (100% = CPU 1 個分。詳細は「③topスレッド」)。' }
+            $shTt = $SM['topt']
+            if ($null -ne $shTt -and $shTt.C.ContainsKey('cpu') -and $shTt.C.ContainsKey('nm')) {
+                $ccTt = [int]$shTt.C['cpu'] - 1; $cnTt = [int]$shTt.C['nm'] - 1; $ciTt = $(if ($shTt.C.ContainsKey('tid')) { [int]$shTt.C['tid'] - 1 } else { -1 })
+                $thrMax = @{}
+                foreach ($row in $shTt.Rows) {
+                    $cv = $row[$ccTt]; $nm = [string]$row[$cnTt]
+                    if ($null -eq $cv -or $cv -is [string] -or $nm -eq '') { continue }
+                    $tidStr = $(if ($ciTt -ge 0 -and $null -ne $row[$ciTt]) { [string]$row[$ciTt] } else { '' })
+                    $tk = $nm + "`t" + $tidStr
+                    $dv = [double]$cv
+                    if (-not $thrMax.ContainsKey($tk) -or $dv -gt $thrMax[$tk].M) { $thrMax[$tk] = [pscustomobject]@{ N = $nm; T = $tidStr; M = $dv } }
+                }
+                $topList = @($thrMax.Values | Sort-Object -Property @{ Expression = { $_.M }; Descending = $true }, @{ Expression = { $_.N } }, @{ Expression = { $_.T } } | Select-Object -First 3)
+                if ($topList.Count -gt 0) {
+                    $t4 += 'ピーク上位: ' + (@($topList | ForEach-Object { $_.N + $(if ($_.T -ne '') { ' (TID ' + $_.T + ')' } else { '' }) + ' ' + (N1 $_.M) + '%' }) -join '・') + '。'
+                }
+            }
+            Add-Chart '上位スレッドの CPU（%、1 コア = 100）' '%' '#,##0' @((Sr '1 位スレッド' $sh 't1'), (Sr '上位合計' $sh 'tsum')) -desc $t4
+        }
     }
     # ---- ③ JBoss のスレッド (用途別) ----
     $sh = $SM['jt']
@@ -6118,6 +6248,15 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $t1 += ' です。1.0 = CPU 1 個を使い切った量です。'
         }
         Add-Chart 'JBoss の CPU（コア、用途別）' 'コア' '#,##0.0' $s1 -desc $t1
+        $sAux = @(); $auxParts = @()
+        foreach ($g in @('jfr', 'vm', 'other')) {
+            $srA = Sr (TG $g) $sh ($g + '.c')
+            if ($null -ne $srA) { $sAux += $srA; $auxParts += (TG $g) + ' 最大 ' + (NumTxt $srA.M) + '・平均 ' + (NumTxt $srA.A) }
+        }
+        if ($sAux.Count -gt 0) {
+            $t1b = ($auxParts -join '、') + ' コアでした (主用途に埋もれないよう、JFR・JVM 内部・その他を別軸で表示しています)。'
+            Add-Chart 'JBoss の CPU（コア、補助用途別）' 'コア' '#,##0.0' $sAux -desc $t1b
+        }
         $s1 = @(); foreach ($g in @('http-task', 'http-io', 'ee-ejb', 'jboss', 'gc', 'jit', 'other')) { $s1 += Sr (TG $g) $sh ($g + '.n') }
         $nl0 = @(); foreach ($g in @('http-task', 'http-io', 'ee-ejb', 'gc', 'jit')) { $x = ColMax $sh ($g + '.n'); if ($null -ne $x) { $nl0 += (TG $g) + ' ' + (N0 $x) } }
         $t2 = ''
@@ -6172,26 +6311,90 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($null -ne $gcS3 -and $null -ne $jitS) { $t1 += 'うち GC は最大 ' + (N2 $gcS3.Max) + '・JIT は最大 ' + (N2 $jitS.Max) + ' コアです。' }
         }
         Add-Chart 'JBoss の CPU 使用量と取り分（コア）' 'コア' '#,##0.0' @((Sr 'JBoss 合計' $sh 'jc'), (Sr 'アプリ' $sh 'ap'), (Sr 'GC' $sh 'gc'), (Sr 'JIT' $sh 'jit'), (Sr '取り分 (vCPU)' $sh 'sh')) -desc $t1
-        $prS = ColStat $sh 'pr'; $cpusL = ColLast $sh 'cpus'; $t2 = ''
+        if ($sh.C.ContainsKey('jcr') -and $null -ne $shv -and $shv -gt 0) {
+            $jcrS = ColStat $sh 'jcr'
+            $t1r = ''
+            if ($null -ne $jcrS) {
+                $t1r = (SD '対取り分 CPU 使用率' $sh 'jcr' $null '%') + '・95% 値 ' + (N1 $jcrS.P95) + '% です (取り分 ' + (N2 $shv) + ' vCPU = 100%、推奨コア数の目安 = 70%)。'
+                $overN = ColCount $sh 'jcr' { param($v) $v -gt 100.0 }
+                if ($overN -gt 0) { $t1r += '取り分 (100%) を超えた取得が ' + (N0 $overN) + ' 回ありました (同じタスクの他コンテナが空いている時間のみ超過可能)。' }
+                elseif ($jcrS.P95 -ge 70.0) { $t1r += '95% 値が 70% 以上で、余裕が少なくなっています。' }
+                else { $t1r += '取り分 (100%) 以内に収まっています。' }
+            }
+            Add-Chart 'JBoss の CPU 使用率（%、対取り分）' '%' '#,##0.0' @((Sr '使用率（対取り分）' $sh 'jcr')) -desc $t1r
+        }
+        $sVmCpu = @((Sr 'user' $sh 'cu'), (Sr 'system' $sh 'cs'), (Sr 'iowait' $sh 'cw'), (Sr 'steal' $sh 'cst'), (Sr 'idle' $sh 'cid'))
+        if (@($sVmCpu | Where-Object { $null -ne $_ }).Count -gt 0) {
+            $tVm = ''
+            if ($sh.C.ContainsKey('cu') -or $sh.C.ContainsKey('cs')) {
+                $tVm = 'user は最大 ' + (N1 (ColMax $sh 'cu')) + '%・system は最大 ' + (N1 (ColMax $sh 'cs')) + '%・iowait は最大 ' + (N1 (ColMax $sh 'cw')) + '%・steal は最大 ' + (N1 (ColMax $sh 'cst')) + '%'
+                $cidS = ColStat $sh 'cid'; if ($null -ne $cidS) { $tVm += '・idle は最小 ' + (N1 $cidS.Min) + '%' }
+                $tVm += ' でした (VM 全体の CPU を 100%)。'
+                $cuIdx = $(if ($sh.C.ContainsKey('cu')) { [int]$sh.C['cu'] - 1 } else { -1 })
+                $csIdx = $(if ($sh.C.ContainsKey('cs')) { [int]$sh.C['cs'] - 1 } else { -1 })
+                $vmBusyMax = 0.0
+                foreach ($row in $sh.Rows) {
+                    $uv = $(if ($cuIdx -ge 0 -and $null -ne $row[$cuIdx] -and $row[$cuIdx] -isnot [string]) { [double]$row[$cuIdx] } else { 0.0 })
+                    $sv = $(if ($csIdx -ge 0 -and $null -ne $row[$csIdx] -and $row[$csIdx] -isnot [string]) { [double]$row[$csIdx] } else { 0.0 })
+                    if ($uv + $sv -gt $vmBusyMax) { $vmBusyMax = $uv + $sv }
+                }
+                if ($vmBusyMax -ge 90) { $tVm += 'user + system が 90% 以上になった時間があり、VM の CPU をほぼ使い切っています。' }
+                else { $tVm += 'user + system の最大は ' + (N0 $vmBusyMax) + '% です。' }
+            }
+            Add-Chart 'VM の CPU 内訳（%、全 CPU）' '%' '#,##0' $sVmCpu 100 -desc $tVm
+        }
+        $sIrq = @((Sr 'nice' $sh 'cn'), (Sr 'irq' $sh 'ci'), (Sr 'softirq' $sh 'csi'))
+        if (@($sIrq | Where-Object { $null -ne $_ }).Count -gt 0) {
+            $tIrq = 'nice は最大 ' + (N1 (ColMax $sh 'cn')) + '%・irq (ハードウェア割り込み) は最大 ' + (N1 (ColMax $sh 'ci')) + '%・softirq (ソフトウェア割り込み: ネットワーク・タイマーなど) は最大 ' + (N1 (ColMax $sh 'csi')) + '% でした (VM 全体の CPU = 100%)。'
+            Add-Chart 'CPU の nice・割り込み（%、全 CPU）' '%' '#,##0.0' $sIrq -desc $tIrq
+        }
+        $prS = ColStat $sh 'pr'; $cpusL = ColLast $sh 'cpus'; $pbM = ColMax $sh 'pb'; $t2 = ''
         if ($null -ne $prS) {
             $t2 = (SD '実行可能なスレッド (VM 全体)' $sh 'pr' $null '') + '・95% 値 ' + (N0 $prS.P95) + $(if ($null -ne $cpusL) { '、CPU 数 (OS) は ' + (N0 $cpusL) } else { '' }) + ' でした。'
             if ($null -ne $cpusL) { $t2 += $(if ($prS.P95 -gt $cpusL) { '95% 値が CPU 数を超えており、CPU の空きを待つスレッドがあります (CPU 不足のしるし)。' } else { 'CPU 数以内で、CPU の空き待ちはほとんどありません。' }) }
         }
+        if ($null -ne $pbM) { $t2 += 'I/O 待ち (procs_blocked) は最大 ' + (N0 $pbM) + ' でした。' }
         if ($sh.C.ContainsKey('jv')) {
             $jvv = ColLast $sh 'jv'
             $t2 += 'JVM は CPU を ' + (N0 $jvv) + ' 個と認識しています' + $(if ($null -ne $shv -and $shv -gt 0 -and $jvv -gt $shv * 1.5) { ' (取り分 ' + (N2 $shv) + ' vCPU より多いため、GC・JIT・Undertow のスレッドが多めに作られます。④ の判定を参照)' } else { '' }) + '。'
         }
         if ($t2 -ne '') { $t2 += 'JBoss 実行中 = 取得した瞬間に実行中 (R) だった JBoss のスレッドの数です。' }
-        Add-Chart '実行可能なスレッドと CPU 数' 'スレッド / CPU 数' '#,##0' @((Sr '実行可能（全体）' $sh 'pr'), (Sr 'JBoss 実行中' $sh 'jr'), (Sr 'CPU 数（OS）' $sh 'cpus'), (Sr 'JVM の CPU 数' $sh 'jv')) -desc $t2
+        Add-Chart '実行可能なスレッドと CPU 数' 'スレッド / CPU 数' '#,##0' @((Sr '実行可能（全体）' $sh 'pr'), (Sr 'JBoss 実行中' $sh 'jr'), (Sr 'I/O 待ち（全体）' $sh 'pb'), (Sr 'CPU 数（OS）' $sh 'cpus'), (Sr 'JVM の CPU 数' $sh 'jv')) -desc $t2
+        $l1SrC = Sr 'ロード 1 分' $sh 'l1'
+        if ($null -ne $l1SrC) {
+            $tL1 = SD 'ロードアベレージ (1 分)' $sh 'l1' $null ''
+            if ($null -ne $cpusL) { $tL1 += '、CPU 数 (OS) は ' + (N0 $cpusL) + ' です。' + $(if ($l1SrC.M -gt $cpusL) { 'CPU 数を超えた時間があり、CPU またはディスク I/O を待つ処理がありました。' } else { 'CPU 数以内です。' }) }
+            else { $tL1 += ' でした。' }
+            Add-Chart 'ロードアベレージ（1 分、CPU スケジューリング）' '' '#,##0.0' @($l1SrC, (Sr 'CPU 数（OS）' $sh 'cpus')) -desc $tL1
+        }
         $stS = ColStat $sh 'cst'; $cwS = ColStat $sh 'cw'; $t3 = ''
         if ($null -ne $stS) { $t3 = 'steal (ほかの VM に CPU を取られた時間) は最大 ' + (N1 $stS.Max) + '%' + (PeakP $sh 'cst') + '・95% 値 ' + (N1 $stS.P95) + '%' + $(if ($stS.P95 -ge 10) { ' で、ほかの VM に CPU を取られています (注意)。' } else { ' で、問題ありません (目安 10% 未満)。' }) }
         if ($null -ne $cwS) { $t3 += 'iowait (ディスク I/O の待ち) は最大 ' + (N1 $cwS.Max) + '%' + $(if ($cwS.Max -ge 10) { ' で、I/O 待ちが多い時間があります。' } else { ' です。' }) }
         Add-Chart 'CPU の steal・iowait（%、全 CPU）' '%' '#,##0.0' @((Sr 'steal' $sh 'cst'), (Sr 'iowait' $sh 'cw')) -desc $t3
-        $psS = ColStat $sh 'ps'; $thrN = Z (ColSum $sh 'ct'); $thrMs = Z (ColSum $sh 'ctm')
-        if ($null -eq $psS) { $t4 = 'PSI (CPU を待った時間の割合) はこの環境では取得できませんでした (線がありません)。' }
-        else { $t4 = 'PSI some (CPU を待ったスレッドがあった時間の割合) は最大 ' + (N1 $psS.Max) + '%' + (PeakP $sh 'ps') + '・95% 値 ' + (N1 $psS.P95) + '%' + $(if ($psS.P95 -ge 20) { ' で、CPU を待つ時間が長い状態です (注意)。' } else { ' です (目安 20% 未満)。' }) }
+        $ctxSr = Sr 'コンテキストスイッチ/秒' $sh 'ctx'
+        if ($null -ne $ctxSr) {
+            $tCtx = (SD 'OS 全体のコンテキストスイッチ' $sh 'ctx' $null ' 回/秒') + ' でした (/proc/stat の ctxt 増分 ÷ 経過秒)。'
+            Add-Chart 'コンテキストスイッチ（毎秒、CPU スケジューリング）' '回/秒' '#,##0' @($ctxSr) -desc $tCtx
+        }
+        $psS = ColStat $sh 'ps'; $pfS = ColStat $sh 'pf'; $thrN = Z (ColSum $sh 'ct'); $thrMs = Z (ColSum $sh 'ctm')
+        if ($null -eq $psS -and $null -eq $pfS) { $t4 = 'PSI (CPU を待った時間の割合) はこの環境では取得できませんでした (線がありません)。' }
+        else {
+            $t4 = ''
+            if ($null -ne $psS) { $t4 += 'PSI some (一部のタスクが CPU を待った時間の割合) は最大 ' + (N1 $psS.Max) + '%' + (PeakP $sh 'ps') + '・95% 値 ' + (N1 $psS.P95) + '%' + $(if ($psS.P95 -ge 20) { ' で、CPU を待つ時間が長い状態です (注意)。' } else { ' です (目安 20% 未満)。' }) }
+            if ($null -ne $pfS) { $t4 += 'PSI full (全タスクが待った割合) は最大 ' + (N1 $pfS.Max) + '% です。' }
+        }
         $t4 += $(if (-not $sh.C.ContainsKey('ct')) { '' } elseif ($thrN -gt 0) { 'cgroup の CPU 上限によるスロットリングが ' + (N0 $thrN) + ' 周期 (合計 ' + (N0 $thrMs) + ' ms) ありました。' } else { 'スロットリング (cgroup の CPU 上限で止められた時間) はありません (Fargate は CPU の上限を使わないため、通常は 0)。' })
-        Add-Chart 'CPU の待ち（PSI）・スロットリング' '' '#,##0.0' @((Sr 'PSI some avg10 (%)' $sh 'ps'), (Sr 'スロットリング ms' $sh 'ctm')) -desc $t4
+        Add-Chart 'CPU の待ち（PSI）・スロットリング' '' '#,##0.0' @((Sr 'PSI some avg10 (%)' $sh 'ps'), (Sr 'PSI full avg10 (%)' $sh 'pf'), (Sr 'スロットリング ms' $sh 'ctm')) -desc $t4
+        $pmSr = Sr '待ち時間（区間 ms）' $sh 'pm'
+        if ($null -ne $pmSr) {
+            $tPm = (SD 'PSI some 待ち時間 (区間)' $sh 'pm' $null ' ms') + '・期間合計 ' + (N1 (Z (ColSum $sh 'pm'))) + ' ms でした。'
+            Add-Chart 'CPU の待ち時間（PSI、区間 ms）' 'ミリ秒' '#,##0.0' @($pmSr) -desc $tPm
+        }
+        $ctSr = Sr '制限された周期' $sh 'ct'
+        if ($null -ne $ctSr -and $ctSr.M -gt 0) {
+            $tCt = 'cgroup の CPU クォータで制限された周期は期間合計 ' + (N0 $thrN) + ' 周期 (1 区間の最大 ' + (N0 $ctSr.M) + ' 周期) でした。'
+            Add-Chart 'CPU スロットリング周期（区間）' '周期' '#,##0' @($ctSr) -desc $tCt
+        }
     }
 
     # ==================== 補助シート (セクション形式) ====================
@@ -6225,6 +6428,50 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             @('total_ms', '合計（ms）', 'dec1'), @('max_ms', '最大（ms）', 'dec1'), $avgMs,
             @('operation', '操作', 'wrap+')
         ) -limit 50
+    }
+    # ②JFR上位 の「CPU を使ったメソッド」上位 10 件を横棒グラフ化 (② JFR セクションの直後に差し込む)
+    if ($secJfrTop.Count -gt 0) {
+        $jfrLay = Get-SectionLayout $secJfrTop @(6, 14, 10, 12, 10, 10, 60, 64) $false $true
+        $hotInfo = $null
+        foreach ($li in $jfrLay) { if ($li.Title -like 'CPU を使ったメソッド*') { $hotInfo = $li; break } }
+        if ($null -ne $hotInfo -and $hotInfo.Sec.Rows.Count -gt 0 -and $hotInfo.ColOf.ContainsKey('メソッド')) {
+            $valHead = ''; $valUnit = ''; $valFmt = ''; $valTitle = ''
+            if ($hotInfo.ColOf.ContainsKey('割合（%）')) { $valHead = '割合（%）'; $valUnit = '%'; $valFmt = 'dec1'; $valTitle = 'CPU を使ったメソッド上位（割合 %、記録全体）' }
+            elseif ($hotInfo.ColOf.ContainsKey('サンプル数')) { $valHead = 'サンプル数'; $valUnit = 'サンプル'; $valFmt = 'int'; $valTitle = 'CPU を使ったメソッド上位（サンプル数、記録全体）' }
+            if ($valHead -ne '') {
+                $hiM = [Array]::IndexOf($hotInfo.Sec.Head, 'メソッド')
+                $hiV = [Array]::IndexOf($hotInfo.Sec.Head, $valHead)
+                $topN = [Math]::Min(10, $hotInfo.Sec.Rows.Count)
+                $mxV = 0.0; $allI = $true; $hasV = $false; $topDesc = @()
+                for ($ri = 0; $ri -lt $topN; $ri++) {
+                    $rv = $hotInfo.Sec.Rows[$ri]
+                    $vv = $rv[$hiV]; $mv = [string]$rv[$hiM]
+                    if ($null -ne $vv -and $vv -isnot [string]) {
+                        $dv = [double]$vv; $hasV = $true
+                        if ($dv -gt $mxV) { $mxV = $dv }
+                        if ([Math]::Abs($dv - [Math]::Round($dv)) -gt 0.000001) { $allI = $false }
+                        if ($topDesc.Count -lt 3 -and $mv -ne '') {
+                            $topDesc += $mv + ' (' + $(if ($valFmt -eq 'int') { (N0 $dv) } else { (N1 $dv) + '%' }) + ')'
+                        }
+                    }
+                }
+                if ($hasV) {
+                    $cCat = $COLN[[int]$hotInfo.ColOf['メソッド']]
+                    $cVal = $COLN[[int]$hotInfo.ColOf[$valHead]]
+                    $hr1 = $hotInfo.R1; $hr2 = $hotInfo.R1 + $topN - 1
+                    $hDesc = '上位 ' + $topN + ' 件 (全 ' + $hotInfo.Sec.Rows.Count + ' 件を「②JFR上位」に表示)。'
+                    if ($topDesc.Count -gt 0) { $hDesc += '上位: ' + ($topDesc -join '・') + '。' }
+                    $hDesc += 'スタック先頭のメソッドで JDK 内部を含みます。'
+                    if ($filtered) { $hDesc += '※ JFR 記録全体の集計で、-From / -To の期間指定は反映されません。' }
+                    $hSer = @([pscustomobject]@{ N = $valHead; S = '②JFR上位'; Ref = ("'②JFR上位'!`$" + $cVal + '$' + $hr1 + ':$' + $cVal + '$' + $hr2); M = $mxV; I = $allI })
+                    Add-ChartSection '② JFR 上位（CPU）'
+                    Add-BarChart $valTitle $valUnit $valFmt $hSer ("'②JFR上位'!`$" + $cCat + '$' + $hr1 + ':$' + $cCat + '$' + $hr2) $hDesc '' $true $true
+                    $hotChartSec = $ChartSecs[$ChartSecs.Count - 1]
+                    $ChartSecs.RemoveAt($ChartSecs.Count - 1)
+                    $ChartSecs.Insert($jfrTopInsertIdx, $hotChartSec)
+                }
+            }
+        }
     }
     # ---- ② JFR 記録 ----
     $secJfrRec = New-Object System.Collections.Generic.List[object]
@@ -6269,6 +6516,17 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Sec-Add $sec @('このコンテナの CPU の取り分', $(if ($null -ne $share) { (N2 $share) + ' vCPU' + $shareSrcDesc } else { '－' }))
         Sec-Add $sec @('JVM が認識した CPU 数', $(if ($null -ne $jvmCpus) { (N0 $jvmCpus) + ' 個' + $(if ((CE 'os.cpus_online') -ne '') { '  (OS のオンライン CPU ' + (CE 'os.cpus_online') + ' 個・cgroup の CPU 上限 ' + $(if ((CE 'cgroup.cpu_quota_cores') -ne '') { (CE 'cgroup.cpu_quota_cores') + ' コア' } else { 'なし' }) + ')' } else { '' }) } else { '－' }))
         $secCpu.Add($sec)
+        $secCmp = New-Sec 'CPU 数の比較' '取り分・推奨値・JVM 認識・OS CPU 数を並べて比べます (「グラフ」シートの棒グラフの元データ)。' @('項目', '値', '単位', '補足') @('key', 'dec2', 'textc', 'wrap+')
+        if ($null -ne $share) { Sec-Add $secCmp @('コンテナの取り分', ([Math]::Round([double]$share, 2)), 'vCPU', $shareSrcDesc.Trim()) }
+        $recNum = DN $rec
+        if ($null -ne $recNum -and $recNum -gt 0 -and ($res -eq '要' -or $res -eq '要検討')) { Sec-Add $secCmp @('推奨値 (APC)', ([Math]::Round([double]$recNum, 2)), '個', ('-XX:ActiveProcessorCount=' + $rec)) }
+        elseif ($null -ne $aApcSet -and $aApcSet -gt 0 -and ($res -eq '設定済み' -or $res -eq '要確認')) { Sec-Add $secCmp @('設定値 (APC)', ([Math]::Round([double]$aApcSet, 2)), '個', ('起動引数 -XX:ActiveProcessorCount=' + (N0 $aApcSet))) }
+        if ($null -ne $aFinalVcpu -and $aFinalVcpu -gt 0) { Sec-Add $secCmp @('推奨コア数（詳細分析）', ([Math]::Round([double]$aFinalVcpu, 2)), 'vCPU', '負荷中 95% 値から算出した必要コア数') }
+        if ($null -ne $jvmCpus -and $jvmCpus -gt 0) { Sec-Add $secCmp @('JVM 認識 CPU 数', ([Math]::Round([double]$jvmCpus, 2)), '個', 'availableProcessors / VM.info') }
+        $osCpusNum = DN (CE 'os.cpus_online')
+        if ($null -ne $osCpusNum -and $osCpusNum -gt 0) { Sec-Add $secCmp @('OS オンライン CPU 数', ([Math]::Round([double]$osCpusNum, 2)), '個', 'os.cpus_online') }
+        if ($null -ne $aQuotaCores -and $aQuotaCores -gt 0) { Sec-Add $secCmp @('cgroup CPU 上限', ([Math]::Round([double]$aQuotaCores, 2)), 'コア', 'cgroup.cpu_quota_cores') }
+        if ($secCmp.Rows.Count -ge 2) { $secCpu.Add($secCmp) }
         $sec = New-Sec '判定の裏付け（性能試験中の実測）' '取り分より JBoss の CPU 使用量が大きい・実行可能なスレッドが CPU 数を超える・非自発的な切り替えが多いときは、CPU 数を前提にしたスレッド (GC・JIT・HTTP I/O) が CPU を奪い合っています。' @('項目', '最大', '95% 値', '平均', '最小', '単位', '説明') @('key', 'dec2', 'dec2', 'dec2', 'dec2', 'textc', 'wrap')
         $ev = @(
             @('JBoss の CPU 使用量', 'jc', 'コア', '③CPUスケジューリング: JBoss のプロセスの CPU 時間 ÷ 経過時間'),
@@ -6305,6 +6563,56 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($null -ne $envTable -and (-not $envKeys -or @($envTable.H | Where-Object { $_ -notin @('timestamp', 'epoch', 'pid', 'category', 'key', 'value', 'note') }).Count -gt 0)) {
         Add-CsvSection $secCpu $envTable 'cpu_env.csv' '各行を CSV の見出し順に表示します。' @()
+    }
+    # ④CPU判定 の棒グラフ (CPU 数の比較・実測サマリー)
+    if ($secCpu.Count -gt 0) {
+        $cpuLay = Get-SectionLayout $secCpu @(42, 18, 12, 12, 12, 12, 70) $false $true
+        $cmpInfo = $null; $evInfo = $null
+        foreach ($li in $cpuLay) {
+            if ($li.Title -eq 'CPU 数の比較') { $cmpInfo = $li }
+            elseif ($li.Title -like '判定の裏付け*') { $evInfo = $li }
+        }
+        $addedCpuJudgeSec = $false
+        if ($null -ne $cmpInfo -and $cmpInfo.Sec.Rows.Count -ge 2) {
+            $mxC = 0.0; $allIC = $true; $partsC = @()
+            foreach ($rv in $cmpInfo.Sec.Rows) {
+                $dv = [double]$rv[1]
+                if ($dv -gt $mxC) { $mxC = $dv }
+                if ([Math]::Abs($dv - [Math]::Round($dv)) -gt 0.000001) { $allIC = $false }
+                $partsC += [string]$rv[0] + ' ' + (N2 $dv) + ' ' + [string]$rv[2]
+            }
+            $cDesc = ($partsC -join '・') + '。'
+            if ($res -ne '') { $cDesc += '判定: ' + $res + $(if ($rec -ne '' -and ($res -eq '要' -or $res -eq '要検討')) { ' (推奨: -XX:ActiveProcessorCount=' + $rec + ')' } else { '' }) + '。' }
+            Add-ChartSection '④ CPU 判定（-XX:ActiveProcessorCount）'
+            $addedCpuJudgeSec = $true
+            $cSer = @([pscustomobject]@{ N = 'CPU 数'; S = '④CPU判定'; Ref = ("'④CPU判定'!`$B$" + $cmpInfo.R1 + ':$B$' + $cmpInfo.R2); M = $mxC; I = $allIC })
+            Add-BarChart 'CPU 数の比較（取り分・推奨値・JVM・OS）' 'vCPU / 個' 'dec2' $cSer ("'④CPU判定'!`$A$" + $cmpInfo.R1 + ':$A$' + $cmpInfo.R2) $cDesc $(if ($cmpInfo.Sec.Rows.Count -gt 4) { '-2700000' } else { '' }) $true
+        }
+        if ($null -ne $evInfo -and $evInfo.Sec.Rows.Count -gt 0) {
+            $coreCnt = 0
+            foreach ($rv in $evInfo.Sec.Rows) { if ($rv.Count -ge 6 -and [string]$rv[5] -eq 'コア') { $coreCnt++ } else { break } }
+            if ($coreCnt -gt 0) {
+                $er1 = $evInfo.R1; $er2 = $evInfo.R1 + $coreCnt - 1
+                $statCols = @(@('最大', 1, 'B'), @('95% 値', 2, 'C'), @('平均', 3, 'D'), @('最小', 4, 'E'))
+                $eSers = @(); $eParts = @()
+                foreach ($sc in $statCols) {
+                    $mxE = 0.0; $allIE = $true
+                    for ($ri = 0; $ri -lt $coreCnt; $ri++) {
+                        $dv = [double]$evInfo.Sec.Rows[$ri][[int]$sc[1]]
+                        if ($dv -gt $mxE) { $mxE = $dv }
+                        if ([Math]::Abs($dv - [Math]::Round($dv)) -gt 0.000001) { $allIE = $false }
+                    }
+                    $eSers += [pscustomobject]@{ N = [string]$sc[0]; S = '④CPU判定'; Ref = ("'④CPU判定'!`$" + $sc[2] + '$' + $er1 + ':$' + $sc[2] + '$' + $er2); M = $mxE; I = $allIE }
+                }
+                for ($ri = 0; $ri -lt $coreCnt; $ri++) {
+                    $rv = $evInfo.Sec.Rows[$ri]
+                    $eParts += [string]$rv[0] + ' (最大 ' + (N2 $rv[1]) + ' / 95% 値 ' + (N2 $rv[2]) + ' / 平均 ' + (N2 $rv[3]) + ')'
+                }
+                $eDesc = '「④CPU判定」の実測サマリー (コア): ' + ($eParts -join '、') + '。'
+                if (-not $addedCpuJudgeSec) { Add-ChartSection '④ CPU 判定（-XX:ActiveProcessorCount）' }
+                Add-BarChart 'CPU 使用量の実測サマリー（コア）' 'コア' 'dec2' $eSers ("'④CPU判定'!`$A$" + $er1 + ':$A$' + $er2) $eDesc '' $true
+            }
+        }
     }
     $metaRaw = New-Object System.Collections.Generic.List[object]
     if ($null -ne $metaTable -and (@($metaTable.H | Where-Object { $_ -notin @('category', 'key', 'value') }).Count -gt 0 -or $meta.Count -eq 0)) {
@@ -6798,8 +7106,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     BookAdd 'サマリー' 'summary' $null ($sumParts -join '、') @('このブックの作成に使ったすべてのファイル (下の一覧)')
     $chSecs = @($ChartSecs | Where-Object { $_.Charts.Count -gt 0 })
     $nCh = 0; $chSrc = @(); $srcBy = @{}; foreach ($s in $Sheets) { $srcBy[$s.Name] = @($s.Src) }
-    foreach ($cs in $chSecs) { foreach ($ch in $cs.Charts) { $nCh++; foreach ($se in $ch.Series) { foreach ($f in $srcBy[$se.S]) { if ($chSrc -notcontains $f) { $chSrc += $f } } } } }
-    BookAdd 'グラフ' 'charts' $null $(if ($nCh -gt 0) { (@($chSecs | ForEach-Object { $_.Title }) -join '・') + ' の時系列グラフ ' + $nCh + ' 個 (時間軸は共通) と、各グラフの下の概況 (グラフから読み取れる状況)' } else { '時系列グラフ (この期間はデータがありません)' }) $chSrc
+    if ($AT.ContainsKey('jfr_hot_methods')) { $srcBy['②JFR上位'] = (UsedOf @('jfr_hot_methods.csv')) }
+    if ($secCpu.Count -gt 0) { $srcBy['④CPU判定'] = (UsedOf @('cpu_env.csv')) }
+    foreach ($cs in $chSecs) { foreach ($ch in $cs.Charts) { $nCh++; foreach ($se in $ch.Series) { if ($null -ne $se.S -and $srcBy.ContainsKey($se.S)) { foreach ($f in $srcBy[$se.S]) { if ($chSrc -notcontains $f) { $chSrc += $f } } } } } }
+    BookAdd 'グラフ' 'charts' $null $(if ($nCh -gt 0) { (@($chSecs | ForEach-Object { $_.Title }) -join '・') + ' のグラフ ' + $nCh + ' 個 (時系列の時間軸は共通、JFR 上位・CPU 判定は棒グラフ) と、各グラフの下の概況 (グラフから読み取れる状況)' } else { '時系列グラフ (この期間はデータがありません)' }) $chSrc
     foreach ($s in $Sheets) { if ($s.Name.StartsWith('①')) { TblAdd $s } }
     foreach ($s in $Sheets) { if ($s.Name.StartsWith('②')) { TblAdd $s } }
     if ($secJfrTop.Count -gt 0) { BookAdd '②JFR上位' 'jfrtop' $null $SheetDesc['②JFR上位'] (UsedOf @('jfr_hot_methods.csv', 'jfr_contention.csv', 'jfr_io.csv', 'jfr_vm_operations.csv')) }
@@ -6933,7 +7243,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             'charts' {
                 Write-Info 'グラフを作成しています...'
                 $xUnitNote = $(if ($script:ChartTimeUnitEff -eq '1h') { '、横軸目盛: 1時間単位（横広 1 列レイアウト）' } elseif ($script:ChartTimeUnitEff -ne 'auto') { '、横軸目盛: ' + (Get-ChartTimeUnitLabel $script:ChartTimeUnitEff) } else { '' })
-                Add-TextEntry $zip $ent (Write-ChartsSheet $zip $idx $b.Name ('グラフ　' + $who.Label + '　' + $who.LogId) ('時間軸は全グラフ共通 (' + $range + '、' + $tzNote + $xUnitNote + ')。モノトーン表示のため線の種類で系列を区別しています (実線 → 破線 → 点線 → 長破線 → 一点鎖線 の順)。各グラフの下の「概況」は、そのグラフのデータから読み取れる状況です。元データは各シートにあります。') $true)
+                Add-TextEntry $zip $ent (Write-ChartsSheet $zip $idx $b.Name ('グラフ　' + $who.Label + '　' + $who.LogId) ('時系列グラフの時間軸は全グラフ共通 (' + $range + '、' + $tzNote + $xUnitNote + ')。モノトーン表示のため、折れ線は線の種類 (実線 → 破線 → 点線 → 長破線 → 一点鎖線 の順)、棒グラフは濃淡で系列を区別しています。各グラフの下の「概況」は、そのグラフのデータから読み取れる状況です。元データは各シートにあります。') $true)
             }
             'jfrtop' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の上位（CPU・ロック・I/O・VM の操作）' ('② JFR (Flight Recorder) の記録全体の集計 (perf-metrics.sh jfr-csv)。' + $(if ($filtered) { '-From / -To の期間指定は反映されません。' } else { '' }) + $jfrNote) @(6, 14, 10, 12, 10, 10, 60, 64) $secJfrTop $T2 'landscape' $false) }
             'jfrrec' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の記録' '② JFR の記録ファイル・JVM の情報・イベントの件数。.jfr は JDK Mission Control で開けます。' @(14, 40, 12, 19, 19, 80) $secJfrRec $T2 'landscape' $false) }
@@ -7163,15 +7473,15 @@ $CmpDefs = @(
     (CmpDef 'areq' '処理量' '処理中のリクエスト（最大）' '件' 'int' 1 0 2 '①JVM（CLI）の処理中のリクエスト (request-controller の active-requests) の最大。'),
     (CmpDef 'tps' '処理量' 'トランザクションのコミット 毎秒（平均）' '件/秒' 'dec2' 0 0 1 '①トランザクションのコミット 毎秒の平均。'),
     (CmpDef 'cpu' 'CPU' 'JBoss の CPU 使用量（平均）' 'コア' 'dec2' 1 2 0.05 '③CPUスケジューリングの JBoss の CPU 使用量 (cpu_sched.csv が無いときは ③top概要の JBoss の %CPU ÷ 100) の平均。1.00 = CPU 1 個を使い切った量。'),
-    (CmpDef 'cpu95' 'CPU' 'JBoss の CPU 使用量（95% 値）' 'コア' 'dec2' 1 1 0.05 '同じ値の 95% 値。'),
-    (CmpDef 'cpumax' 'CPU' 'JBoss の CPU 使用量（最大）' 'コア' 'dec2' 1 0 0.05 '同じ値の最大。'),
-    (CmpDef 'share' 'CPU' 'CPU の取り分' 'vCPU' 'dec2' 0 0 0.05 'サマリーの詳細分析: CPU の取り分 (cpu_env.csv、無ければタスク定義のコンテナの cpu など)。'),
+    (CmpDef 'cpu95' 'CPU' 'JBoss の CPU 使用量（95% 値）' 'コア' 'dec2' 1 2 0.05 '同じ値の 95% 値。'),
+    (CmpDef 'cpumax' 'CPU' 'JBoss の CPU 使用量（最大）' 'コア' 'dec2' 1 2 0.05 '同じ値の最大。'),
+    (CmpDef 'share' 'CPU' 'CPU の取り分' 'vCPU' 'dec2' 0 2 0.05 'サマリーの詳細分析: CPU の取り分 (cpu_env.csv、無ければタスク定義のコンテナの cpu など)。'),
     (CmpDef 'cpushr' 'CPU' 'CPU 使用率（負荷中の 95% 値 ÷ 取り分）' '' 'pct' 1 2 0.05 '詳細分析: CPU の評価に使う値。負荷中 = JBoss の CPU 使用量が期間中の最大の 25% 以上だった取得。70〜80% が目安です。'),
-    (CmpDef 'gccpu' 'CPU' 'うち GC の CPU（平均）' 'コア' 'dec2' 1 0 0.02 '③CPUスケジューリングの GC のスレッドの CPU 使用量の平均。'),
-    (CmpDef 'msreq' 'CPU' '1 リクエストあたりの CPU' 'ミリ秒' 'dec2' 1 1 0.5 'JBoss の CPU 時間の合計 ÷ HTTP リクエスト数 (リクエストが 100 件以上のとき)。処理の重さの目安です。'),
-    (CmpDef 'psi' 'CPU' 'CPU の待ち（PSI some avg10、95% 値）' '%' 'dec1' 1 0 1 '③CPUスケジューリングの PSI (CPU を待った時間の割合) の 95% 値。10% 以上は CPU の待ちがあります。'),
-    (CmpDef 'steal' 'CPU' 'CPU の steal（95% 値）' '%' 'dec1' 1 0 1 '③CPUスケジューリングの steal (ほかの VM に CPU を取られた時間) の 95% 値。'),
-    (CmpDef 'reccpu' 'CPU' '推奨コア数' 'vCPU' 'dec2' 0 0 0.25 'サマリーの詳細分析: CPU の推奨コア数。'),
+    (CmpDef 'gccpu' 'CPU' 'うち GC の CPU（平均）' 'コア' 'dec2' 1 2 0.02 '③CPUスケジューリングの GC のスレッドの CPU 使用量の平均。'),
+    (CmpDef 'msreq' 'CPU' '1 リクエストあたりの CPU' 'ミリ秒' 'dec2' 1 2 0.5 'JBoss の CPU 時間の合計 ÷ HTTP リクエスト数 (リクエストが 100 件以上のとき)。処理の重さの目安です。'),
+    (CmpDef 'psi' 'CPU' 'CPU の待ち（PSI some avg10、95% 値）' '%' 'dec1' 1 2 1 '③CPUスケジューリングの PSI (CPU を待った時間の割合) の 95% 値。10% 以上は CPU の待ちがあります。'),
+    (CmpDef 'steal' 'CPU' 'CPU の steal（95% 値）' '%' 'dec1' 1 2 1 '③CPUスケジューリングの steal (ほかの VM に CPU を取られた時間) の 95% 値。'),
+    (CmpDef 'reccpu' 'CPU' '推奨コア数' 'vCPU' 'dec2' 0 2 0.25 'サマリーの詳細分析: CPU の推奨コア数。'),
     (CmpDef 'xmx' 'ヒープ・GC' '最大ヒープ' 'MB' 'int' 0 0 1 'JVM の最大ヒープ (cpu_env.csv の MaxHeapSize、無ければ jboss-cli のヒープの上限・jvm_info.txt)。'),
     (CmpDef 'heap' 'ヒープ・GC' 'ヒープ使用量（平均）' 'MB' 'dec1' 1 2 16 '②ヒープ・GC（jstat）のヒープ使用量 (無ければ ①JVM（CLI）のヒープ使用量) の平均。'),
     (CmpDef 'heapmax' 'ヒープ・GC' 'ヒープ使用量（最大）' 'MB' 'dec1' 1 0 16 '同じ値の最大。'),
@@ -8365,7 +8675,36 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
         $gs = $cp.Groups; $svcN = $gs.Count; $gn = $cp.Grid.Name; $gnEsc = $gn.Replace("'", "''")
         if ($svcN -ge 2) {
             Add-ChartSection ('サービス間の比較（' + $cp.Label + '）: サービス内のタスクの平均・中央値')
+            $svcCpuComboDone = $false
             foreach ($df in $CmpDefs) {
+                if (-not $svcCpuComboDone -and $df.Cat -eq 'CPU') {
+                    $svcCpuComboDone = $true
+                    $comboDefs = @(@('cpu95', '使用量（95% 値）'), @('share', '取り分 (vCPU)'), @('reccpu', '推奨コア数'))
+                    $cSers = @()
+                    foreach ($cd in $comboDefs) {
+                        $cid = [string]$cd[0]
+                        if (-not $cp.RowOf.ContainsKey($cid)) { continue }
+                        $cr = [int]$cp.RowOf[$cid]
+                        $cVals = @()
+                        foreach ($gp in $gs) { $cx = $gp.St[$cid]; if ($null -ne $cx) { $cVals += [Math]::Round($cx.Med, 4) } }
+                        if ($cVals.Count -eq 0) { continue }
+                        $cm = 0.0; $cInt = $true
+                        foreach ($cv in $cVals) { if ($cv -gt $cm) { $cm = $cv }; if ([Math]::Abs($cv - [Math]::Round($cv)) -gt 0.000001) { $cInt = $false } }
+                        $cSers += [pscustomobject]@{ N = [string]$cd[1]; Ref = ("'" + $gnEsc + "'!`$" + $COLN[4 + $svcN] + '$' + $cr + ':$' + $COLN[3 + 2 * $svcN] + '$' + $cr); M = $cm; I = $cInt }
+                    }
+                    if ($cSers.Count -ge 2) {
+                        $sParts = @()
+                        foreach ($gp in $gs) {
+                            $items = @()
+                            if ($null -ne $gp.St['cpu95']) { $items += '95% 値 ' + (N2 $gp.St['cpu95'].Med) }
+                            if ($null -ne $gp.St['share']) { $items += '取り分 ' + (N2 $gp.St['share'].Med) }
+                            if ($null -ne $gp.St['reccpu']) { $items += '推奨 ' + (N2 $gp.St['reccpu'].Med) }
+                            if ($items.Count -gt 0) { $sParts += $gp.Name + ' (' + ($items -join ' / ') + ')' }
+                        }
+                        $cDesc = '各サービスの中央値 (コア / vCPU) を並べて比較します。' + ($sParts -join '、') + '。使用量が取り分を超えるサービスは CPU 不足の可能性があります。'
+                        Add-BarChart 'CPU 比較（中央値：使用量 95% 値・取り分・推奨コア数）' 'コア / vCPU' 'dec2' $cSers ("'" + $gnEsc + "'!`$" + $COLN[4] + '$5:$' + $COLN[3 + $svcN] + '$5') $cDesc '' ($svcN -le 8)
+                    }
+                }
                 if ($df.Chart -lt 1 -or -not $cp.RowOf.ContainsKey($df.Id)) { continue }
                 $r = [int]$cp.RowOf[$df.Id]
                 $avg = @(); $med = @(); $parts = @(); $spread = @(); $pm = New-Object System.Collections.Generic.List[object]
@@ -8396,7 +8735,36 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
         $nCT = $cp.Tasks.Count
         if ($nCT -ge 2 -and $cp.R1 -ge $DATA_ROW -and $cp.R2 -ge $cp.R1) {
             Add-ChartSection ('タスク間の比較（' + $cp.Label + '）: 全タスク (サービスごと、開始の古い順)')
+            $tskCpuComboDone = $false
             foreach ($df in $CmpDefs) {
+                if (-not $tskCpuComboDone -and $df.Cat -eq 'CPU') {
+                    $tskCpuComboDone = $true
+                    $comboDefs = @(@('cpu95', '使用量（95% 値）'), @('share', '取り分 (vCPU)'), @('reccpu', '推奨コア数'))
+                    $tSers = @(); $dc0 = [int]$shL.C['disp']
+                    foreach ($cd in $comboDefs) {
+                        $cid = [string]$cd[0]
+                        if (-not $shL.C.ContainsKey('m_' + $cid)) { continue }
+                        $tVals = @()
+                        foreach ($t in $cp.Tasks) { if ($t.V.ContainsKey($cid)) { $tVals += [Math]::Round([double]$t.V[$cid], 4) } }
+                        if ($tVals.Count -eq 0) { continue }
+                        $tm = 0.0; $tInt = $true
+                        foreach ($tv in $tVals) { if ($tv -gt $tm) { $tm = $tv }; if ([Math]::Abs($tv - [Math]::Round($tv)) -gt 0.000001) { $tInt = $false } }
+                        $mc0 = [int]$shL.C['m_' + $cid]
+                        $tSers += [pscustomobject]@{ N = [string]$cd[1]; Ref = ("'タスク一覧'!`$" + $COLN[$mc0] + '$' + $cp.R1 + ':$' + $COLN[$mc0] + '$' + $cp.R2); M = $tm; I = $tInt }
+                    }
+                    if ($tSers.Count -ge 2) {
+                        $overCnt = 0; $pairCnt = 0
+                        foreach ($t in $cp.Tasks) {
+                            if ($t.V.ContainsKey('cpu95') -and $t.V.ContainsKey('share') -and [double]$t.V['share'] -gt 0) {
+                                $pairCnt++
+                                if ([double]$t.V['cpu95'] -gt [double]$t.V['share']) { $overCnt++ }
+                            }
+                        }
+                        $tDesc = 'タスク ' + $nCT + ' 個について、CPU 使用量 (95% 値)・取り分 (vCPU)・推奨コア数を並べて比較します。'
+                        if ($pairCnt -gt 0) { $tDesc += $(if ($overCnt -gt 0) { '95% 値が取り分を超えたタスクは ' + $overCnt + ' / ' + $pairCnt + ' 個です。' } else { '全 ' + $pairCnt + ' 個で 95% 値が取り分以内です。' }) }
+                        Add-BarChart 'CPU 比較（使用量 95% 値・取り分・推奨コア数）' 'コア / vCPU' 'dec2' $tSers ("'タスク一覧'!`$" + $COLN[$dc0] + '$' + $cp.R1 + ':$' + $COLN[$dc0] + '$' + $cp.R2) $tDesc $(if ($nCT -gt 4) { '-2700000' } else { '' }) ($nCT -le 8)
+                    }
+                }
                 if ($df.Chart -lt 2 -or -not $shL.C.ContainsKey('m_' + $df.Id)) { continue }
                 $vals = @(); $far = @(); $pv = New-Object System.Collections.Generic.List[object]
                 # 棒の色: サービスごとに濃いグレー・薄いグレーを交互に (同じサービスのタスクが同じ色)
@@ -8892,6 +9260,7 @@ EE・EJB のスレッドプール：実行中||プールごと (実行中・キ�
 ヒープ（MB）|||使用・確保 (committed)・上限 (-Xmx)。GC のたびに下がる「のこぎり状」の動きが正常です。|下がった後の値 (谷) が期間を通して上がり続ける → メモリリーク・ヒープ不足の疑い (「②ヒープ・GC（jstat）」「②GC（JFR）」で確認します)。
 処理中のリクエスト|||同時に処理していたリクエストの数 (request-controller の active-requests)。|「①IOワーカー」のタスクスレッドの上限に近い → HTTP の処理スレッドが足りません。
 jboss-cli の応答時間（ミリ秒）|||収集の jboss-cli 1 回にかかった時間。負荷中も短いままなら、管理インターフェースは応答しています。|5 秒以上・応答なし (「①JVM（CLI）」の応答が 0) → JBoss の高負荷・長い GC の停止 (▲ 注意)。
+ロードアベレージ・CPU 数（JVM）|||jboss-cli (OperatingSystem MXBean) から取得した直近 1 分のロードアベレージと、JVM が認識している CPU 数 (availableProcessors)。|ロードアベレージが CPU 数を超える → CPU または I/O の待ちが発生しています。
 ヒープ使用量（MB）|||使用 (合計)・Old 使用・Eden 使用・容量 (合計)。Eden は Young GC のたびに 0 近くまで下がります。Old の谷 (回収後の値) が、使われ続けているデータの量の目安です。|Old の谷が期間の後半に上がり続ける → リーク・ヒープ不足の疑い。Old ÷ 最大ヒープ 85% 以上 → ▲ 注意。
 GC 回数（区間）|||区間の Young・Full・Concurrent (G1 の並行マーキングなど) の GC の回数。Young GC が負荷に合わせて増えるのは正常です。|Full GC が 1 回以上 → ■ 要対応。「最後の GC の原因」は区間の最後の GC のもので、同じ区間に Young GC があると Full GC の原因とは限りません。JFR があるときは GC ごとの原因を使います。
 GC 時間（区間、ミリ秒）|||区間の GC の時間。期間全体の GC 時間率 (GC 時間 ÷ 経過時間) は概況に載せます。|GC 時間率 5% 以上 → ▲ 注意 (2% 以上はやや高め)。
@@ -8900,7 +9269,10 @@ GC 時間（区間、ミリ秒）|||区間の GC の時間。期間全体の GC 
 JIT コンパイル（区間）|||区間に JIT でコンパイルしたメソッドの数とコンパイルの時間。起動直後・負荷の始めに多く、その後減るのが正常 (ウォームアップ) です。|期間の後半にも多い → ウォームアップ中のまま測定している可能性があります (測定の前にウォームアップの負荷を流します)。
 GC ごとの停止時間（ミリ秒）|||GC 1 回ごとの、アプリのスレッドが止まった最長の時間 (横軸は GC の時刻)。|200 ms 以上 → ▲ 注意 (G1 の停止目標 MaxGCPauseMillis=200 を超過)、1 秒以上 → ■ 要対応。
 GC 直後のヒープ（MB）|||GC 直後のヒープは、使われ続けているデータ (ライブデータ) の量に近い値です。最大ヒープはその 3〜4 倍が目安です。|95% 値が最大ヒープの 85% 以上 → ▲ 注意 (ヒープ不足・リーク)。下限が期間の後半に増える → リークの疑い。
-JVM の CPU（%、全 CPU）|||JVM user・JVM system・マシン全体の CPU 使用率 (この JVM が見ている CPU 全体を 100%)。|JVM の CPU が 100% 近くに張り付く → CPU 不足 (「③CPUスケジューリング」・サマリーの詳細分析: CPU で確認します)。
+JVM の CPU（%、全 CPU）|||JVM 合計 (user + system)・JVM user・JVM system・マシン全体の CPU 使用率 (この JVM が見ている CPU 全体を 100%)。|JVM の CPU が 100% 近くに張り付く → CPU 不足 (「③CPUスケジューリング」・サマリーの詳細分析: CPU で確認します)。
+CPU スロットリング（JFR、区間）|||JFR (jdk.ContainerCPUThrottling) で記録された cgroup の CPU 上限によるスロットリング回数と制限時間 (ms)。値がある環境だけ表示します。|回数・時間が 1 以上 → CPU 上限 (クォータ) で JVM が止められています (▲ 注意)。
+CPU を使ったメソッド上位（割合 %、記録全体）||棒グラフ (横棒、上位 10 件)|JFR の jdk.ExecutionSample で CPU 実行中だったメソッド上位 10 件の割合 (%)。スタック先頭のメソッドで JDK 内部を含みます。記録全体の集計で、-From / -To は反映されません。|特定のアプリメソッドや例外生成に偏っている → JMC で .jfr の呼び出し元を確認します。
+CPU を使ったメソッド上位（サンプル数、記録全体）||棒グラフ (横棒、上位 10 件)|JFR の jdk.ExecutionSample で CPU 実行中だったメソッド上位 10 件のサンプル数 (割合列が無い CSV のとき)。スタック先頭のメソッドで JDK 内部を含みます。記録全体の集計で、-From / -To は反映されません。|特定のアプリメソッドや例外生成に偏っている → JMC で .jfr の呼び出し元を確認します。
 例外の発生（毎秒）|||1 秒あたりに作られた例外 (Throwable) の数。業務で使う例外も含みます。|平均 100 件/秒 以上 → ● 参考 (スタックトレースの作成で CPU を使っています。JFR を JDK Mission Control で開いて発生源を確認します)。
 スレッドの開始・クラスのロード（区間）|||区間に開始したスレッドとロードしたクラスの数。起動直後・負荷の始めに多く、その後落ち着くのが正常です。|期間の終わりにもスレッドが作られ続ける → スレッドプールを使わずにスレッドを作る処理がある可能性があります。
 コンテキストスイッチ（毎秒、OS 全体）|||OS 全体の 1 秒あたりのコンテキストスイッチの回数。JBoss のスレッドが CPU を取り上げられた回数は「③JBossスレッド」の非自発的なコンテキストスイッチで見ます。|－
@@ -8909,19 +9281,30 @@ Java スレッドの状態（全体）|||実行可能 (RUNNABLE)・ブロック 
 DB 接続待ち・ロック待ちのスレッド|||DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッド、ブロック = ロック (synchronized) の取得待ち。0 のままが正常です。|DB 接続待ちが 1 以上 → ▲ 注意 (最大プールと、接続を長く持つ処理を確認します)。
 コードキャッシュの使用量（MB）||セグメントごと|JIT のコンパイルが進むにつれて増え、ウォームアップが終わると横ばいになるのが正常です。|満杯 (「②コードキャッシュ」の満杯の回数が 1 以上) → ■ 要対応 (-XX:ReservedCodeCacheSize を増やします)。使用率 90% 以上は満杯に近い状態です。
 ネイティブメモリ（コミット、MB）||合計と、大きい順の分類 (最大 6 つ)|JVM が確保したネイティブメモリ (ヒープを含む) の合計と、分類ごとの量。PERF_NMT=summary のときだけです。|合計が最初から 20% 以上増える → 増えている分類 (Thread = スレッドの増加、Internal・Other = ダイレクトバッファなど) を確認します (● 参考)。
-ロードアベレージ・実行中のタスク|||VM (タスク) 全体の、実行中・実行待ち・I/O 待ちのプロセスの数の平均 (1 分・5 分) と、取得した瞬間に実行中だったタスク。CPU 数と比べます。|CPU 数を超える → CPU (またはディスク I/O) を待つ処理があります。
-CPU の内訳（%、全 CPU）|||us (アプリ)・sy (カーネル)・wa (I/O 待ち)・st (steal) の割合 (VM の全 CPU を 100%)。|us + sy が 90% 以上 → VM の CPU をほぼ使い切っています。st の 95% 値 10% 以上 → ▲ 注意。wa 10% 以上 → I/O 待ちが多い時間があります。
+ロードアベレージ・実行中のタスク|||VM (タスク) 全体の、実行中・実行待ち・I/O 待ちのプロセスの数の平均 (1 分・5 分・15 分) と、取得した瞬間に実行中だったタスク。CPU 数と比べます。|CPU 数を超える → CPU (またはディスク I/O) を待つ処理があります。
+CPU の内訳（%、全 CPU）|||us (アプリ)・sy (カーネル)・wa (I/O 待ち)・st (steal)・id (アイドル) の割合 (VM の全 CPU を 100%)。|us + sy が 90% 以上 (id が 10% 以下) → VM の CPU をほぼ使い切っています。st の 95% 値 10% 以上 → ▲ 注意。wa 10% 以上 → I/O 待ちが多い時間があります。
 プロセス別の CPU（%、1 コア = 100）|||JBoss・収集処理 (jboss-cli・jstat・jcmd・perf-metrics)・その他のプロセスの %CPU (1 コア = 100%。2 コア使えば 200%)。|収集処理が大きい → このレポートのための収集の負荷です (● 参考。収集の間隔を延ばすと減ります)。
+上位スレッドの CPU（%、1 コア = 100）|||「③topスレッド」(top -H) の時刻ごとの 1 位スレッドの %CPU と上位スレッド合計の %CPU (1 コア = 100%)。特定の 1 スレッドへの偏りを見ます。|1 位スレッドが 100% 近くに張り付く → 単一スレッドのボトルネック (JIT・GC・ロック保持など)。スレッド名と TID を「③topスレッド」で確認します。
 JBoss の CPU（コア、用途別）||全体と用途ごと (HTTP 処理・HTTP I/O・EE・EJB・JBoss 内部・GC・JIT)|JBoss が区間に使った CPU (1.0 = CPU 1 個を使い切った量) と、その用途別の内訳。どの処理が CPU を使っているかを見ます。|GC が全体の 20% 以上 → ▲ 注意 (ヒープ不足・オブジェクトの作りすぎ)。全体が取り分に近い → CPU 不足 (サマリーの詳細分析: CPU)。
+JBoss の CPU（コア、補助用途別）||用途ごと (JFR・JVM 内部・その他)|主用途の線に埋もれないよう、JFR・JVM 内部・その他のスレッドが使った CPU (コア) を別軸で表示します。|JFR が大きい → JFR の記録設定や間隔を見直します。JVM 内部が大きい → セーフポイントや VM 操作を確認します。
 JBoss のスレッド数（用途別）||用途ごと|GC・JIT・HTTP I/O のスレッド数は、JVM が認識した CPU 数から決まります (④)。HTTP 処理は負荷に合わせて増えます (上限は task-max-threads)。|GC・JIT のスレッドが取り分に比べて多い → -XX:ActiveProcessorCount の指定を検討します (「④CPU判定」)。
 実行中・ディスク待ちのスレッド|||取得した瞬間に実行中 (R)・ディスク待ち (D) だった JBoss のスレッドの数。|ディスク待ちが 1 以上 → ディスク I/O の待ち (ログの出力先への書き込みなど。● 参考)。
 非自発的なコンテキストスイッチ（毎秒）|||全体・HTTP 処理・GC のスレッドが、実行中に CPU を取り上げられた回数 (毎秒)。|CPU の使用量が取り分に近い時間に多い → CPU が足りていません。
 TCP 接続（JBoss）|||確立 (受信側 = JMeter などからの接続・送信側 = DB などへの接続) と CLOSE_WAIT の数。|CLOSE_WAIT が 1 以上で残り続ける → クローズ漏れ (▲ 注意)。
 TIME_WAIT（タスク全体）・ファイル記述子|||TIME_WAIT (タスク全体) と、JBoss が開いているファイル記述子 (ソケットを含む) の数。|TIME_WAIT 1000 以上 → 接続を使い回さずに張り直しています (● 参考。JMeter の Keep-Alive を確認します)。ファイル記述子が上限の 80% 以上 → ■ 要対応。増え続ける → クローズ漏れ。
 JBoss の CPU 使用量と取り分（コア）|||JBoss 合計・アプリ・GC・JIT の CPU (コア) と、取り分 (水平の線 = タスク定義から求めたこのコンテナの vCPU)。Fargate は、ほかのコンテナが CPU を使っていなければ取り分を超えて使えます。|負荷中の 95% 値が取り分の 100% 超 (CPU の待ちがあれば 80% 超) → CPU 不足 (サマリーの詳細分析: CPU)。
-実行可能なスレッドと CPU 数|||VM 全体の実行可能なスレッド (CPU を使っている・待っている)、JBoss の実行中のスレッド、OS の CPU 数、JVM が認識した CPU 数。|実行可能なスレッドの 95% 値が CPU 数を超える → CPU の空き待ち (▲ 注意)。JVM の CPU 数が取り分の 1.5 倍を超える → GC・JIT・Undertow のスレッドが多めに作られます (④)。
+JBoss の CPU 使用率（%、対取り分）|||JBoss の CPU 使用量 (合計、コア) ÷ 取り分 (vCPU) × 100。100% が取り分ちょうどで、推奨コア数の目安は 70% です (取り分が分かる場合のみ表示)。|100% 超は取り分を超過 (他コンテナの空き分を借用)。70% 超が続くと余裕が少なくなります。
+VM の CPU 内訳（%、全 CPU）|||「③CPUスケジューリング」(/proc/stat) から取得した VM 全体の CPU 内訳: user・system・iowait・steal・idle (全 CPU = 100%)。top が無い 6 ファイル構成でも確認できます。|user + system が 90% 以上 (idle が 10% 以下) → VM の CPU をほぼ使い切っています。
+CPU の nice・割り込み（%、全 CPU）|||「③CPUスケジューリング」の nice・irq (ハードウェア割り込み)・softirq (ソフトウェア割り込み: ネットワーク・タイマーなど) の割合 (全 CPU = 100%)。|softirq が高い → ネットワーク処理やパケット数の増加を確認します。
+実行可能なスレッドと CPU 数|||VM 全体の実行可能なスレッド (CPU を使っている・待っている)、JBoss の実行中のスレッド、I/O 待ち (procs_blocked)、OS の CPU 数、JVM が認識した CPU 数。|実行可能なスレッドの 95% 値が CPU 数を超える → CPU の空き待ち (▲ 注意)。JVM の CPU 数が取り分の 1.5 倍を超える → GC・JIT・Undertow のスレッドが多めに作られます (④)。
+ロードアベレージ（1 分、CPU スケジューリング）|||「③CPUスケジューリング」(/proc/loadavg) のロードアベレージ (1 分) と OS の CPU 数。top が無い 6 ファイル構成でも確認できます。|OS の CPU 数を超える → CPU またはディスク I/O の待ちが発生しています。
 CPU の steal・iowait（%、全 CPU）|||steal = ほかの VM に CPU を取られた時間、iowait = ディスク I/O の待ちの割合 (VM の全 CPU = 100%)。|steal の 95% 値 10% 以上 → ▲ 注意。iowait 10% 以上 → I/O 待ちが多い時間があります。
-CPU の待ち（PSI）・スロットリング|||PSI some avg10 = CPU を待ったスレッドがあった時間の割合 (取得できる環境だけ。線が無い = 取得できない)、スロットリング = cgroup の CPU 上限で止められた時間。Fargate は CPU の上限を使わないため、スロットリングは通常 0 です。|PSI の 95% 値 20% 以上 → ▲ 注意。スロットリングあり → ▲ 注意。
+コンテキストスイッチ（毎秒、CPU スケジューリング）|||「③CPUスケジューリング」(/proc/stat の ctxt) の OS 全体の 1 秒あたりのコンテキストスイッチ回数。|急増し、実行可能スレッドや CPU 使用率も高い → スレッド競合・CPU 不足を確認します。
+CPU の待ち（PSI）・スロットリング|||PSI some avg10 / full avg10 = CPU を待った時間の割合 (取得できる環境だけ)、スロットリング = cgroup の CPU 上限で止められた時間 (ms)。Fargate は CPU の上限を使わないため、スロットリングは通常 0 です。|PSI some の 95% 値 20% 以上 → ▲ 注意。スロットリングあり → ▲ 注意。
+CPU の待ち時間（PSI、区間 ms）|||区間に PSI some で CPU を待った時間 (ms)。PSI の待ち時間が取得できる環境だけ表示します。|継続して増加・大きい → CPU の競合でスレッドが待たされています。
+CPU スロットリング周期（区間）|||cgroup の CPU クォータで制限された CFS 周期の数 (1 周期以上発生した場合のみ表示)。|1 以上 → CPU クォータの上限に達して止められています (▲ 注意)。
+CPU 数の比較（取り分・推奨値・JVM・OS）||棒グラフ (縦棒)|コンテナの取り分 (vCPU)・推奨 (または設定済み) ActiveProcessorCount・推奨コア数 (詳細分析)・JVM 認識 CPU 数・OS オンライン CPU 数・cgroup 上限の比較。|JVM 認識 CPU 数が取り分より大きい → -XX:ActiveProcessorCount の指定を検討します。推奨コア数が取り分より大きい → CPU 増設を検討します。
+CPU 使用量の実測サマリー（コア）||棒グラフ (集合縦棒)|「④CPU判定」の判定の裏付け (実測: JBoss 合計・うちアプリ・うち GC・うち JIT) の最大・95% 値・平均・最小 (コア)。|最大・95% 値が取り分を超えている、または GC・JIT の割合が大きい → コア数・ActiveProcessorCount・ヒープを見直します。
 @AUX|②JFR上位|CPU を使ったメソッド|CPU を使ったメソッド（実行サンプルの上位、JDK 内部を含む）
 （全体）|JFR の jdk.ExecutionSample (実行中のスレッドを一定間隔で見て、そのとき動いていたメソッドを数えたもの) の上位 50 件。|JFR の記録全体の集計で、-From / -To は反映されません。
 順位|割合の大きい順。
@@ -8984,6 +9367,19 @@ KB|読み書きした量。
 指定する場所|JBoss の JVM オプション (standalone.conf の JAVA_OPTS、またはタスク定義の環境変数 PREPEND_JAVA_OPTS)。|JAVA_OPTS を環境変数で丸ごと設定すると、standalone.conf の既定値 (-Xms・-Xmx など) が使われなくなります。
 このコンテナの CPU の取り分|タスク定義から求めた、このコンテナの CPU (vCPU) と、その求め方 (コンテナ定義の cpu、またはタスクの vCPU ÷ JVM のコンテナの数)。
 JVM が認識した CPU 数|JVM が使う CPU 数 (availableProcessors) と、OS のオンライン CPU 数・cgroup の CPU 上限。
+@AUX|④CPU判定|CPU 数の比較|CPU 数の比較
+（全体）|コンテナの取り分・推奨 (または設定済み) ActiveProcessorCount・推奨コア数 (詳細分析)・JVM 認識 CPU 数・OS オンライン CPU 数・cgroup CPU 上限を並べた表 (「グラフ」シートの棒グラフの元データ)。
+項目|比較する CPU 数の名前。
+値|数値。
+単位|vCPU・個・コア。
+補足|出典や指定オプションの補足。
+コンテナの取り分|タスク定義または cgroup クォータから求めたこのコンテナの取り分 (vCPU)。
+推奨値 (APC)|判定が「要」「要検討」のときの推奨値 (-XX:ActiveProcessorCount=N)。
+設定値 (APC)|判定が「設定済み」「要確認」のときの現在の起動引数 (-XX:ActiveProcessorCount=N)。
+推奨コア数（詳細分析）|負荷中の 95% 値から算出した必要コア数 (vCPU)。
+JVM 認識 CPU 数|JVM が認識している CPU 数 (availableProcessors / VM.info)。
+OS オンライン CPU 数|OS から見えるオンラインの CPU 数 (os.cpus_online)。
+cgroup CPU 上限|cgroup の CPU クォータから求めた上限 (コア。設定されている環境のみ)。
 @AUX|④CPU判定|判定の裏付け|判定の裏付け（性能試験中の実測）
 （全体）|取り分より JBoss の CPU 使用量が大きい・実行可能なスレッドが CPU 数を超える・非自発的な切り替えが多いときは、CPU 数を前提にしたスレッド (GC・JIT・HTTP I/O) が CPU を奪い合っています。
 項目|実測した値の名前。
@@ -9453,6 +9849,8 @@ st|steal (ほかの VM に CPU を取られた時間) の割合。
 pj|JBoss の JVM の %CPU (1 コア = 100%)。
 pc|収集処理 (jboss-cli・jstat・jcmd・perf-metrics) の %CPU の合計 (このレポートのための収集の負荷)。
 po|その他のプロセスの %CPU の合計。
+t1|同じ時刻の「③topスレッド」(os_top_threads.csv) のうち、最も CPU% が高かった 1 スレッドの値 (1 コア = 100%)。
+tsum|同じ時刻の「③topスレッド」(os_top_threads.csv) に記録された上位スレッドの CPU% の合計 (1 コア = 100%)。
 mt|VM 全体のメモリ (参考。Container Insights で確認できます)。
 mu|VM 全体の使用メモリ (参考)。
 ma|VM 全体の利用可能なメモリ (参考)。
@@ -9527,6 +9925,7 @@ gc|GC スレッドの CPU (コア)。
 jit|JIT コンパイラーのスレッドの CPU (コア)。
 sh|タスク定義から求めたこのコンテナの CPU の取り分 (vCPU。グラフの基準線)。cpu_env.csv、無ければ perf_meta.csv・collector.log から求めたときだけ。
 jv|JVM が前提にしている CPU の数 (グラフの基準線。分かるときだけ)。
+jcr|JBoss の CPU 使用量 (合計、コア) ÷ 取り分 (vCPU) × 100。100% が取り分ちょうど (取り分が分かる場合のみ)。
 jr|JBoss のスレッドのうち実行中 (R) の数。
 pr|VM 全体の実行可能なスレッドの数 (CPU を使っている・待っている)。CPU 数を超えると CPU の待ちがあります。
 pb|VM 全体の I/O 待ち (D) のスレッドの数。
