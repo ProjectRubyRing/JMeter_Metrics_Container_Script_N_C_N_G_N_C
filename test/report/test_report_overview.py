@@ -135,6 +135,63 @@ class ReportOverview(unittest.TestCase):
             metrics = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)["metrics"]
         self.assertEqual(90, metrics["req"])
 
+    def test_http_processing_mean_pairs_counters_across_missing_samples(self):
+        root = self.out.parent / "http-missing"
+        perf = root / "front/logs/intra-web/mid/task-http-missing/perf"
+        perf.mkdir(parents=True)
+        write_csv(perf / "cli_undertow.csv",
+                  "epoch,server,listener_type,listener,record_request_start_time,request-count,error-count,processing-time", [
+            (1792800000, "main", "http", "http", "true", 0, 0, 0),
+            (1792800010, "main", "http", "http", "true", 90, 0, ""),
+            (1792800020, "main", "http", "http", "true", 100, 0, 1_000_000_000),
+            (1792800030, "main", "http", "http", "true", 110, 0, 2_000_000_000),
+            (1792800040, "main", "http", "http", "false", 120, 0, 2_000_000_000),
+            (1792800050, "main", "http", "http", "true", 130, 0, 2_900_000_000),
+            (1792800060, "main", "http", "http", "true", 140, 0, 3_100_000_000),
+        ])
+        write_csv(perf / "cpu_sched.csv", "epoch,cpus,jboss_cpu_cores", [
+            (1792800000 + seconds, 2, 0.5) for seconds in range(0, 61, 10)
+        ])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-NoItemGuide", "-NoRecommendedMetrics")
+        book = next(out.rglob("perf_report_*.xlsx"))
+        with ZipFile(book) as archive:
+            metrics = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)["metrics"]
+        self.assertEqual(140, metrics["req"])
+        self.assertAlmostEqual(2200 / 120, metrics["ptime"])
+        self.assertAlmostEqual(30_000 / 140, metrics["msreq"])
+
+        truncated = root / "truncated"
+        run_report("-InputPath", perf, "-OutputPath", truncated, "-NoItemGuide",
+                   "-NoRecommendedMetrics", "-MaxRows", 3)
+        book = next(truncated.rglob("perf_report_*.xlsx"))
+        with ZipFile(book) as archive:
+            metrics = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)["metrics"]
+        self.assertEqual(100, metrics["req"])
+        self.assertNotIn("msreq", metrics)
+
+    def test_gc_rates_use_jvm_uptime_and_restart_baseline(self):
+        root = self.out.parent / "gc-uptime"
+        perf = root / "front/logs/intra-web/mid/task-gc-uptime/perf"
+        perf.mkdir(parents=True)
+        write_csv(perf / "jvm_jstat_gc.csv", "epoch,uptime_s,YGC,GCT,YGCT", [
+            (1792800000, 100, 2, 0.1, ""),
+            (1792800010, 108, 4, 0.3, 0.2),
+            (1792800020, 2, 5, 0.4, 0.6),
+            (1792800030, 6, 6, 0.5, 0.9),
+            (1792800040, 0, "", 0.1, ""),
+        ])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-NoItemGuide", "-NoRecommendedMetrics", "-MaxRows", 2)
+        book = next(out.rglob("perf_report_*.xlsx"))
+        with ZipFile(book) as archive:
+            metrics = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)["metrics"]
+        self.assertAlmostEqual(0.7 / 14, metrics["gcr"])
+        self.assertAlmostEqual(8 * 60 / 14, metrics["ygcm"])
+        self.assertAlmostEqual(150, metrics["ygca"])
+        summary = "\n".join(read_sheets(book)["サマリー"].values())
+        self.assertIn("GC 時間 0.70 秒", summary)
+
     def test_full_gc_cause_ignores_mixed_interval(self):
         """LGCC is the last GC in the interval, so a mixed Young+Full interval is not System.gc()."""
         root = self.out.parent / "fullgc"
@@ -1254,7 +1311,7 @@ class ReportOverview(unittest.TestCase):
         charts = "\n".join(sheets["グラフ"].values())
         self.assertIn("Young GC 1 回の平均停止は 9.1 ms", charts)
         self.assertIn("Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup。1 回の並行マーキングで 2 回) は 4 回", charts)
-        self.assertIn("期間全体の停止率は 0.4%", charts)  # 130 ms / 30 s
+        self.assertIn("期間全体の停止率は 0.5%", charts)  # 130 ms / 27 s
 
     def test_394_jfr_live_data_needs_an_old_collection(self):
         """3.9.4: with JFR only, the GC-after heap is the live data only when an old collection (G1Old / Full GC)

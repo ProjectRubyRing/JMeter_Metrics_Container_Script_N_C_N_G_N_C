@@ -1102,6 +1102,28 @@ public class PerfRpt {
         return d;
     }
 
+    // JVM uptime is sampled with the counter and can distinguish restarts even when the new counter is larger.
+    static double CounterInterval(string[] r, string[] p, int ei, int ui, out bool restarted) {
+        restarted = false;
+        object ua = V(r, ui), ub = V(p, ui);
+        if (ua != null && ub != null) {
+            double a = (double)ua, b = (double)ub;
+            if (a > b) return a - b;
+            if (a >= 0 && a < b) { restarted = true; return a; }
+        }
+        object ea = V(r, ei), eb = V(p, ei);
+        return ea != null && eb != null ? (double)ea - (double)eb : 0;
+    }
+
+    static bool CounterRestarted(string[] r, string[] p, int ui) {
+        object a = V(r, ui), b = V(p, ui);
+        return a != null && b != null && (double)a >= 0 && (double)a < (double)b;
+    }
+
+    static object CounterDelta(string[] r, string[] p, int ci, bool restarted) {
+        return restarted ? V(r, ci) : Dl(V(r, ci), V(p, ci));
+    }
+
     public static object Div(object a, object b) {
         object x = D(a);
         object y = D(b);
@@ -1231,37 +1253,21 @@ public class PerfRpt {
                 if (x != null && y != null && (double)y != 0) v = (double)x / (double)y * f[c];
             } else if (k == 6) {
                 if (p != null) {
-                    object x = Dl(V(r, s0), V(p, s0));
+                    object x = CounterDelta(r, p, s0, CounterRestarted(r, p, s1));
                     if (x != null) v = (double)x * f[c];
                 }
             } else if (k == 7) {
-                // 経過秒は基準の行の時刻から (値の無い行をはさんだときは、その間を含めた秒数)。
-                // 2 つ目の元の列 (s1) があれば、その列の差を経過秒にする (jstat の uptime_s = 値と同じ瞬間の JVM の稼働秒。
-                // epoch は収集側が行を受け取った時刻で 1 秒単位のため、10 秒間隔の区間では ±10% ずれ得る)。
-                // 稼働秒が戻った (JVM が再起動した) ときは、増分 (Dl) が今の値になるのに合わせて今の稼働秒を経過秒にする。
-                // 稼働秒が無い・同じときは epoch の差を使う
-                double dt = 0;
-                if (p != null && s1 >= 0) {
-                    object ua = V(r, s1);
-                    object ub = V(p, s1);
-                    if (ua != null && ub != null) {
-                        if ((double)ua > (double)ub) dt = (double)ua - (double)ub;
-                        else if ((double)ua < (double)ub && (double)ua > 0) dt = (double)ua;
-                    }
-                }
-                if (dt <= 0 && p != null && ei >= 0) {
-                    object a = V(r, ei);
-                    object b = V(p, ei);
-                    if (a != null && b != null) dt = (double)a - (double)b;
-                }
-                if (p != null && dt > 0) {
-                    object x = Dl(V(r, s0), V(p, s0));
-                    if (x != null) v = (double)x / dt * f[c];
+                if (p != null) {
+                    bool restarted;
+                    double dt = CounterInterval(r, p, ei, s1, out restarted);
+                    object x = CounterDelta(r, p, s0, restarted);
+                    if (x != null && dt > 0) v = (double)x / dt * f[c];
                 }
             } else if (k == 8) {
                 if (p != null) {
-                    object x = Dl(V(r, s0), V(p, s0));
-                    object y = Dl(V(r, s1), V(p, s1));
+                    bool restarted = s.Length > 2 && CounterRestarted(r, p, s[2]);
+                    object x = CounterDelta(r, p, s0, restarted);
+                    object y = CounterDelta(r, p, s1, restarted);
                     if (x != null && y != null && (double)y > 0) v = (double)x / (double)y * f[c];
                 }
             } else if (k == 9) {
@@ -1733,40 +1739,50 @@ public class PerfRpt {
         return any ? (object)mx : null;
     }
 
-    // 打ち切り (-MaxRows) 前の生テーブル全行に対して累積カウンターの増分合計と経過秒を同じ有効行から求める。
-    // EvalAll の delta と同じリセット処理 (Dl) と欠測行ブリッジを使う。
-    // 戻り値: { sumScaled, spanSec, validCount, deltaCount, firstEpoch, lastEpoch } (列が無ければ null)
+    // Collect totals over all rows before -MaxRows, and rate totals over intervals with a usable duration.
     public static double[] SumCounterDeltas(PerfRptTable t, string colName, double scale) {
         if (t == null || t.Rows == null) return null;
         int ci = Col(t, colName);
         if (ci < 0) return null;
-        int ei = Col(t, "epoch");
-        object prevVal = null;
-        double sum = 0;
+        int ei = Col(t, "epoch"), ui = Col(t, "uptime_s");
+        string[] prev = null;
+        double sum = 0, timedSum = 0, span = 0;
         int valid = 0, deltas = 0;
-        bool hasEp = false;
-        double firstEp = 0, lastEp = 0;
-        for (int i = 0; i < t.Rows.Count; i++) {
-            string[] r = t.Rows[i];
-            object cur = V(r, ci);
-            if (cur == null) continue;
+        foreach (string[] r in t.Rows) {
+            if (V(r, ci) == null) continue;
             valid++;
-            if (ei >= 0) {
-                object ep = V(r, ei);
-                if (ep != null) {
-                    double ed = (double)ep;
-                    if (!hasEp) { firstEp = ed; lastEp = ed; hasEp = true; }
-                    else { if (ed < firstEp) firstEp = ed; if (ed > lastEp) lastEp = ed; }
+            if (prev != null) {
+                bool restarted;
+                double elapsed = CounterInterval(r, prev, ei, ui, out restarted);
+                double delta = (double)CounterDelta(r, prev, ci, restarted) * scale;
+                sum += delta;
+                deltas++;
+                if (elapsed > 0) { timedSum += delta; span += elapsed; }
+            }
+            prev = r;
+        }
+        return new double[] { sum, span, valid, deltas, timedSum };
+    }
+
+    public static object YoungGcMeanMs(PerfRptTable table) {
+        if (table == null || table.Rows == null) return null;
+        int countCol = Col(table, "YGC"), timeCol = Col(table, "YGCT"), uptimeCol = Col(table, "uptime_s");
+        if (countCol < 0 || timeCol < 0) return null;
+        string[] prev = null;
+        double count = 0, seconds = 0;
+        foreach (string[] row in table.Rows) {
+            if (V(row, countCol) == null || V(row, timeCol) == null) continue;
+            if (prev != null) {
+                bool restarted = CounterRestarted(row, prev, uptimeCol);
+                double n = (double)CounterDelta(row, prev, countCol, restarted);
+                if (n > 0) {
+                    count += n;
+                    seconds += (double)CounterDelta(row, prev, timeCol, restarted);
                 }
             }
-            if (prevVal != null) {
-                object dl = Dl(cur, prevVal);
-                if (dl != null) { sum += (double)dl * scale; deltas++; }
-            }
-            prevVal = cur;
+            prev = row;
         }
-        double span = (valid >= 2 && hasEp && lastEp > firstEp) ? (lastEp - firstEp) : 0;
-        return new double[] { sum, span, valid, deltas, firstEp, lastEp };
+        return count > 0 ? (object)(seconds * 1000.0 / count) : null;
     }
 
     public static object SumColumn(IList rows, int col, int a, int b) {
@@ -2395,6 +2411,9 @@ function Build-Sheet($t, [string]$name, [string]$title, [string]$note, [int]$fre
         $op[$i] = [int]$o
         $ix = New-Object System.Collections.Generic.List[int]
         foreach ($nm in $s.Src) { if ($nm -ne '') { $q = $t.I[$nm]; $ix.Add($(if ($null -eq $q) { -1 } else { [int]$q })) } }
+        if ($t.Name -eq 'jvm_jstat_gc.csv' -and $t.I.ContainsKey('uptime_s') -and $s.Op -in @('delta', 'dratio')) {
+            $ix.Add([int]$t.I['uptime_s'])
+        }
         $src[$i] = $ix.ToArray()
         $f[$i] = $s.F; $dv[$i] = $s.Dv
         $tx[$i] = ($s.Fmt -eq 'text' -or $s.Fmt -eq 'textc' -or $s.Fmt -eq 'wrap')
@@ -3740,11 +3759,6 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             (C 'st' '設定' '統計' 'statistics_enabled' 'textc' 7 'raw' 'statistics_enabled'),
             (C 'rr' '設定' '処理時間の記録' 'record_request_start_time' 'textc' 10 'raw' 'record_request_start_time')
         ) @('server', 'listener_type', 'listener')
-        # 処理時間を記録していないリスナーの 0 は「不明」なので空欄にする
-        if ($sh.C.ContainsKey('rr')) {
-            $ci = [int]$sh.C['rr'] - 1
-            foreach ($row in $sh.Rows) { if ([string]$row[$ci] -ne 'true') { foreach ($id in @('avg', 'max')) { if ($sh.C.ContainsKey($id)) { $row[[int]$sh.C[$id] - 1] = $null } } } }
-        }
         Add-CF $sh 'er' 'gt' '0' 0; Add-CF $sh 'erp' 'gt' '0' 1
         Put 'web' $sh
     }
@@ -4267,6 +4281,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $rpsBy = @{}; $rtBy = @{}; $rtEst = $null; $rtSt = $null; $rtN = 0; $rtSrc = ''; $rtLAvg = $null; $rtLamAvg = $null
     $sh = $SM['web']
     if ($null -ne $sh) {
+        $httpRaw = $TB['cli_undertow']
+        $httpGroups = Group-By $httpRaw @('server', 'listener_type', 'listener')
         foreach ($g in $sh.Groups) {
             $gParts = @($g.Key -split "`t")
             $srvName = $(if ($gParts.Count -ge 1) { [string]$gParts[0] } else { '' })
@@ -4281,6 +4297,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $rrCol = $(if ($sh.C.ContainsKey('rr')) { [int]$sh.C['rr'] - 1 } else { -1 })
             $avgCol = $(if ($sh.C.ContainsKey('avg')) { [int]$sh.C['avg'] - 1 } else { -1 })
             $reqCol = $(if ($sh.C.ContainsKey('rq')) { [int]$sh.C['rq'] - 1 } else { -1 })
+            $maxCol = $(if ($sh.C.ContainsKey('max')) { [int]$sh.C['max'] - 1 } else { -1 })
+            $rawRows = $httpGroups[$g.Key]
+            $prevReq = $null; $prevNs = $null
             for ($i = $g.Start; $i -le $g.End; $i++) {
                 $row = $sh.Rows[$i]
                 $rrVal = $(if ($rrCol -ge 0 -and $null -ne $row[$rrCol]) { ([string]$row[$rrCol]).Trim().ToLowerInvariant() } else { '' })
@@ -4295,9 +4314,28 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                     $unkRows++
                     if ($null -ne $rv -and $rv -gt 0) { $unkReq += $rv }
                 }
-                if ($rrVal -eq 'true' -and $avgCol -ge 0 -and $null -ne $row[$avgCol] -and $null -ne $rv -and $rv -gt 0) {
-                    $count += $rv; $elapsedMs += ([double]$row[$avgCol]) * $rv
+                if ($rrCol -lt 0) { continue }
+                if ($rrVal -ne 'true' -and $maxCol -ge 0) { $row[$maxCol] = $null }
+                if ($avgCol -lt 0) { continue }
+                $row[$avgCol] = $null
+                $rawRow = $rawRows[$i - $g.Start]
+                $reqNow = $PerfRpt::GD($httpRaw, $rawRow, 'request-count')
+                $nsNow = $PerfRpt::GD($httpRaw, $rawRow, 'processing-time')
+                # 両カウンターの観測区間を揃え、丸め前の処理時間を合算する。
+                if ($rrVal -ne 'true') {
+                    if ($rrVal -ne '' -or $null -ne $reqNow -or $null -ne $nsNow) { $prevReq = $null; $prevNs = $null }
+                    continue
                 }
+                if ($null -eq $reqNow -or $null -eq $nsNow) { continue }
+                if ($null -ne $prevReq) {
+                    $reqDelta = $PerfRpt::Dl($reqNow, $prevReq)
+                    $msDelta = $PerfRpt::Dl($nsNow, $prevNs) * 0.000001
+                    if ($reqDelta -gt 0) {
+                        $count += $reqDelta; $elapsedMs += $msDelta
+                        $row[$avgCol] = [Math]::Round($msDelta / $reqDelta, $ROUND['dec2'])
+                    }
+                }
+                $prevReq = $reqNow; $prevNs = $nsNow
             }
             $recState = 'unknown'
             if (($recReq + $unrecReq + $unkReq) -gt 0) {
@@ -4507,17 +4545,19 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -eq $rawJs) { return $null }
         $r = [PerfRpt]::SumCounterDeltas($rawJs, $col, $scale)
         if ($null -eq $r -or $r[3] -lt 1) { return $null }
-        return [pscustomobject]@{ Sum = [double]$r[0]; Span = [double]$r[1]; Valid = [int]$r[2]; Deltas = [int]$r[3] }
+        return [pscustomobject]@{ Sum = [double]$r[0]; Span = [double]$r[1]; Valid = [int]$r[2]; TimedSum = [double]$r[4] }
     }
     $jsD_fgc = JsFullDelta 'FGC' 1.0
     $jsD_fgt = JsFullDelta 'FGCT' 1000.0
     $jsD_ygc = JsFullDelta 'YGC' 1.0
     $jsD_ygt = JsFullDelta 'YGCT' 1000.0
+    $yaAll = $PerfRpt::YoungGcMeanMs($rawJs)
     $jsD_cgc = JsFullDelta 'CGC' 1.0
     $jsD_gct = JsFullDelta 'GCT' 1000.0
     $jsD_spt = JsFullDelta 'SPT' 1000.0
     $jsD_cmp = JsFullDelta 'CMP' 1.0
     $jsD_cmt = JsFullDelta 'CMPT' 1000.0
+    $gtEl = $null; $sptEl = $null
     $sh = $SM['js']
     if ($null -ne $sh) {
         $jsTruncNote = $(if ($sh.Truncated) { '（※シート表示は先頭 ' + $MaxRows + ' 行、この値は指定期間の全 ' + $rawJs.Rows.Count + ' 行から算出）' } else { '' })
@@ -4526,9 +4566,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $fgt = $(if ($null -ne $jsD_fgt) { $jsD_fgt.Sum } else { $null })
         $ynFull = $(if ($null -ne $jsD_ygc) { $jsD_ygc.Sum } else { $null })
         $ytFull = $(if ($null -ne $jsD_ygt) { $jsD_ygt.Sum } else { $null })
-        $gt = $(if ($null -ne $jsD_gct) { $jsD_gct.Sum } else { $null })
+        $gt = $(if ($null -ne $jsD_gct) { $jsD_gct.TimedSum } else { $null })
         $gtEl = $(if ($null -ne $jsD_gct -and $jsD_gct.Valid -ge 2 -and $jsD_gct.Span -gt 0) { $jsD_gct.Span } else { $null })
-        $spt = $(if ($null -ne $jsD_spt) { $jsD_spt.Sum } else { $null })
+        $spt = $(if ($null -ne $jsD_spt) { $jsD_spt.TimedSum } else { $null })
         $sptEl = $(if ($null -ne $jsD_spt -and $jsD_spt.Valid -ge 2 -and $jsD_spt.Span -gt 0) { $jsD_spt.Span } else { $null })
         $op = ColStat $sh 'op'; $opm = ColStat $sh 'opm'; $ya = ColStat $sh 'ya'
         if ($null -ne $fgc -and $fgc -gt 0) { AddF 3 'GC' ('Full GC が ' + (N0 $fgc) + ' 回発生しました (合計 ' + (N0 $fgt) + ' ms)。ヒープ不足・メタスペース不足・System.gc() の呼び出しを確認してください。' + $jsTruncNote) }
@@ -4540,9 +4580,6 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         KRow 'ヒープ・GC（jstat）' 'ヒープ使用量' (ColStat $sh 'hu') 'MB' ('容量 最大 ' + (N0 (ColMax $sh 'hc')) + ' MB') 'dec1'
         KRow 'ヒープ・GC（jstat）' 'Old 使用量' (ColStat $sh 'ou') 'MB' $(if ($null -ne $opm) { '最大ヒープに対して 最大 ' + (P0 $opm.Max) } elseif ($null -ne $op) { 'Old 使用率 (OU÷OC) 最大 ' + (P0 $op.Max) } else { '' }) 'dec1'
         KRow 'ヒープ・GC（jstat）' 'メタスペース使用量' (ColStat $sh 'mu') 'MB' '' 'dec1'
-        # 平均停止は期間の Young GC の時間の合計 ÷ 回数 (区間の平均の単純平均は、GC の少ない区間の値を重く数えるため使わない。
-        # 詳細分析: ヒープの「GC」・比較サマリーの「Young GC の平均停止」と同じ値)
-        $yaAll = $(if ($null -ne $ynFull -and $ynFull -gt 0 -and $null -ne $ytFull) { $ytFull / $ynFull } else { $null })
         KOne 'ヒープ・GC（jstat）' 'Young GC 回数' $ynFull '回' ('合計 ' + (N0 $ytFull) + ' ms・平均停止 ' + $(if ($null -ne $yaAll) { (N1 $yaAll) + ' ms' + $(if ($null -ne $ya) { ' (区間ごとの平均の最大 ' + (N1 $ya.Max) + ' ms)' } else { '' }) } else { '－' }) + $jsTruncNote) 'int'
         KOne 'ヒープ・GC（jstat）' 'Full GC 回数' $fgc '回' ('合計 ' + (N0 $fgt) + ' ms' + $jsTruncNote) 'int'
         if ($null -ne $gtEl -and $null -ne $gt) { KOne 'ヒープ・GC（jstat）' 'GC 時間率（期間全体）' ([Math]::Round($gt / 1000.0 / $gtEl * 100, 3)) '%' ('GC 時間 ' + (N2 ($gt / 1000.0)) + ' 秒 ÷ 経過 ' + (N0 $gtEl) + ' 秒' + $jsTruncNote) 'dec2' }
@@ -4938,7 +4975,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # 1 リクエストあたりの CPU 時間 (JBoss の CPU 時間の合計 ÷ リクエスト数)
     $aReq = $httpRequests
     $aCpuSec = $null
-    if ($TB.ContainsKey('cpu_sched')) {
+    if ($TB.ContainsKey('cpu_sched') -and $null -ne $SM['web'] -and -not $SM['web'].Truncated) {
         $t = $TB['cpu_sched']; $qPe = $null; $qSum = 0.0; $qAny = $false
         foreach ($r in $t.Rows) {
             $qe = $PerfRpt::GD($t, $r, 'epoch'); $qv = $PerfRpt::GD($t, $r, 'jboss_cpu_cores')
@@ -5140,12 +5177,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     # GC (打ち切り前の raw jvm_jstat_gc 全行の増分合計と同一有効行スパンを使用。JFR があれば Full GC は GC の名前で数え直す)
     $gYn = $(if ($null -ne $jsD_ygc) { $jsD_ygc.Sum } else { $null })
-    $gYt = $(if ($null -ne $jsD_ygt) { $jsD_ygt.Sum } else { $null })
     $gFn = $(if ($null -ne $jsD_fgc) { $jsD_fgc.Sum } else { $null })
     $gCn = $(if ($null -ne $jsD_cgc) { $jsD_cgc.Sum } else { $null })
-    $gGt = $(if ($null -ne $jsD_gct) { $jsD_gct.Sum } else { $null })
-    $gEl = $(if ($null -ne $jsD_gct -and $jsD_gct.Valid -ge 2 -and $jsD_gct.Span -gt 0) { $jsD_gct.Span } else { $null })
-    $gRate = $null; if ($null -ne $gGt -and $null -ne $gEl -and $gEl -gt 0) { $gRate = $gGt / 1000.0 / $gEl }
+    $gRate = $null
+    if ($null -ne $gtEl) { $gRate = $gt / 1000.0 / $gtEl }
+    $youngInterval = $null
+    if ($null -ne $jsD_ygc -and $jsD_ygc.TimedSum -gt 0) { $youngInterval = $jsD_ygc.Span / $jsD_ygc.TimedSum }
     $gRateS = ColStat $shJs 'gr'; $gYa = ColStat $shJs 'ya'; $gLp = ColStat $shJg 'lp'
     $gFullSys = 0.0; $gFullOther = 0.0
     if ($null -ne $shJs -and $shJs.C.ContainsKey('fn')) {
@@ -5300,7 +5337,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         if ($null -ne $shJs) {
             $qt = @()
-            $qt += 'Young GC ' + (N0 $gYn) + ' 回 (' + $(if ($gYn -gt 0 -and $null -ne $gEl) { '平均 ' + (N1 ($gEl / $gYn)) + ' 秒に 1 回、平均停止 ' + (N1 ($gYt / $gYn)) + ' ms' } else { '平均停止 －' }) + $(if ($null -ne $gYa) { '・区間の最大 ' + (N1 $gYa.Max) + ' ms' } else { '' }) + ')'
+            $qt += 'Young GC ' + (N0 $gYn) + ' 回 (' + $(if ($null -ne $yaAll) { $(if ($null -ne $youngInterval) { '平均 ' + (N1 $youngInterval) + ' 秒に 1 回、' } else { '' }) + '平均停止 ' + (N1 $yaAll) + ' ms' } else { '平均停止 －' }) + $(if ($null -ne $gYa) { '・区間の最大 ' + (N1 $gYa.Max) + ' ms' } else { '' }) + ')'
             $qt += 'Full GC ' + (N0 ($gFullOther + $gFullSys)) + ' 回' + $(if ($gFullSys -gt 0) { ' (うち System.gc() ' + (N0 $gFullSys) + ' 回)' } else { '' })
             # (jstat の CGC は並行マーキングの中の停止 (G1 の Remark・Cleanup) の回数で、並行マーキングの回数ではない。JFR があれば並行マーキングの回数も書く)
             if ($aGcName -eq 'G1' -or $gCn -gt 0) { $qt += 'Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup) ' + (N0 $gCn) + ' 回' + $(if ($jfrConcN -gt 0) { '・並行マーキング ' + (N0 $jfrConcN) + ' 回 (JFR)' } else { '' }) }
@@ -5311,7 +5348,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $aAlloc) {
             $t11 = 'JFR の GC の記録 (GC ' + (N0 $aAlloc.N) + ' 回) から、GC と GC の間に新しく作られたオブジェクトの量 (GC 前のヒープ − 直前の GC 後のヒープ) の合計 ' + (N0 $aAlloc.Mb) + ' MB ÷ ' + (N0 $aAlloc.Sec) + ' 秒。'
             if ($null -ne $aAlloc.PerReqKb) { $t11 += '1 リクエストあたり約 ' + $(if ($aAlloc.PerReqKb -ge 1024) { (N1 ($aAlloc.PerReqKb / 1024.0)) + ' MB' } else { (N0 $aAlloc.PerReqKb) + ' KB' }) + ' (平均 ' + (N1 $aAlloc.Rps) + ' 件/秒)。' }
-            if ($gYn -gt 0 -and $null -ne $gEl -and $gEl -gt 0) { $t11 += 'Young GC は平均 ' + (N1 ($gEl / $gYn)) + ' 秒に 1 回です。' }
+            if ($null -ne $youngInterval) { $t11 += 'Young GC は平均 ' + (N1 $youngInterval) + ' 秒に 1 回です。' }
             $t11 += '割り当てが多いほど Young GC が増え、GC の CPU も増えます。ヒープを広げると GC の回数は減りますが、割り当ての量そのものは減りません。大きな文字列の連結・不要なコピー・大量の一時オブジェクト (ログの文字列の組み立てなど) を減らすと、GC の負担を根本から下げられます (JFR の jdk.ObjectAllocationSample を JDK Mission Control で見ると、割り当ての多い場所が分かります)。'
             ARow $AnaHeap '割り当て速度' ('約 ' + (N0 $aAlloc.Rate) + ' MB/秒' + $(if ($null -ne $aAlloc.PerReqKb) { '・' + $(if ($aAlloc.PerReqKb -ge 1024) { (N1 ($aAlloc.PerReqKb / 1024.0)) + ' MB' } else { (N0 $aAlloc.PerReqKb) + ' KB' }) + ' / リクエスト' } else { '' })) $t11
         }
@@ -7214,9 +7251,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     DgSet 'live' $aLive
     if ($null -ne $SM['js']) {
         $shJ = $SM['js']
-        if ($null -ne $jsD_gct -and $jsD_gct.Valid -ge 2 -and $jsD_gct.Span -gt 0) { DgSet 'gcr' ($jsD_gct.Sum / 1000.0 / $jsD_gct.Span) }
-        if ($null -ne $jsD_ygc -and $jsD_ygc.Valid -ge 2 -and $jsD_ygc.Span -gt 0) { DgSet 'ygcm' ($jsD_ygc.Sum / ($jsD_ygc.Span / 60.0)) }
-        if ($null -ne $jsD_ygc -and $jsD_ygc.Sum -gt 0 -and $null -ne $jsD_ygt) { DgSet 'ygca' ($jsD_ygt.Sum / $jsD_ygc.Sum) }
+        DgSet 'gcr' $gRate
+        if ($null -ne $jsD_ygc -and $jsD_ygc.Valid -ge 2 -and $jsD_ygc.Span -gt 0) { DgSet 'ygcm' ($jsD_ygc.TimedSum / ($jsD_ygc.Span / 60.0)) }
+        DgSet 'ygca' $yaAll
         if ($null -ne $jsD_fgc) { DgSet 'fgc' $jsD_fgc.Sum }
         DgSet 'meta' (ColMax $shJ 'mu')
     }
@@ -9788,7 +9825,7 @@ mc|メタスペースの容量。
 cu|圧縮クラス空間 (Compressed Class Space) の使用量。
 yn|区間の Young GC の回数。
 yt|区間の Young GC の時間 (秒をミリ秒に換算)。
-ya|区間の Young GC 1 回あたりの平均停止時間 (区間の Young GC の時間 ÷ 回数)。期間全体の平均停止は、サマリーの主要指標の備考 (期間の合計 ÷ 回数) にあります。
+ya|区間の Young GC 1 回あたりの平均停止時間 (区間の Young GC の時間 ÷ 回数)。期間全体の平均停止は、時間と回数の両方が得られた同じ区間の増分合計から求め、サマリーの主要指標の備考に載せます。
 fn|区間の Full GC の回数。
 ft|区間の Full GC の時間。
 cn|区間の Concurrent GC の停止の回数 (jstat の CGC)。G1 では並行マーキングの中でアプリを止める Remark・Cleanup の回数で、1 回の並行マーキングで 2 回増えます (並行マーキングの回数ではありません)。
