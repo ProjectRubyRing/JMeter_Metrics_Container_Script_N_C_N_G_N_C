@@ -1191,6 +1191,88 @@ class ReportOverview(unittest.TestCase):
         ):
             self.assertEqual(2, title_counts.get(metric_label, 0), metric_label)
 
+    def test_394_stats_off_pool_is_not_unused(self):
+        """3.9.4: a data source whose pool statistics stay disabled (every counter 0) is "cannot judge", not "unused":
+        no 0 is shown as a measured value, the statistics are asked for, and the comparison summary does not count
+        it as a pool without waits."""
+        root = self.out.parent / "statsoff"
+        t0 = 1792800000
+        hdr = "epoch,ds_type,ds_name,statistics_enabled,max_pool_size,InUseCount,ActiveCount,AvailableCount,WaitCount,BlockingFailureCount,TotalBlockingTime,TotalUsageTime"
+        for task in ("task-off1", "task-off2"):
+            perf = root / f"front/logs/intra-web/mid/{task}/perf"
+            perf.mkdir(parents=True)
+            write_csv(perf / "cli_datasource.csv", hdr,
+                      [(t0 + 10 * i, "ds", "OffDS", "false", 10, 0, 0, 0, 0, 0, 0, 0) for i in range(4)])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide")
+        book = next(out.glob("05_イントラWEBコンテナ-フロント/perf_report_*task-off1.xlsx"))
+        text = "\n".join(read_sheets(book)["サマリー"].values())
+        self.assertNotIn("使われなかったデータソース", text)
+        self.assertIn("詳細分析: DB 接続プール「OffDS」", text)
+        self.assertIn("判断できません (統計が無効)", text)
+        self.assertIn("不明 (統計が無効)", text)
+        self.assertIn("OffDS (統計無効)", text)
+        self.assertNotIn("同時使用 最大 0 / 10", text)
+        self.assertIn("プールの統計（「OffDS」の statistics-enabled=true）", text)
+        self.assertIn("/subsystem=datasources/data-source=OffDS/statistics=pool:write-attribute(name=statistics-enabled,value=true)", text)
+        with ZipFile(book) as archive:
+            metrics = json.loads(ET.fromstring(archive.read("customXml/item1.xml")).text)["metrics"]
+        for key in ("dbwait", "dbfail", "dbus", "dbin"):
+            self.assertNotIn(key, metrics)
+        summary = "\n".join(read_sheets(next(out.glob("01_全体サマリーレポート/perf_summary_*.xlsx")))["サマリー"].values())
+        self.assertIn("OffDS: プールの統計が無効 (2/2 タスク", summary)
+        self.assertIn("2/2 タスクでプール統計が無効", summary)
+        self.assertNotIn("OffDS: 最大 0/10", summary)
+
+    def test_394_jstat_concurrent_pauses_weighted_young_pause_and_uptime_rate(self):
+        """3.9.4: jstat CGC counts the Remark / Cleanup pauses (2 per G1 concurrent cycle), not the cycles; the Young GC
+        average pause is the period total ÷ count (not the mean of the interval averages); the interval GC and safepoint
+        ratios divide by the JVM uptime between the samples (the epoch is the second the collector read the line)."""
+        t = 1792800000
+        hdr = "epoch,uptime_s,YGC,YGCT,FGC,FGCT,CGC,CGCT,GCT,SPT,EU,EC,S0U,S1U,S0C,S1C,OU,OC"
+        rows = [
+            (t, 100.0, 0, 0.000, 0, 0.0, 0, 0.000, 0.000, 0.000, 1024, 4096, 0, 0, 0, 1024, 20480, 40960),
+            (t + 10, 109.0, 10, 0.050, 0, 0.0, 2, 0.004, 0.054, 0.060, 1024, 4096, 0, 0, 0, 1024, 20480, 40960),
+            (t + 20, 118.0, 11, 0.100, 0, 0.0, 2, 0.004, 0.104, 0.120, 1024, 4096, 0, 0, 0, 1024, 20480, 40960),
+            (t + 30, 127.0, 11, 0.100, 0, 0.0, 4, 0.010, 0.110, 0.130, 1024, 4096, 0, 0, 0, 1024, 20480, 40960),
+        ]
+        sheets = self._single_task("jstat394", {
+            "jvm_jstat_gc.csv": (hdr, rows),
+            "cli_jvm.csv": ("epoch,heap_used,heap_committed,heap_max", [(t + 10 * i, 30 * 1048576, 64 * 1048576, 256 * 1048576) for i in range(4)]),
+        })
+        js = sheets["②ヒープ・GC（jstat）"]
+        # 0.054 / 9.0 s, 0.050 / 9.0 s, 0.006 / 9.0 s (with the epoch it would be 0.0054, 0.005, 0.0006)
+        self.assertEqual(["", "0.006", "0.0056", "0.0007"], self._column(js, "Δ GCT÷Δ uptime_s"))
+        self.assertEqual(["", "0.0067", "0.0067", "0.0011"], self._column(js, "Δ SPT÷Δ uptime_s"))
+        self.assertIn("並行して動く時間は含みません", js["A2"])
+        text = "\n".join(sheets["サマリー"].values())
+        # 100 ms / 11 GCs = 9.1 ms (the mean of the interval averages 5.0 and 50.0 would be 27.5 ms)
+        self.assertIn("平均停止 9.1 ms (区間ごとの平均の最大 50.0 ms)", text)
+        self.assertNotIn("27.5", text)
+        self.assertIn("Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup) 4 回", text)
+        self.assertNotIn("並行マーキング (Concurrent)", text)
+        charts = "\n".join(sheets["グラフ"].values())
+        self.assertIn("Young GC 1 回の平均停止は 9.1 ms", charts)
+        self.assertIn("Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup。1 回の並行マーキングで 2 回) は 4 回", charts)
+        self.assertIn("期間全体の停止率は 0.4%", charts)  # 130 ms / 30 s
+
+    def test_394_jfr_live_data_needs_an_old_collection(self):
+        """3.9.4: with JFR only, the GC-after heap is the live data only when an old collection (G1Old / Full GC)
+        happened; with Young GCs only it is an upper bound, as with jstat."""
+        t = 1792800000000
+        hdr = "epoch_ms,gc_id,name,cause,sum_of_pauses_ms,longest_pause_ms,duration_ms,heap_before_mb,heap_after_mb,heap_committed_mb"
+        afters = [20, 25, 30, 35, 40, 45, 50, 55, 60]
+        young = [(t + 2000 * i, i + 1, "G1New", "G1 Evacuation Pause", 3.0, 3.0, 3.0, a + 30, a, 128) for i, a in enumerate(afters)]
+        jvm = ("epoch,heap_used,heap_committed,heap_max", [(1792800000 + 5 * i, 40 * 1048576, 128 * 1048576, 256 * 1048576) for i in range(5)])
+        only_young = "\n".join(self._single_task("jfr394young", {"jfr_gc.csv": (hdr, young), "cli_jvm.csv": jvm})["サマリー"].values())
+        self.assertIn("60 MB 以下 (23% 以下)", only_young)
+        self.assertIn("GC 直後のヒープの最大値を上限として扱いました", only_young)
+        mixed = young[:2] + [(t + 2000 + 500, 90, "G1Old", "G1 Evacuation Pause", 4.0, 3.9, 40.0, 60, 32, 128)] + young[2:]
+        with_old = "\n".join(self._single_task("jfr394old", {"jfr_gc.csv": (hdr, mixed), "cli_jvm.csv": jvm})["サマリー"].values())
+        self.assertIn("約 50 MB (最大ヒープの 20%)", with_old)
+        self.assertIn("期間中に Old の回収 (並行マーキング 1 回 (JFR)) あり", with_old)
+        self.assertNotIn("上限として扱いました", with_old)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

@@ -242,7 +242,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.9.3'
+$Version = '3.9.4'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -1235,9 +1235,21 @@ public class PerfRpt {
                     if (x != null) v = (double)x * f[c];
                 }
             } else if (k == 7) {
-                // 経過秒は基準の行の時刻から (値の無い行をはさんだときは、その間を含めた秒数)
+                // 経過秒は基準の行の時刻から (値の無い行をはさんだときは、その間を含めた秒数)。
+                // 2 つ目の元の列 (s1) があれば、その列の差を経過秒にする (jstat の uptime_s = 値と同じ瞬間の JVM の稼働秒。
+                // epoch は収集側が行を受け取った時刻で 1 秒単位のため、10 秒間隔の区間では ±10% ずれ得る)。
+                // 稼働秒が戻った (JVM が再起動した) ときは、増分 (Dl) が今の値になるのに合わせて今の稼働秒を経過秒にする。
+                // 稼働秒が無い・同じときは epoch の差を使う
                 double dt = 0;
-                if (p != null && ei >= 0) {
+                if (p != null && s1 >= 0) {
+                    object ua = V(r, s1);
+                    object ub = V(p, s1);
+                    if (ua != null && ub != null) {
+                        if ((double)ua > (double)ub) dt = (double)ua - (double)ub;
+                        else if ((double)ua < (double)ub && (double)ua > 0) dt = (double)ua;
+                    }
+                }
+                if (dt <= 0 && p != null && ei >= 0) {
                     object a = V(r, ei);
                     object b = V(p, ei);
                     if (a != null && b != null) dt = (double)a - (double)b;
@@ -2290,7 +2302,7 @@ function C([string]$id, [string]$cat, [string]$label, [string]$key, [string]$fmt
     # Only formula definitions use commas as separators. A single CSV header can itself contain a comma.
     [string[]]$sources = @()
     if ($src -ne '') {
-        if ($op -in @('sum', 'diff', 'ratio', 'dratio', 'join')) { $sources = $src.Split(',') }
+        if ($op -in @('sum', 'diff', 'ratio', 'dratio', 'join', 'rate')) { $sources = $src.Split(',') }
         else { $sources = @($src) }
     }
     return [pscustomobject]@{ Id = $id; Cat = $cat; Label = $label; Key = $key; Fmt = $fmt; W = $w; Op = $op; Src = $sources; F = $f; Dv = $dv }
@@ -2332,6 +2344,9 @@ function Get-CsvSpecs($t, [object[]]$specs) {
         } elseif ($s.Op -eq 'join') {
             if ($present.Count -eq 0) { continue }
             if ($present.Count -lt $s.Src.Count) { $s.Src = $present; $s.Key = $present -join ' / ' }
+        } elseif ($s.Op -eq 'rate' -and $s.Src.Count -eq 2 -and $t.I.ContainsKey($s.Src[0]) -and -not $t.I.ContainsKey($s.Src[1])) {
+            # 2 つ目 (経過秒の元の列) が無い CSV は、epoch の差を経過秒にする
+            $s.Src = @($s.Src[0])
         } elseif ($present.Count -ne $s.Src.Count) { continue }
         if ($s.Op -in @('time', 'timems')) { $used['timestamp'] = $true; $used['epoch'] = $true }
         # 表示定義のある列 (増分・比率・合計などの計算に使う列を含む) は「CSV 原文」に重ねて載せない。
@@ -3840,7 +3855,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # ==================== ② jstat / jcmd / JFR ====================
     if ($TB.ContainsKey('jvm_jstat_gc')) {
         Write-Info '集計: ② ヒープ・GC（jstat）'
-        $sh = Build-Sheet $TB['jvm_jstat_gc'] '②ヒープ・GC（jstat）' 'ヒープ・GC・セーフポイント・JIT（jstat、時系列）' ('② jstat' + (MT 'jvm.jstat_option' ' ({0})') + '。容量・使用量は MB、GC の「区間」は前回の行からの増分、GC 時間率 = 区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安) です。セーフポイント停止は GC 以外 (コードの最適化の取り消し・スレッドダンプなど) の停止も含みます。Full GC・Old 使用率 85% 以上・GC 時間率 5% 以上は濃淡で表示します。') 1 $T2 @(
+        $sh = Build-Sheet $TB['jvm_jstat_gc'] '②ヒープ・GC（jstat）' 'ヒープ・GC・セーフポイント・JIT（jstat、時系列）' ('② jstat' + (MT 'jvm.jstat_option' ' ({0})') + '。容量・使用量は MB、GC の「区間」は前回の行からの増分、GC 時間率 = 区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安。経過時間は JVM の稼働秒の差) です。Concurrent は G1 の並行マーキングの中でアプリを止める停止 (Remark・Cleanup。1 回の並行マーキングで 2 回) の回数・時間で、並行して動く時間は含みません。セーフポイント停止は GC 以外 (コードの最適化の取り消し・スレッドダンプなど) の停止も含みます。Full GC・Old 使用率 85% 以上・GC 時間率 5% 以上は濃淡で表示します。') 1 $T2 @(
             (CT), (C 'up' '基本' 'JVM 稼働(秒)' 'uptime_s' 'dec1' 10 'raw' 'uptime_s'),
             (C 'hu' 'ヒープ（MB）' '使用（合計）' 'EU+S0U+S1U+OU' 'dec1' 10 'sum' 'EU,S0U,S1U,OU' $KM),
             (C 'hc' 'ヒープ（MB）' '容量（合計）' 'EC+S0C+S1C+OC' 'dec1' 10 'sum' 'EC,S0C,S1C,OC' $KM),
@@ -3863,12 +3878,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             (C 'cn' 'GC（区間）' 'Concurrent 回数' 'Δ CGC' 'int' 10 'delta' 'CGC'),
             (C 'ct' 'GC（区間）' 'Concurrent 時間 ms' 'Δ CGCT' 'dec1' 10 'delta' 'CGCT' 1000),
             (C 'gt' 'GC（区間）' 'GC 時間 ms' 'Δ GCT' 'dec1' 9 'delta' 'GCT' 1000),
-            (C 'gr' 'GC（区間）' 'GC 時間率' 'Δ GCT÷経過' 'pct' 9 'rate' 'GCT'),
+            (C 'gr' 'GC（区間）' 'GC 時間率' 'Δ GCT÷Δ uptime_s' 'pct' 9 'rate' 'GCT,uptime_s'),
             (C 'lc' 'GC（区間）' '最後の GC の原因' 'LGCC' 'text' 22 'raw' 'LGCC'),
             (C 'spn' 'セーフポイント（区間）' '回数' 'Δ SPN' 'int' 7 'delta' 'SPN'),
             (C 'spt' 'セーフポイント（区間）' '停止 ms' 'Δ SPT' 'dec1' 9 'delta' 'SPT' 1000),
             (C 'sps' 'セーフポイント（区間）' '同期待ち ms' 'Δ SPS' 'dec1' 9 'delta' 'SPS' 1000),
-            (C 'spr' 'セーフポイント（区間）' '停止率' 'Δ SPT÷経過' 'pct' 8 'rate' 'SPT'),
+            (C 'spr' 'セーフポイント（区間）' '停止率' 'Δ SPT÷Δ uptime_s' 'pct' 8 'rate' 'SPT,uptime_s'),
             (C 'cmp' 'JIT（区間）' 'コンパイル数' 'Δ CMP' 'int' 9 'delta' 'CMP'),
             (C 'cmt' 'JIT（区間）' 'コンパイル時間 ms' 'Δ CMPT' 'dec1' 10 'delta' 'CMPT' 1000),
             (C 'thr' 'スレッド・クラス' 'ライブスレッド' 'THR' 'int' 9 'raw' 'THR'),
@@ -4525,7 +4540,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         KRow 'ヒープ・GC（jstat）' 'ヒープ使用量' (ColStat $sh 'hu') 'MB' ('容量 最大 ' + (N0 (ColMax $sh 'hc')) + ' MB') 'dec1'
         KRow 'ヒープ・GC（jstat）' 'Old 使用量' (ColStat $sh 'ou') 'MB' $(if ($null -ne $opm) { '最大ヒープに対して 最大 ' + (P0 $opm.Max) } elseif ($null -ne $op) { 'Old 使用率 (OU÷OC) 最大 ' + (P0 $op.Max) } else { '' }) 'dec1'
         KRow 'ヒープ・GC（jstat）' 'メタスペース使用量' (ColStat $sh 'mu') 'MB' '' 'dec1'
-        KOne 'ヒープ・GC（jstat）' 'Young GC 回数' $ynFull '回' ('合計 ' + (N0 $ytFull) + ' ms・平均停止 ' + $(if ($null -ne $ya) { (N1 $ya.Avg) + ' ms (最大 ' + (N1 $ya.Max) + ' ms)' } else { '－' }) + $jsTruncNote) 'int'
+        # 平均停止は期間の Young GC の時間の合計 ÷ 回数 (区間の平均の単純平均は、GC の少ない区間の値を重く数えるため使わない。
+        # 詳細分析: ヒープの「GC」・比較サマリーの「Young GC の平均停止」と同じ値)
+        $yaAll = $(if ($null -ne $ynFull -and $ynFull -gt 0 -and $null -ne $ytFull) { $ytFull / $ynFull } else { $null })
+        KOne 'ヒープ・GC（jstat）' 'Young GC 回数' $ynFull '回' ('合計 ' + (N0 $ytFull) + ' ms・平均停止 ' + $(if ($null -ne $yaAll) { (N1 $yaAll) + ' ms' + $(if ($null -ne $ya) { ' (区間ごとの平均の最大 ' + (N1 $ya.Max) + ' ms)' } else { '' }) } else { '－' }) + $jsTruncNote) 'int'
         KOne 'ヒープ・GC（jstat）' 'Full GC 回数' $fgc '回' ('合計 ' + (N0 $fgt) + ' ms' + $jsTruncNote) 'int'
         if ($null -ne $gtEl -and $null -ne $gt) { KOne 'ヒープ・GC（jstat）' 'GC 時間率（期間全体）' ([Math]::Round($gt / 1000.0 / $gtEl * 100, 3)) '%' ('GC 時間 ' + (N2 ($gt / 1000.0)) + ' 秒 ÷ 経過 ' + (N0 $gtEl) + ' 秒' + $jsTruncNote) 'dec2' }
         if ($null -ne $sptEl -and $null -ne $spt) { KOne 'ヒープ・GC（jstat）' 'セーフポイント停止率' ([Math]::Round($spt / 1000.0 / $sptEl * 100, 3)) '%' ('停止 ' + (N2 ($spt / 1000.0)) + ' 秒 (GC を含む)' + $jsTruncNote) 'dec2' }
@@ -5165,12 +5183,29 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             }
         }
     }
-    # ライブデータ量 (GC で回収できないオブジェクトの量) = 期間の後半の、GC 直後のヒープ・Old 使用量の最小値
+    # ライブデータ量 (GC で回収できないオブジェクトの量) = 期間の後半の、GC 直後のヒープ・Old 使用量の最小値。
+    # 世代別の GC (G1・Parallel・Serial) で期間中に Old の回収 (G1 の並行マーキング・Full GC) が無いときは、Young GC は Old を
+    # 回収しないため、GC 直後のヒープにも回収前の古いオブジェクトが残る。jstat・JFR のどちらから求めるときも上限として扱う
+    # (jstat の CGC は並行マーキングの回数ではなく、その中の停止 (G1 の Remark・Cleanup。1 回の並行マーキングで 2 回) の回数)
     $trJ = Trough $shJg 'ha'; $trS = Trough $shJs 'ou'
-    $oldCol = (($gCn + $gFn) -gt 0)
+    $jfrConcN = 0; $jfrFullN = 0; $jfrGen = $false
+    if ($null -ne $shJg -and $shJg.C.ContainsKey('nm')) {
+        $qn0 = [int]$shJg.C['nm'] - 1
+        foreach ($r in $shJg.Rows) {
+            $n0 = [string]$r[$qn0]
+            if ($n0 -eq 'G1Old') { $jfrConcN++ } elseif ($n0 -match 'Full|SerialOld|ParallelOld') { $jfrFullN++ } elseif ($n0 -match '^(G1New|ParallelScavenge|DefNew|ParNew)$') { $jfrGen = $true }
+        }
+    }
+    $oldCol = (($gCn + $gFn) -gt 0) -or ($jfrConcN + $jfrFullN -gt 0)
+    $genGc = $jfrGen -or $isG1 -or ($aGcName -in @('G1', 'Parallel', 'Serial'))
+    $oldParts = @()
+    if ($jfrConcN -gt 0) { $oldParts += '並行マーキング ' + (N0 $jfrConcN) + ' 回 (JFR)' } elseif ($gCn -gt 0) { $oldParts += 'Concurrent GC の停止 (G1 の Remark・Cleanup) ' + (N0 $gCn) + ' 回' }
+    $fullN0 = [Math]::Max((Z $gFn), [double]$jfrFullN); if ($fullN0 -gt 0) { $oldParts += 'Full GC ' + (N0 $fullN0) + ' 回' }
+    $oldTxt = $oldParts -join '・'
     $aLive = $null; $aLiveUp = $null; $aLiveHow = ''; $aTr = $null
-    if ($null -ne $trJ) { $aLive = $trJ.Late; $aTr = $trJ; $aLiveHow = 'GC 直後のヒープの、期間の後半 3 分の 1 での最小値 (②GC（JFR）)' }
-    elseif ($null -ne $trS -and $oldCol) { $aLive = $trS.Late; $aTr = $trS; $aLiveHow = 'Old 使用量の、期間の後半 3 分の 1 での最小値 (②ヒープ・GC（jstat）。期間中に Old の回収 (並行マーキング ' + (N0 $gCn) + ' 回・Full GC ' + (N0 $gFn) + ' 回) あり)' }
+    if ($null -ne $trJ -and ($oldCol -or -not $genGc)) { $aLive = $trJ.Late; $aTr = $trJ; $aLiveHow = 'GC 直後のヒープの、期間の後半 3 分の 1 での最小値 (②GC（JFR）' + $(if ($oldTxt -ne '') { '。期間中に Old の回収 (' + $oldTxt + ') あり' } else { '' }) + ')' }
+    elseif ($null -ne $trS -and $oldCol) { $aLive = $trS.Late; $aTr = $trS; $aLiveHow = 'Old 使用量の、期間の後半 3 分の 1 での最小値 (②ヒープ・GC（jstat）。期間中に Old の回収 (' + $oldTxt + ') あり)' }
+    elseif ($null -ne $trJ) { $aLiveUp = $trJ.Max; $aTr = $trJ; $aLiveHow = '期間中に Old の回収 (並行マーキング・Full GC) が無かったため、GC 直後のヒープの最大値を上限として扱いました (Young GC は Old を回収しないため、GC 直後の値にも回収前の古いオブジェクトが含まれます。実際のライブデータ量はこれ以下)' }
     elseif ($null -ne $trS) { $aLiveUp = $trS.Max; $aTr = $trS; $aLiveHow = '期間中に Old の回収 (並行マーキング・Full GC) が無かったため、Old 使用量の最大値を上限として扱いました (実際のライブデータ量はこれ以下)' }
     $aGrow = $null
     if ($null -ne $aLive -and $null -ne $aXmx) { $dg = $aTr.Late - $aTr.Early; if ($dg -ge $aXmx * 0.1 -and $dg -ge $aTr.Early * 0.2) { $aGrow = $dg } }
@@ -5267,7 +5302,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $qt = @()
             $qt += 'Young GC ' + (N0 $gYn) + ' 回 (' + $(if ($gYn -gt 0 -and $null -ne $gEl) { '平均 ' + (N1 ($gEl / $gYn)) + ' 秒に 1 回、平均停止 ' + (N1 ($gYt / $gYn)) + ' ms' } else { '平均停止 －' }) + $(if ($null -ne $gYa) { '・区間の最大 ' + (N1 $gYa.Max) + ' ms' } else { '' }) + ')'
             $qt += 'Full GC ' + (N0 ($gFullOther + $gFullSys)) + ' 回' + $(if ($gFullSys -gt 0) { ' (うち System.gc() ' + (N0 $gFullSys) + ' 回)' } else { '' })
-            if ($aGcName -eq 'G1' -or $gCn -gt 0) { $qt += '並行マーキング (Concurrent) ' + (N0 $gCn) + ' 回' }
+            # (jstat の CGC は並行マーキングの中の停止 (G1 の Remark・Cleanup) の回数で、並行マーキングの回数ではない。JFR があれば並行マーキングの回数も書く)
+            if ($aGcName -eq 'G1' -or $gCn -gt 0) { $qt += 'Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup) ' + (N0 $gCn) + ' 回' + $(if ($jfrConcN -gt 0) { '・並行マーキング ' + (N0 $jfrConcN) + ' 回 (JFR)' } else { '' }) }
             if ($null -ne $gRate) { $qt += 'GC 時間率 (期間全体) ' + (P1 $gRate) + $(if ($null -ne $gRateS) { '・区間の最大 ' + (P1 $gRateS.Max) } else { '' }) }
             if ($null -ne $gLp) { $qt += 'JFR の GC の最長停止 ' + (N0 $gLp.Max) + ' ms' }
             ARow $AnaHeap 'GC' ('GC 時間率 ' + $(if ($null -ne $gRate) { P1 $gRate } else { '－' }) + '・Full GC ' + (N0 ($gFullOther + $gFullSys)) + ' 回') (($qt -join '。') + '。目安: GC 時間率 2% 未満・Full GC 0 回。')
@@ -5421,7 +5457,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $fastFail = DsAttr $d.Name $dtype 'use_fast_fail'
             $sepPool = DsAttr $d.Name $dtype 'no_tx_separate_pool'
             $bothVal = ($vom -eq 'true' -and $bgv -eq 'true')
-            if (-not $d.Used) {
+            # プールの統計が無効なデータソースは値が 0 のままで、使われたかどうかが分からない。「未使用」にはせず、
+            # 「判断できません (統計が無効)」として評価する (使用状況の行は 0 を実測として見せないよう載せない)
+            $noStat = ($d.StatsOff -and -not $d.Used)
+            if (-not $d.Used -and -not $noStat) {
                 $unusedDs.Add($d.Name + ' (最大 ' + (N0 $d.Max) + ')')
                 if ($bothVal) { AddF 2 'DB 接続プール' ('「' + $d.Name + '」は期間中の使用が無くても、validate-on-match と background-validation が両方 true です。JBoss EAP 6.4 と 7.0 の公式ドキュメントは、この二つを同時に有効にしないと定めています。') }
                 continue
@@ -5520,7 +5559,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 if ($null -ne $avS) { $t2 += '取得可能の最小は ' + (N0 $avS.Min) + '。' }
             }
             if ($null -ne $d.Uc) { $t2 += '区間の平均使用接続数 (接続を使っていた時間 ÷ 経過時間): 最大 ' + (N2 $d.Uc.Max) + $(if ($null -ne $ucBusy) { '・使っていた区間の平均 ' + (N2 $ucBusy.Avg) } else { '' }) + '。' }
-            ARow $dsRows '同時使用' ('最大 ' + (N0 $peakUse) + ' / ' + (N0 $curMax) + ' (' + (P0 $useR) + ')') $t2
+            if ($noStat) { ARow $dsRows '同時使用' '不明 (統計が無効)' ('プールの統計 (statistics-enabled) が期間を通して無効で、使用中・待ち・取得時間はどれも 0 のまま記録されています。実際に使われたかどうかも分からないため、使用状況の値は載せていません。') }
+            else { ARow $dsRows '同時使用' ('最大 ' + (N0 $peakUse) + ' / ' + (N0 $curMax) + ' (' + (P0 $useR) + ')') $t2 }
             if ($vom -ne '' -or $bgv -ne '' -or $idleMin -ne '') {
                 $cfg = @()
                 if ($vom -ne '') { $cfg += 'validate-on-match=' + $vom }
@@ -5541,15 +5581,17 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($bothVal) {
                 AddF 2 'DB 接続プール' ('「' + $d.Name + '」は validate-on-match と background-validation が両方 true です。JBoss EAP 6.4 と 7.0 の公式ドキュメントは、この二つを同時に有効にしないと定めています。EAP 8.1 の設定ガイドの例も、どちらか一方だけを true にしています。' + $(if ($bgm -ne '') { 'background-validation-millis は ' + $bgm + ' ms です。' } else { '' }))
             }
-            $t3 = ''
-            if ($d.Wait -gt 0 -or $d.Fail -gt 0) { $t3 += '平均待ちスレッド数 最大 ' + $(if ($null -ne $d.Bw) { N2 $d.Bw.Max } else { '－' }) + '・最大待ち時間 ' + (N0 $d.MaxWait) + ' ms・平均待ち時間 ' + (N0 $qAb) + ' ms。' }
-            $t3 += '接続の平均取得時間 ' + (N0 $d.AvgGet) + ' ms (最大 ' + (N0 $mg) + ' ms)。'
-            ARow $dsRows '待ち・失敗' ('待ち ' + (N0 $d.Wait) + ' 件・失敗 ' + (N0 $d.Fail) + ' 件') $t3
-            $t4 = '1 回の取得で接続を使っていた平均時間 (AverageUsageTime、統計の有効化からの平均) は ' + (N0 $au) + ' ms・最大 ' + (N0 $mut) + ' ms。'
-            if ($null -ne $lam) { $t4 += 'リトルの法則 (平均使用接続数 = 取得の頻度 × 平均保持時間) から、接続の取得は約 ' + (N1 $lam) + ' 回/秒です。' }
-            $t4 += '物理接続の作成 ' + (N0 $crN) + '・破棄 ' + (N0 $deN) + '・アイドルで破棄 ' + (N0 $toN) + ' 回 (期間中)' + $(if ($null -ne $mcT -and $mcT -gt 0) { '、作成の最大 ' + (N0 $mcT) + ' ms' } else { '' }) + '。'
-            ARow $dsRows '接続の使い方' ('平均保持 ' + (N0 $au) + ' ms' + $(if ($null -ne $lam) { '・約 ' + (N1 $lam) + ' 回/秒' } else { '' })) $t4
-            if ($null -ne $dMax) { ARow $dsRows '必要な接続数' ('約 ' + (N0 ([Math]::Ceiling($dMax)))) ('区間ごとの「平均使用接続数 + 平均待ちスレッド数」の最大 ' + (N2 $dMax) + ' (95% 値 ' + (N2 $demS.P95) + ')。待っていたスレッドも、接続があれば使っていたため、これがこの試験の負荷で本来必要だった同時接続数 (区間の平均) です。瞬間の最大はこれより大きくなります。') }
+            if (-not $noStat) {
+                $t3 = ''
+                if ($d.Wait -gt 0 -or $d.Fail -gt 0) { $t3 += '平均待ちスレッド数 最大 ' + $(if ($null -ne $d.Bw) { N2 $d.Bw.Max } else { '－' }) + '・最大待ち時間 ' + (N0 $d.MaxWait) + ' ms・平均待ち時間 ' + (N0 $qAb) + ' ms。' }
+                $t3 += '接続の平均取得時間 ' + (N0 $d.AvgGet) + ' ms (最大 ' + (N0 $mg) + ' ms)。'
+                ARow $dsRows '待ち・失敗' ('待ち ' + (N0 $d.Wait) + ' 件・失敗 ' + (N0 $d.Fail) + ' 件') $t3
+                $t4 = '1 回の取得で接続を使っていた平均時間 (AverageUsageTime、統計の有効化からの平均) は ' + (N0 $au) + ' ms・最大 ' + (N0 $mut) + ' ms。'
+                if ($null -ne $lam) { $t4 += 'リトルの法則 (平均使用接続数 = 取得の頻度 × 平均保持時間) から、接続の取得は約 ' + (N1 $lam) + ' 回/秒です。' }
+                $t4 += '物理接続の作成 ' + (N0 $crN) + '・破棄 ' + (N0 $deN) + '・アイドルで破棄 ' + (N0 $toN) + ' 回 (期間中)' + $(if ($null -ne $mcT -and $mcT -gt 0) { '、作成の最大 ' + (N0 $mcT) + ' ms' } else { '' }) + '。'
+                ARow $dsRows '接続の使い方' ('平均保持 ' + (N0 $au) + ' ms' + $(if ($null -ne $lam) { '・約 ' + (N1 $lam) + ' 回/秒' } else { '' })) $t4
+            }
+            if ($null -ne $dMax -and -not $noStat) { ARow $dsRows '必要な接続数' ('約 ' + (N0 ([Math]::Ceiling($dMax)))) ('区間ごとの「平均使用接続数 + 平均待ちスレッド数」の最大 ' + (N2 $dMax) + ' (95% 値 ' + (N2 $demS.P95) + ')。待っていたスレッドも、接続があれば使っていたため、これがこの試験の負荷で本来必要だった同時接続数 (区間の平均) です。瞬間の最大はこれより大きくなります。') }
             ARow $dsRows '評価' @{ V = $dv; F = (SevF $dlv) } ($why + '。目安: 待ち・取得失敗が 0 件で、同時使用の最大が最大プールの 80% 以下。')
             if (-not $d.StatsOff) {
                 $cmdPath = '/subsystem=datasources/' + $(if ($dtype -eq 'xa') { 'xa-data-source' } else { 'data-source' }) + '=' + (Cli-Name $d.Name)
@@ -5571,6 +5613,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($d.Fail -gt 0) { ARow $dsRows '改善案' '取得タイムアウトの扱い' ('取得失敗 (空き接続を ' + (N0 $qBt) + ' ms 待っても取れなかった) が ' + (N0 $d.Fail) + ' 件ありました。アプリでは例外 (IJ000453 など) になります。まず最大プール・接続の保持時間を見直し、それでも高負荷時に長く待たせたくない場合は blocking-timeout-wait-millis を短くして早く失敗させます。'); $impD++ }
             if ($leak) { ARow $dsRows '改善案' '接続のクローズ漏れの確認' ('処理中のリクエストが 0 になった後も、使用中の接続が ' + (N0 $inLast) + ' 本残っています。閉じ忘れの可能性があります。jca サブシステムの cached-connection-manager に debug=true を設定すると、閉じられていない接続をログに出して閉じます (試験環境で確認してください)。'); $impD++ }
             elseif ($null -ne $mut -and $mut -ge 60000) { ARow $dsRows '改善案' '長時間の保持の確認' ('接続を 1 回で最大 ' + (N0 ($mut / 1000)) + ' 秒使った処理があります。バッチ・長いトランザクション・クローズ漏れを確認してください。'); $impD++ }
+            if ($d.StatsOff) {
+                $statPath0 = '/subsystem=datasources/' + $(if ($dtype -eq 'xa') { 'xa-data-source' } else { 'data-source' }) + '=' + (Cli-Name $d.Name) + '/statistics=pool'
+                ARow $dsRows '改善案' 'プールの統計を有効にして再計測' ('使用数・待ちを評価するには、jboss-cli で ' + $statPath0 + ':write-attribute(name=statistics-enabled,value=true) を実行するか (実行時の変更。設定ファイルは変えません)、perf-metrics.sh を PERF_ENABLE_STATISTICS=true・PERF_CLI_ENABLE_DS_STATS=true (既定) で動かしてから同じ負荷で再計測してください。'); $impD++
+            }
             if ($impD -eq 0 -and -not $d.StatsOff) { ARow $dsRows '改善案' '現在の設定を維持' '待ち・取得失敗が無く、同時使用にも余裕があります。' }
             $qcr = @(); $qcl = '高'
             if ($d.StatsOff) { $qcl = '低'; $qcr += 'プールの統計が無効です' }
@@ -5587,11 +5633,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 BwMax = $(if ($null -ne $d.Bw) { [double]$d.Bw.Max } else { $null })
                 Au = $au; Mut = $mut; DMax = $dMax; Bt = [double]$qBt
                 Eval = [string]$dv; Lv = [int]$dlv; RecMax = [double]$recMax; MinRec = $minRec
-                StatsOff = [bool]$d.StatsOff; Leak = [bool]$leak; InLast = $inLast; CrN = [double]$crN; DeN = [double]($deN + $toN)
+                StatsOff = [bool]$d.StatsOff; NoStat = [bool]$noStat; Leak = [bool]$leak; InLast = $inLast; CrN = [double]$crN; DeN = [double]($deN + $toN)
                 XaRb = [double]$d.XaRb
                 BothVal = [bool]$bothVal; IdleMin = $idleMin; Bgm = $bgm; SepPool = ($sepPool -eq 'true'); IsXa = ($dtype -eq 'xa')
             })
-            AddF $dlv '詳細分析: DB 接続プール' ('「' + $d.Name + '」: ' + $dv + '。推奨 max-pool-size=' + (N0 $recMax) + ' (現在 ' + (N0 $curMax) + '・同時使用 最大 ' + (N0 $peakUse) + '・待ち ' + (N0 $d.Wait) + ' 件' + $(if ($null -ne $dMax) { '・必要な接続数 約 ' + (N0 ([Math]::Ceiling($dMax))) } else { '' }) + ')。根拠と改善案は下の「詳細分析: DB 接続プール」。')
+            if ($noStat) { AddF $dlv '詳細分析: DB 接続プール' ('「' + $d.Name + '」: ' + $dv + '。プールの統計が無効なため、使用数・待ちが分からず接続数を評価できません (現在の max-pool-size ' + (N0 $curMax) + ')。根拠と改善案は下の「詳細分析: DB 接続プール」。') }
+            else { AddF $dlv '詳細分析: DB 接続プール' ('「' + $d.Name + '」: ' + $dv + '。推奨 max-pool-size=' + (N0 $recMax) + ' (現在 ' + (N0 $curMax) + '・同時使用 最大 ' + (N0 $peakUse) + '・待ち ' + (N0 $d.Wait) + ' 件' + $(if ($null -ne $dMax) { '・必要な接続数 約 ' + (N0 ([Math]::Ceiling($dMax))) } else { '' }) + ')。根拠と改善案は下の「詳細分析: DB 接続プール」。') }
             if ($d.StatsOff) {
                 $statPath = '/subsystem=datasources/' + $(if ($dtype -eq 'xa') { 'xa-data-source' } else { 'data-source' }) + '=' + (Cli-Name $d.Name) + '/statistics=pool'
                 # (名前を " で囲んだときは、シェルに渡す --command= の外側を ' で囲む)
@@ -6026,15 +6073,16 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($null -ne $trO) {
                 $oUp = ($trO.Late - $trO.Early -ge [Math]::Max(1.0, $trO.Early * 0.2))
                 $t1 += 'Old の下限は期間の前半 ' + (N0 $trO.Early) + ' MB → 後半 ' + (N0 $trO.Late) + ' MB'
-                if ($oUp -and ($gCn + $gFn) -le 0) { $t1 += ' に増えていますが、期間中に Old の回収 (並行マーキング・Full GC) が無かったためで、回収されれば下がります。' }
+                if ($oUp -and -not $oldCol) { $t1 += ' に増えていますが、期間中に Old の回収 (並行マーキング・Full GC) が無かったためで、回収されれば下がります。' }
                 elseif ($oUp) { $t1 += ' に増えており、Old の回収の後も下がりきらない分が増えています。' }
                 else { $t1 += ' で、大きくは増えていません。' }
             }
             $t1 += 'Eden は Young GC のたびに 0 近くまで下がります。' + $heapTail
         }
         Add-Chart 'ヒープ使用量（MB）' 'MB' '#,##0' @((Sr '使用（合計）' $sh 'hu'), (Sr 'Old 使用' $sh 'ou'), (Sr 'Eden 使用' $sh 'eu'), (Sr '容量（合計）' $sh 'hc')) -desc $t1
-        $xyn = Z (ColSum $sh 'yn'); $xfn = Z (ColSum $sh 'fn'); $xcn = Z (ColSum $sh 'cn')
-        $t2 = 'Young GC は期間中 ' + (N0 $xyn) + ' 回 (1 区間の最大 ' + (N0 (ColMax $sh 'yn')) + ' 回)' + $(if ($sh.C.ContainsKey('cn')) { '、Concurrent (G1 の並行マーキングなど) は ' + (N0 $xcn) + ' 回' } else { '' }) + '、Full GC は ' + (N0 $xfn) + ' 回でした。'
+        # 期間の回数はサマリーと同じ、打ち切り (-MaxRows) 前の全行の増分 (シートの列の合計はシートに載せた行だけになるため)
+        $xyn = $(if ($null -ne $jsD_ygc) { $jsD_ygc.Sum } else { Z (ColSum $sh 'yn') }); $xfn = $(if ($null -ne $jsD_fgc) { $jsD_fgc.Sum } else { Z (ColSum $sh 'fn') }); $xcn = $(if ($null -ne $jsD_cgc) { $jsD_cgc.Sum } else { Z (ColSum $sh 'cn') })
+        $t2 = 'Young GC は期間中 ' + (N0 $xyn) + ' 回 (1 区間の最大 ' + (N0 (ColMax $sh 'yn')) + ' 回)' + $(if ($sh.C.ContainsKey('cn')) { '、Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup。1 回の並行マーキングで 2 回) は ' + (N0 $xcn) + ' 回' + $(if ($jfrConcN -gt 0) { ' (JFR の並行マーキングは ' + (N0 $jfrConcN) + ' 回)' } else { '' }) } else { '' }) + '、Full GC は ' + (N0 $xfn) + ' 回でした。'
         $t2 += $(if ($xfn -gt 0) { 'Full GC はアプリ全体を長く止めるため要対応です。「最後の GC の原因」は、その区間で最後に起きた GC の原因です。同じ区間に Young GC があると Full GC の原因とは限りません。JFR があるときは GC ごとの原因で数えます。' } else { 'Full GC は起きていません。Young GC が負荷に合わせて増えるのは正常です。' })
         if (-not $sh.C.ContainsKey('fn') -or -not $sh.C.ContainsKey('yn')) { $t2 = '' }
         Add-Chart 'GC 回数（区間）' '回' '#,##0' @((Sr 'Young' $sh 'yn'), (Sr 'Full' $sh 'fn'), (Sr 'Concurrent' $sh 'cn')) -desc $t2
@@ -6042,7 +6090,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($t3 -ne '') {
             $t3 += ' でした。'
             if ($null -ne $gRate) { $t3 += '期間全体の GC 時間率 (アプリが GC で止まっていた割合の目安) は ' + (P1 $gRate) + $(if ($gRate -ge 0.05) { ' で、目安の 5% を超えています (ヒープ不足・オブジェクトの作りすぎ)。' } elseif ($gRate -ge 0.02) { ' で、やや高めです (目安 2% 未満)。' } else { ' で、GC の負担は小さい状態です。' }) }
-            $yaS = ColStat $sh 'ya'; if ($null -ne $yaS) { $t3 += 'Young GC 1 回の平均停止は ' + (N1 $yaS.Avg) + ' ms (最大 ' + (N1 $yaS.Max) + ' ms) です。' }
+            # (平均停止は期間の Young GC の時間の合計 ÷ 回数。サマリーの主要指標・詳細分析と同じ値)
+            $yaS = ColStat $sh 'ya'; if ($null -ne $yaAll) { $t3 += 'Young GC 1 回の平均停止は ' + (N1 $yaAll) + ' ms' + $(if ($null -ne $yaS) { ' (区間ごとの平均の最大 ' + (N1 $yaS.Max) + ' ms)' } else { '' }) + ' です。' }
         }
         Add-Chart 'GC 時間（区間、ミリ秒）' 'ミリ秒' '#,##0' @((Sr 'GC 合計' $sh 'gt'), (Sr 'Young' $sh 'yt'), (Sr 'Full' $sh 'ft')) -desc $t3
         $t4 = SD 'メタスペースの使用' $sh 'mu' $null ' MB'
@@ -6054,7 +6103,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $t5 = SD '1 区間のセーフポイント停止' $sh 'spt' $null ' ms'
         if ($t5 -ne '') {
             $t5 += ' でした。'
-            if ($null -ne $gEl -and $gEl -gt 0) { $t5 += '期間全体の停止率は ' + (P1 ((Z (ColSum $sh 'spt')) / 1000 / $gEl)) + ' です (GC の停止を含みます。GC 時間より大幅に多い場合は、GC 以外の停止 (スレッドダンプ・コードの最適化の取り消しなど) があります)。' }
+            # (サマリーの主要指標「セーフポイント停止率」と同じ、打ち切り前の全行の停止時間 ÷ 同じ行の経過秒)
+            if ($null -ne $sptEl -and $sptEl -gt 0 -and $null -ne $spt) { $t5 += '期間全体の停止率は ' + (P1 ($spt / 1000 / $sptEl)) + ' です (GC の停止を含みます。GC 時間より大幅に多い場合は、GC 以外の停止 (スレッドダンプ・コードの最適化の取り消しなど) があります)。' }
         }
         Add-Chart 'セーフポイント停止（区間、ミリ秒）' 'ミリ秒' '#,##0' @((Sr '停止' $sh 'spt'), (Sr '同期待ち' $sh 'sps')) -desc $t5
         $cmpSum = Z (ColSum $sh 'cmp')
@@ -6085,6 +6135,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $t2 = (SD 'GC 直後のヒープ' $shG 'ha' $null ' MB') + '・95% 値 ' + (N0 $haS2.P95) + ' MB' + $(if ($null -ne $maxHeapMB -and $maxHeapMB -gt 0) { ' (最大ヒープ ' + (N0 $maxHeapMB) + ' MB の ' + (P0 ($haS2.P95 / $maxHeapMB)) + ')' } else { '' }) + ' でした。GC 直後のヒープは、その時点で使われ続けているデータの量に近い値です。'
                 $trH = Trough $shG 'ha'
                 if ($null -ne $trH) { $t2 += '下限は期間の前半 ' + (N0 $trH.Early) + ' MB → 後半 ' + (N0 $trH.Late) + ' MB' + $(if ($trH.Late - $trH.Early -ge [Math]::Max(1.0, $trH.Early * 0.2)) { ' に増えています。' } else { ' で、大きくは増えていません。' }) }
+                # (世代別の GC で Old の回収が無いと、GC 直後の値にも回収前の古いオブジェクトが残る。詳細分析のライブデータ量と同じ扱い)
+                if ($genGc -and -not $oldCol) { $t2 += 'ただし期間中に Old の回収 (並行マーキング・Full GC) が無かったため、GC 直後の値にも回収前の古いオブジェクトが含まれます (実際に使われ続けているデータはこれ以下)。' }
                 if ($null -ne $maxHeapMB -and $maxHeapMB -gt 0 -and $haS2.P95 / $maxHeapMB -ge 0.85) { $t2 += 'GC の直後でも最大ヒープの 85% 以上が使われており、ヒープ不足・メモリリークの可能性があります。' }
                 $t2 += $heapTail
             }
@@ -6708,6 +6760,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     if ($dsSum.Count -gt 0) {
         $sec = New-Sec 'DB 接続プール（データソース別）' '' @('データソース', '使用中 最大 / 最大プール', '使用率 最大', '使用率 平均', '待ち（件）', '取得失敗（件）', '平均待ちスレッド 最大', '平均取得（ms、最終）') @('key', 'textc', 'pctb', 'pct', 'int', 'int', 'dec2', 'int')
         foreach ($d in $dsSum) {
+            # (プールの統計が期間を通して無効なデータソースは値が 0 のままのため、使用状況の欄は空欄にする)
+            if ($d.StatsOff -and -not $d.Used) { Sec-Add $sec @(($d.Name + ' (統計無効)'), ('－ / ' + (N0 $d.Max)), $null, $null, $null, $null, $null, $null); continue }
             Sec-Add $sec @($d.Name, ((N0 $(if ($null -ne $d.In) { $d.In.Max } else { $null })) + ' / ' + (N0 $d.Max)), $(if ($null -ne $d.Us) { [Math]::Round($d.Us.Max, 4) } else { $null }), $(if ($null -ne $d.Us) { [Math]::Round($d.Us.Avg, 4) } else { $null }),
                 (V2 $d.Wait $(if ($d.Wait -gt 0) { 'intb' } else { 'int' })), (V2 $d.Fail $(if ($d.Fail -gt 0) { 'intb' } else { 'int' })), $(if ($null -ne $d.Bw) { [Math]::Round($d.Bw.Max, 3) } else { $null }), $d.AvgGet)
         }
@@ -6951,7 +7005,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         } elseif ($AnaHeap.Count -gt 0) { $ovKey.Add('・ヒープ: 最大ヒープが分からないため判断できません。') }
         if ($null -ne $shD) {
             if ($dgDsList.Count -gt 0) {
-                $parts = @(foreach ($p in $dgDsList) { '「' + $p.Name + '」は' + $p.Eval + ' (同時使用 最大 ' + (N0 $p.PeakUse) + ' / ' + (N0 $p.CurMax) + '・待ち ' + (N0 $p.Wait) + ' 件' + $(if ($p.Fail -gt 0) { '・取得失敗 ' + (N0 $p.Fail) + ' 件' } else { '' }) + $(if ($p.RecMax -ne $p.CurMax -and -not $p.StatsOff) { '。推奨 max-pool-size=' + (N0 $p.RecMax) } else { '' }) + ')' })
+                $parts = @(foreach ($p in $dgDsList) {
+                    # (統計が期間を通して無効なプールは値が 0 のままのため、使用中・待ちの 0 を実測として書かない)
+                    if ($p.NoStat) { '「' + $p.Name + '」は' + $p.Eval + ' (プールの統計が無効で、使用中・待ちが分かりません。max-pool-size ' + (N0 $p.CurMax) + ')'; continue }
+                    '「' + $p.Name + '」は' + $p.Eval + ' (同時使用 最大 ' + (N0 $p.PeakUse) + ' / ' + (N0 $p.CurMax) + '・待ち ' + (N0 $p.Wait) + ' 件' + $(if ($p.Fail -gt 0) { '・取得失敗 ' + (N0 $p.Fail) + ' 件' } else { '' }) + $(if ($p.RecMax -ne $p.CurMax -and -not $p.StatsOff) { '。推奨 max-pool-size=' + (N0 $p.RecMax) } else { '' }) + ')' })
                 $ovKey.Add('・DB 接続プール: ' + ($parts -join '、') + '。')
                 if ($dsCapText -ne '') { $ovKey.Add('・DB 接続の上限: ' + $dsCapText) }
                 $bothNames = @($dgDsList | Where-Object { $_.BothVal } | ForEach-Object { $_.Name })
@@ -7166,8 +7223,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     DgSet 'gcmax' (ColMax $SM['jgc'] 'lp')
     if ($null -ne $aAlloc) { DgSet 'alloc' $aAlloc.Rate }
     DgSet 'recxmx' $aXmxRec
-    # DB 接続プール (全データソース)
-    if ($null -ne $SM['ds']) {
+    # DB 接続プール (全データソース)。プールの統計が期間を通して無効なデータソースだけのときは、値が 0 のまま (実測ではない) のため
+    # 比較の値に入れない (比較サマリーで「待ちなし」と数えないため)
+    if ($null -ne $SM['ds'] -and @($dsSum | Where-Object { -not ($_.StatsOff -and -not $_.Used) }).Count -gt 0) {
         $x = SumByTime $SM['ds'] 'in'; if ($null -ne $x) { DgSet 'dbin' $x.Avg; DgSet 'dbinmax' $x.Max }
         DgSet 'dbus' (ColMax $SM['ds'] 'us'); DgSet 'dbwait' (ColSum $SM['ds'] 'wd'); DgSet 'dbfail' (ColSum $SM['ds'] 'fd'); DgSet 'dbbw' (ColMax $SM['ds'] 'bw')
     }
@@ -8093,10 +8151,13 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
             $curMaxL = NewList; $peakL = NewList; $useRL = NewList; $recMaxL = NewList; $minRecL = NewList; $auL = NewList; $dMaxL = NewList
             $waitSum = 0.0; $waitTasks = @(); $failSum = 0.0; $failTasks = @(); $hitTasks = @(); $hiUseTasks = @(); $redTasks = @()
             $offTasks = @(); $leakTasks = @(); $slowHoldTasks = @(); $longHoldTasks = @(); $curMaxUniq = @()
-            $maxWaitMs = 0.0; $bwMax = 0.0; $mutMax = 0.0
+            $maxWaitMs = 0.0; $bwMax = 0.0; $mutMax = 0.0; $noStatN = 0
             foreach ($it in $dsg.Items) {
                 $p = $it.P
                 $curMaxL.Add($p.CurMax); $curMaxUniq += [Math]::Round($p.CurMax, 0)
+                # プールの統計が期間を通して無効なタスクは、使用中・待ち・保持時間が 0 のまま (実測ではない) のため、
+                # 設定 (max-pool-size) だけを数え、使用状況の統計・推奨値には入れない
+                if ($p.NoStat) { $offTasks += $it.Short; $noStatN++; continue }
                 $peakL.Add($p.PeakUse); $useRL.Add($p.UseR); $recMaxL.Add($p.RecMax)
                 if ($null -ne $p.MinRec) { $minRecL.Add([double]$p.MinRec) }
                 if ($null -ne $p.Au) { $auL.Add([double]$p.Au) }
@@ -8114,7 +8175,9 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
                 if ($null -ne $p.BwMax -and [double]$p.BwMax -gt $bwMax) { $bwMax = [double]$p.BwMax }
             }
             $curSt = Cmp-Stat $curMaxL; $pkSt = Cmp-Stat $peakL; $urSt = Cmp-Stat $useRL; $rcSt = Cmp-Stat $recMaxL
-            $recMax = [int][Math]::Round($rcSt.Max, 0); $curMaxTop = [int][Math]::Round($curSt.Max, 0)
+            $curMaxTop = [int][Math]::Round($curSt.Max, 0)
+            # (全タスクでプールの統計が無効なときは推奨値が無い。現在の設定のままとして合計を出す)
+            $recMax = $(if ($null -ne $rcSt) { [int][Math]::Round($rcSt.Max, 0) } else { $curMaxTop })
             # サービス合計最大接続数 (全タスク × max-pool-size) をデータソース名単位で合算
             $sumCur = 0.0; foreach ($v in $curMaxL) { $sumCur += $v }
             $sumRec = [double]$nDs * $recMax
@@ -8123,7 +8186,8 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
             $svcRecConnByDs[$dsName] = [double]$svcRecConnByDs[$dsName] + $sumRec
             $svcDetailByDs[$dsName] = @($svcDetailByDs[$dsName]) + ($cLbl + ' ' + $nDs + 'タスク×' + $recMax)
 
-            $dsSummaries += $dsName + ': 最大 ' + (N0 $pkSt.Max) + '/' + (N0 $curMaxTop) + ' (' + (P0 $urSt.Max) + ')・待ち ' + (N0 $waitSum) + ' 件' + $(if ($failSum -gt 0) { '・失敗 ' + (N0 $failSum) + ' 件' } else { '' }) + $(if ($auL.Count -gt 0) { '・平均保持 ' + (N0 (Cmp-Stat $auL).Med) + ' ms' } else { '' })
+            if ($null -eq $pkSt) { $dsSummaries += $dsName + ': プールの統計が無効 (' + $noStatN + '/' + $nDs + ' タスク。使用状況は不明、max-pool-size ' + (N0 $curMaxTop) + ')' }
+            else { $dsSummaries += $dsName + ': 最大 ' + (N0 $pkSt.Max) + '/' + (N0 $curMaxTop) + ' (' + (P0 $urSt.Max) + ')・待ち ' + (N0 $waitSum) + ' 件' + $(if ($failSum -gt 0) { '・失敗 ' + (N0 $failSum) + ' 件' } else { '' }) + $(if ($auL.Count -gt 0) { '・平均保持 ' + (N0 (Cmp-Stat $auL).Med) + ' ms' } else { '' }) + $(if ($noStatN -gt 0) { ' (統計無効の ' + $noStatN + '/' + $nDs + ' タスクを除く)' } else { '' }) }
 
             # 問題点
             if ($failTasks.Count -gt 0) {
@@ -9262,7 +9326,7 @@ EE・EJB のスレッドプール：実行中||プールごと (実行中・キ�
 jboss-cli の応答時間（ミリ秒）|||収集の jboss-cli 1 回にかかった時間。負荷中も短いままなら、管理インターフェースは応答しています。|5 秒以上・応答なし (「①JVM（CLI）」の応答が 0) → JBoss の高負荷・長い GC の停止 (▲ 注意)。
 ロードアベレージ・CPU 数（JVM）|||jboss-cli (OperatingSystem MXBean) から取得した直近 1 分のロードアベレージと、JVM が認識している CPU 数 (availableProcessors)。|ロードアベレージが CPU 数を超える → CPU または I/O の待ちが発生しています。
 ヒープ使用量（MB）|||使用 (合計)・Old 使用・Eden 使用・容量 (合計)。Eden は Young GC のたびに 0 近くまで下がります。Old の谷 (回収後の値) が、使われ続けているデータの量の目安です。|Old の谷が期間の後半に上がり続ける → リーク・ヒープ不足の疑い。Old ÷ 最大ヒープ 85% 以上 → ▲ 注意。
-GC 回数（区間）|||区間の Young・Full・Concurrent (G1 の並行マーキングなど) の GC の回数。Young GC が負荷に合わせて増えるのは正常です。|Full GC が 1 回以上 → ■ 要対応。「最後の GC の原因」は区間の最後の GC のもので、同じ区間に Young GC があると Full GC の原因とは限りません。JFR があるときは GC ごとの原因を使います。
+GC 回数（区間）|||区間の Young・Full GC の回数と、Concurrent GC の停止 (G1 の並行マーキングの中の Remark・Cleanup。1 回の並行マーキングで 2 回) の回数。Young GC が負荷に合わせて増えるのは正常です。|Full GC が 1 回以上 → ■ 要対応。「最後の GC の原因」は区間の最後の GC のもので、同じ区間に Young GC があると Full GC の原因とは限りません。JFR があるときは GC ごとの原因を使います。
 GC 時間（区間、ミリ秒）|||区間の GC の時間。期間全体の GC 時間率 (GC 時間 ÷ 経過時間) は概況に載せます。|GC 時間率 5% 以上 → ▲ 注意 (2% 以上はやや高め)。
 メタスペース（MB）|||使用・容量・CCS (圧縮クラス空間) 使用。起動後のクラスのロードが終わると横ばいになるのが正常です。|期間中も増え続ける → 再デプロイ・動的なクラスの生成 (メタスペースのリーク) を確認します。
 セーフポイント停止（区間、ミリ秒）|||停止 = JVM が全スレッドを止めた時間 (GC の停止を含む)、同期待ち = 全スレッドが止まるまでの時間。|停止が GC 時間より大きく多い → GC 以外の停止 (スレッドダンプ・最適化の取り消しなど)。同期待ちが長い → 止まるまでに時間のかかる処理 (長いループなど) があります。
@@ -9724,18 +9788,18 @@ mc|メタスペースの容量。
 cu|圧縮クラス空間 (Compressed Class Space) の使用量。
 yn|区間の Young GC の回数。
 yt|区間の Young GC の時間 (秒をミリ秒に換算)。
-ya|区間の Young GC 1 回あたりの平均停止時間。
+ya|区間の Young GC 1 回あたりの平均停止時間 (区間の Young GC の時間 ÷ 回数)。期間全体の平均停止は、サマリーの主要指標の備考 (期間の合計 ÷ 回数) にあります。
 fn|区間の Full GC の回数。
 ft|区間の Full GC の時間。
-cn|区間の Concurrent GC (G1 の並行マーキングなど) の回数。
-ct|区間の Concurrent GC の時間 (アプリと並行して動く時間を含む)。
+cn|区間の Concurrent GC の停止の回数 (jstat の CGC)。G1 では並行マーキングの中でアプリを止める Remark・Cleanup の回数で、1 回の並行マーキングで 2 回増えます (並行マーキングの回数ではありません)。
+ct|区間の Concurrent GC の停止時間 (jstat の CGCT。G1 の Remark・Cleanup でアプリが止まった時間)。アプリと並行して動く時間は含みません (並行マーキングの所要は ②GC（JFR）の G1Old の「開始〜終了」)。
 gt|区間の GC の時間の合計。
-gr|区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安)。
+gr|区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安)。経過時間は JVM の稼働秒 (uptime_s) の差です (GC 時間と同じ瞬間の値のため、1 秒単位の取得時刻の差より正確)。
 lc|区間で最後に起きた GC の原因 (G1 Evacuation Pause・Allocation Failure・System.gc() など)。同じ区間に Young GC があると、Full GC の原因とは限りません。
 spn|区間のセーフポイント (JVM が全スレッドを止める点) の回数。
 spt|区間のセーフポイントでの停止時間 (GC 以外の停止も含む)。
 sps|区間のセーフポイントの同期待ち (全スレッドが止まるまで) の時間。
-spr|区間のセーフポイント停止 ÷ 経過時間。
+spr|区間のセーフポイント停止 ÷ 経過時間 (経過時間は JVM の稼働秒 uptime_s の差)。
 cmp|区間に JIT でコンパイルしたメソッドの数。
 cmt|区間の JIT コンパイルの時間。
 thr|ライブスレッドの数。
@@ -9743,7 +9807,7 @@ cls|ロード済みのクラスの数。
 ucl|区間にアンロードしたクラスの数。
 yc|Young GC の回数の累計。
 fc|Full GC の回数の累計。
-cc|Concurrent GC の回数の累計。
+cc|Concurrent GC の停止 (G1 の Remark・Cleanup) の回数の累計。
 gc|GC の時間の累計 (秒)。
 @COL|②ヒープ（jcmd）
 gc|使っている GC の種類 (G1・Parallel・Serial・ZGC など)。
@@ -9752,8 +9816,8 @@ hu|ヒープの使用量。
 hcm|ヒープのコミット量 (ZGC などが出力)。
 hr|ヒープの予約量 (reserved)。
 rs|G1 のリージョン (区画) の大きさ。
-yr|Young に使っているリージョンの数。
-yk|Young に使っている量。
+yr|Young に使っているリージョンの数 (G1 の young。Eden と Survivor の合計で、Survivor 数を含みます)。
+yk|Young に使っている量 (Eden + Survivor。Survivor の量を含みます)。
 sr|Survivor に使っているリージョンの数。
 sk|Survivor に使っている量。
 ygt|Young 世代の確保量 (Parallel・Serial)。
@@ -9969,7 +10033,7 @@ CPU（コア）|% ではなく CPU の個数。1.00 = CPU 1 個を使い切っ�
 ActiveProcessorCount|JVM が前提にする CPU 数を指定する JVM オプション (-XX:ActiveProcessorCount=N)。GC・JIT・Undertow のスレッド数がこの数から決まります。|サマリー・④CPU判定
 ライブデータ量|GC で回収できない (使われ続けている) オブジェクトの量。期間の後半の GC 直後のヒープ・Old 使用量の最小値から推定します。最大ヒープはその 3〜4 倍が目安。|サマリー (詳細分析: ヒープ)・②GC（JFR）
 GC 時間率|区間の GC の時間 ÷ 経過時間。アプリが止まっていた割合の目安で、5% 以上は注意。|②ヒープ・GC（jstat）
-Young GC・Full GC・Concurrent GC|Young GC = 新しいオブジェクトの領域だけを回収、Full GC = ヒープ全体を回収 (長い停止、要対応)、Concurrent GC = アプリと並行して動く GC の処理 (G1 の並行マーキングなど)。|②ヒープ・GC（jstat）・②GC（JFR）
+Young GC・Full GC・Concurrent GC|Young GC = 新しいオブジェクトの領域だけを回収、Full GC = ヒープ全体を回収 (長い停止、要対応)、Concurrent GC = アプリと並行して動く GC の処理 (G1 の並行マーキングなど)。jstat の CGC・CGCT はその中でアプリを止める停止 (G1 の Remark・Cleanup。1 回の並行マーキングで 2 回) の回数・時間で、並行して動く時間は含みません。|②ヒープ・GC（jstat）・②GC（JFR）
 Humongous|G1 でリージョンの半分以上の大きさのオブジェクト。多いと GC が増えます。|②GC（JFR）
 セーフポイント|JVM が全スレッドを止める点 (GC・最適化の取り消し・スレッドダンプなど)。停止はアプリの応答時間に表れます。|②ヒープ・GC（jstat）・②JFR上位
 JIT・コードキャッシュ|JIT = 実行中にメソッドを機械語にコンパイルする仕組み (C1・C2)。コードキャッシュ = コンパイルしたコードの置き場。満杯になると JIT が止まります。|②コードキャッシュ・②JVM統計（JFR）
@@ -10138,7 +10202,7 @@ function Gd-CalcText($sp) {
         'diff' { return $ccA + ' - ' + $ccB + $ccT }
         'ratio' { if ($ccDv -ne '') { return $ccA + ' ÷ ' + $ccB + ' (' + $ccB + ' が空欄のときは ' + $ccDv + ')' }; return $ccA + ' ÷ ' + $ccB }
         'delta' { return '前回の取得 (値の無い回は飛ばす) からの ' + $ccA + ' の増分' + $ccT }
-        'rate' { return '前回の取得 (値の無い回は飛ばす) からの ' + $ccA + ' の増分 ÷ 経過秒' + $ccT }
+        'rate' { if ($ccB -ne '') { return '前回の取得 (値の無い回は飛ばす) からの ' + $ccA + ' の増分 ÷ 経過秒 (' + $ccB + ' の差。' + $ccB + ' が戻ったとき (JVM の再起動) は今の ' + $ccB + '、無いときは epoch の差)' + $ccT }; return '前回の取得 (値の無い回は飛ばす) からの ' + $ccA + ' の増分 ÷ 経過秒' + $ccT }
         'dratio' { return $ccA + ' の増分 ÷ ' + $ccB + ' の増分' + $ccT }
         'dflt' { return $ccA + ' (空欄のときは既定値 ' + $ccDv + ')' }
         'const' { return '定数 (期間を通して同じ値)' }

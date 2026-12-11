@@ -203,18 +203,18 @@ DESC = {
         'cu': '圧縮クラス空間 (Compressed Class Space) の使用量。',
         'yn': '区間の Young GC の回数。',
         'yt': '区間の Young GC の時間 (秒をミリ秒に換算)。',
-        'ya': '区間の Young GC 1 回あたりの平均停止時間。',
+        'ya': '区間の Young GC 1 回あたりの平均停止時間 (区間の Young GC の時間 ÷ 回数)。期間全体の平均停止は、サマリーの主要指標の備考 (期間の合計 ÷ 回数) にあります。',
         'fn': '区間の Full GC の回数。',
         'ft': '区間の Full GC の時間。',
-        'cn': '区間の Concurrent GC (G1 の並行マーキングなど) の回数。',
-        'ct': '区間の Concurrent GC の時間 (アプリと並行して動く時間を含む)。',
+        'cn': '区間の Concurrent GC の停止の回数 (jstat の CGC)。G1 では並行マーキングの中でアプリを止める Remark・Cleanup の回数で、1 回の並行マーキングで 2 回増えます (並行マーキングの回数ではありません)。',
+        'ct': '区間の Concurrent GC の停止時間 (jstat の CGCT。G1 の Remark・Cleanup でアプリが止まった時間)。アプリと並行して動く時間は含みません (並行マーキングの所要は ②GC（JFR）の G1Old の「開始〜終了」)。',
         'gt': '区間の GC の時間の合計。',
-        'gr': '区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安)。',
+        'gr': '区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安)。経過時間は JVM の稼働秒 (uptime_s) の差です (GC 時間と同じ瞬間の値のため、1 秒単位の取得時刻の差より正確)。',
         'lc': '最後の GC の原因 (G1 Evacuation Pause・Allocation Failure・System.gc() など)。',
         'spn': '区間のセーフポイント (JVM が全スレッドを止める点) の回数。',
         'spt': '区間のセーフポイントでの停止時間 (GC 以外の停止も含む)。',
         'sps': '区間のセーフポイントの同期待ち (全スレッドが止まるまで) の時間。',
-        'spr': '区間のセーフポイント停止 ÷ 経過時間。',
+        'spr': '区間のセーフポイント停止 ÷ 経過時間 (経過時間は JVM の稼働秒 uptime_s の差)。',
         'cmp': '区間に JIT でコンパイルしたメソッドの数。',
         'cmt': '区間の JIT コンパイルの時間。',
         'thr': 'ライブスレッドの数。',
@@ -222,7 +222,7 @@ DESC = {
         'ucl': '区間にアンロードしたクラスの数。',
         'yc': 'Young GC の回数の累計。',
         'fc': 'Full GC の回数の累計。',
-        'cc': 'Concurrent GC の回数の累計。',
+        'cc': 'Concurrent GC の停止 (G1 の Remark・Cleanup) の回数の累計。',
         'gc': 'GC の時間の累計 (秒)。',
     },
     '②ヒープ（jcmd）': {
@@ -232,8 +232,8 @@ DESC = {
         'hcm': 'ヒープのコミット量 (ZGC などが出力)。',
         'hr': 'ヒープの予約量 (reserved)。',
         'rs': 'G1 のリージョン (区画) の大きさ。',
-        'yr': 'Young に使っているリージョンの数。',
-        'yk': 'Young に使っている量。',
+        'yr': 'Young に使っているリージョンの数 (G1 の young。Eden と Survivor の合計で、Survivor 数を含みます)。',
+        'yk': 'Young に使っている量 (Eden + Survivor。Survivor の量を含みます)。',
         'sr': 'Survivor に使っているリージョンの数。',
         'sk': 'Survivor に使っている量。',
         'ygt': 'Young 世代の確保量 (Parallel・Serial)。',
@@ -610,6 +610,8 @@ def calc_text(c):
     if op == 'delta':
         return '前回の取得からの ' + a + ' の増分' + tail
     if op == 'rate':
+        if b:
+            return '前回の取得からの ' + a + ' の増分 ÷ 経過秒 (' + b + ' の差。' + b + ' が戻ったとき (JVM の再起動) は今の ' + b + '、無いときは epoch の差)' + tail
         return '前回の取得からの ' + a + ' の増分 ÷ 経過秒' + tail
     if op == 'dratio':
         return a + ' の増分 ÷ ' + b + ' の増分' + tail
@@ -967,7 +969,7 @@ GLOSSARY = [
     ('ActiveProcessorCount', 'JVM が前提にする CPU 数を指定する JVM オプション (-XX:ActiveProcessorCount=N)。GC・JIT・Undertow のスレッド数がこの数から決まります。', 'サマリー・④CPU判定'),
     ('ライブデータ量', 'GC で回収できない (使われ続けている) オブジェクトの量。期間の後半の GC 直後のヒープ・Old 使用量の最小値から推定します。最大ヒープはその 3〜4 倍が目安。', 'サマリー (詳細分析: ヒープ)・②GC（JFR）'),
     ('GC 時間率', '区間の GC の時間 ÷ 経過時間。アプリが止まっていた割合の目安で、5% 以上は注意。', '②ヒープ・GC（jstat）'),
-    ('Young GC・Full GC・Concurrent GC', 'Young GC = 新しいオブジェクトの領域だけを回収、Full GC = ヒープ全体を回収 (長い停止、要対応)、Concurrent GC = アプリと並行して動く GC の処理 (G1 の並行マーキングなど)。', '②ヒープ・GC（jstat）・②GC（JFR）'),
+    ('Young GC・Full GC・Concurrent GC', 'Young GC = 新しいオブジェクトの領域だけを回収、Full GC = ヒープ全体を回収 (長い停止、要対応)、Concurrent GC = アプリと並行して動く GC の処理 (G1 の並行マーキングなど)。jstat の CGC・CGCT はその中でアプリを止める停止 (G1 の Remark・Cleanup。1 回の並行マーキングで 2 回) の回数・時間で、並行して動く時間は含みません。', '②ヒープ・GC（jstat）・②GC（JFR）'),
     ('Humongous', 'G1 でリージョンの半分以上の大きさのオブジェクト。多いと GC が増えます。', '②GC（JFR）'),
     ('セーフポイント', 'JVM が全スレッドを止める点 (GC・最適化の取り消し・スレッドダンプなど)。停止はアプリの応答時間に表れます。', '②ヒープ・GC（jstat）・②JFR上位'),
     ('JIT・コードキャッシュ', 'JIT = 実行中にメソッドを機械語にコンパイルする仕組み (C1・C2)。コードキャッシュ = コンパイルしたコードの置き場。満杯になると JIT が止まります。', '②コードキャッシュ・②JVM統計（JFR）'),
