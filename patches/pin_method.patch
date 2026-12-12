@@ -211,7 +211,7 @@ diff --git a/docker/base/perf-metrics.sh b/docker/base/perf-metrics.sh
 new file mode 100755
 --- /dev/null
 +++ b/docker/base/perf-metrics.sh
-@@ -0,0 +1,3595 @@
+@@ -0,0 +1,3610 @@
 +#!/bin/sh
 +# =============================================================================
 +# perf-metrics.sh
@@ -343,7 +343,8 @@ new file mode 100755
 +# 3.3.0: データソースの接続検証とアイドル保持を cli_datasource.csv の末尾に書く
 +#        (validate-on-match、background-validation、background-validation-millis、
 +#        idle-timeout-minutes、use-fast-fail、no-tx-separate-pool)
-+PERF_METRICS_VERSION="3.3.0"
++# 3.3.1: CPU の取り分・クォータの精度を保ち、TID 再利用時に別スレッドとの差分を取らない。
++PERF_METRICS_VERSION="3.3.1"
 +
 +# --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 +: "${PERF_METRICS_ENABLED:=false}"
@@ -2074,6 +2075,9 @@ new file mode 100755
 +# サイドカー (JVM を動かさないと分かっているコンテナ) の名前・イメージの目印
 +PM_SIDECAR_RE='cloudwatch-agent|cwagent|aws-otel|adot|otel-collector|fluent|firelens|log_router|envoy|appmesh|xray|datadog|newrelic|ecs-exec|ssm-agent'
 +
++# cgroup v1 / v2 共通。推奨 CPU 数の判定前に 1.499 などを 1.50 に丸めない。
++PM_QUOTA_AWK='$1 ~ /^[0-9]+$/ && $1 > 0 && $2 > 0 { printf "%.12g", $1 / $2 }'
++
 +# ④ の判定 (pm_cpu_env から呼ぶ。単体試験でも使う)
 +#   入力: tcpu=タスクの vCPU ccpu=コンテナの CPU ユニット napp=JVM のコンテナ数 q=クォータ (コア)
 +#         apc=ActiveProcessorCount eff=JVM が認識した CPU 数 gc=選ばれた GC gco=その由来
@@ -2087,7 +2091,8 @@ new file mode 100755
 +    else if (tcpu + 0 > 0) { n = (napp + 0 > 0) ? napp : 1; share = tcpu / n; src = "task-split"; how = "タスクの " tcpu " vCPU を JVM のコンテナ " n " 個で分けた値" }
 +    else if (q + 0 > 0) { share = q; src = "cgroup-quota"; how = "cgroup のクォータ" }
 +    rec = ""
-+    if (share != "") { rec = int(share + 0.5); if (rec < 1) rec = 1; share = sprintf("%.2f", share); sub(/\.?0+$/, "", share) }
++    # 1 CPU ユニット = 1/1024 vCPU。比率計算に使う CSV には小数点以下 10 桁まで残す。
++    if (share != "") { rec = int(share + 0.5); if (rec < 1) rec = 1; share = sprintf("%.10f", share); sub(/\.?0+$/, "", share) }
 +    r = ""; msg = ""
 +    if (apc + 0 > 0) {
 +      r = "設定済み"; msg = "-XX:ActiveProcessorCount=" apc " が指定されています"
@@ -2165,7 +2170,7 @@ new file mode 100755
 +        _pm_cr cgroup version 2 ""
 +        _pm_cm="$(cat /sys/fs/cgroup/cpu.max 2>/dev/null)"
 +        _pm_cr cgroup cpu.max "${_pm_cm}" "クォータ 周期 (max = 上限なし)"
-+        _pm_q="$(printf '%s' "${_pm_cm}" | awk '$1 != "max" && $2 > 0 { printf "%.2f", $1 / $2 }')"
++        _pm_q="$(printf '%s' "${_pm_cm}" | awk "${PM_QUOTA_AWK}")"
 +        _pm_cr cgroup cpu.weight "$(cat /sys/fs/cgroup/cpu.weight 2>/dev/null)" "比率 (シェア)。上限ではない"
 +        _pm_cr cgroup cpuset.cpus.effective "$(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null)" ""
 +        _pm_cr cgroup memory.max "$(cat /sys/fs/cgroup/memory.max 2>/dev/null)" ""
@@ -2178,7 +2183,7 @@ new file mode 100755
 +            _pm_cr cgroup cpu.cfs_quota_us "${_pm_qq}" "-1 = 上限なし"
 +            _pm_cr cgroup cpu.cfs_period_us "${_pm_pp}" ""
 +            _pm_cr cgroup cpu.shares "$(cat "${_pm_g}/cpu.shares" 2>/dev/null)" "比率 (シェア)。上限ではない"
-+            _pm_q="$(awk -v q="${_pm_qq}" -v p="${_pm_pp}" 'BEGIN { if (q > 0 && p > 0) printf "%.2f", q / p }')"
++            _pm_q="$(printf '%s %s\n' "${_pm_qq}" "${_pm_pp}" | awk "${PM_QUOTA_AWK}")"
 +            break
 +        done
 +        _pm_cr cgroup memory.limit_in_bytes "$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)" ""
@@ -2492,7 +2497,7 @@ new file mode 100755
 +    }
 +    return
 +  }
-+  if (tag == "prev") { split(l, a, " "); if (a[1] == "ms") PMS = a[2]; else if (a[1] == "cpu") { for (k = 2; k <= 9; k++) PC[k] = a[k] } else if (a[1] == "p") { PT[a[2]] = a[3]; if (a[4] != "") PTST[a[2]] = a[4] } else if (a[1] == "t") PTT[a[2]] = a[3]; return }
++  if (tag == "prev") { split(l, a, " "); if (a[1] == "ms") PMS = a[2]; else if (a[1] == "cpu") { for (k = 2; k <= 9; k++) PC[k] = a[k] } else if (a[1] == "p") { PT[a[2]] = a[3]; if (a[4] != "") PTST[a[2]] = a[4] } else if (a[1] == "t") { PTT[a[2]] = a[3]; PTSTHR[a[2]] = a[4] } return }
 +  if (tag == "stat" && l ~ /^cpu /) { split(l, a, " "); for (k = 2; k <= 9; k++) NCPU[k] = a[k]; return }
 +  if (tag == "loadavg") { split(l, a, " "); L1 = a[1]; L5 = a[2]; L15 = a[3]; return }
 +  if (tag == "meminfo") { split(l, a, /[: ]+/); MI[a[1]] = a[2]; return }
@@ -2500,7 +2505,7 @@ new file mode 100755
 +  if (tag == "pstat") { if (pstat(l)) { pid = p; sub(/^\/proc\//, "", pid); sub(/\/.*$/, "", pid); PS[pid] = F[1]; PPID2[pid] = F[2]; PTK[pid] = F[12] + F[13]; PPR[pid] = F[16]; PNI[pid] = F[17]; PNL[pid] = F[18]; PST[pid] = F[20]; PVS[pid] = F[21]; PCOMM[pid] = COMM; PIDS[++NP] = pid } return }
 +  if (tag == "pstatm") { pid = p; sub(/^\/proc\//, "", pid); sub(/\/.*$/, "", pid); split(l, a, " "); PRS[pid] = a[2]; PSH[pid] = a[3]; return }
 +  if (tag == "pstatus") { if (l ~ /^Uid:/) { pid = p; sub(/^\/proc\//, "", pid); sub(/\/.*$/, "", pid); split(l, a, /[ \t]+/); PU[pid] = a[3] } return }
-+  if (tag == "tstat") { if (pstat(l)) { k = p; sub(/^.*\/task\//, "", k); sub(/\/.*$/, "", k); TSTA[k] = F[1]; TTK[k] = F[12] + F[13]; TCOMM[k] = COMM; TIDS[++NT] = k } return }
++  if (tag == "tstat") { if (pstat(l)) { k = p; sub(/^.*\/task\//, "", k); sub(/\/.*$/, "", k); TSTA[k] = F[1]; TTK[k] = F[12] + F[13]; TSTART[k] = F[20]; TCOMM[k] = COMM; TIDS[++NT] = k } return }
 +}
 +function rd(p, tag,    l, n, c, pid, ck, raw) {
 +  if (tag == "pcmd") {
@@ -2551,7 +2556,7 @@ new file mode 100755
 +    }
 +    if (topn > 0 && el > 0) {
 +      n = 0
-+      for (i = 1; i <= NT; i++) { k = TIDS[i]; if (!(k in PTT)) continue; c = (TTK[k] - PTT[k]) * 100.0 / (el * hz); if (c < 0) c = 0; n++; SK[n] = k; SC[n] = c }
++      for (i = 1; i <= NT; i++) { k = TIDS[i]; if (!(k in PTT) || (PTSTHR[k] != "" && PTSTHR[k] != TSTART[k])) continue; c = (TTK[k] - PTT[k]) * 100.0 / (el * hz); if (c < 0) c = 0; n++; SK[n] = k; SC[n] = c }
 +      for (a2 = 1; a2 <= n && a2 <= topn; a2++) { m = a2; for (b2 = a2 + 1; b2 <= n; b2++) if (SC[b2] > SC[m]) m = b2; t = SK[a2]; SK[a2] = SK[m]; SK[m] = t; t = SC[a2]; SC[a2] = SC[m]; SC[m] = t
 +        k = SK[a2]; printf "%s,%s,%d,%s,%s,%s,%.1f,%s\n", ts, epoch, a2, k, csvq(TCOMM[k]), TSTA[k], SC[a2], tm(TTK[k]) >> thf }
 +    }
@@ -2578,7 +2583,7 @@ new file mode 100755
 +    printf "ms %s\n", nowms > newstate
 +    printf "cpu" > newstate; for (k = 2; k <= 9; k++) printf " %s", NCPU[k] > newstate; printf "\n" > newstate
 +    for (i = 1; i <= NP; i++) printf "p %s %s %s\n", PIDS[i], PTK[PIDS[i]], PST[PIDS[i]] > newstate
-+    for (i = 1; i <= NT; i++) printf "t %s %s\n", TIDS[i], TTK[TIDS[i]] > newstate
++    for (i = 1; i <= NT; i++) printf "t %s %s %s\n", TIDS[i], TTK[TIDS[i]], TSTART[TIDS[i]] > newstate
 +    close(newstate)
 +  }
 +}
@@ -2720,7 +2725,7 @@ new file mode 100755
 +    if (a[1] == "ms") PMS = a[2]; else if (a[1] == "cpu") { for (k = 2; k <= 9; k++) PC[k] = a[k] } else if (a[1] == "ctxt") PCT = a[2]
 +    else if (a[1] == "psi") PPSI = a[2]; else if (a[1] == "thr") { PNP = a[2]; PNT = a[3]; PTU = a[4] }
 +    else if (a[1] == "pt") { if (a[3] != "") { PJPID = a[2]; PPT = a[3]; PJPST = a[4] } else { PJPID = ""; PPT = a[2]; PJPST = "" } }
-+    else if (a[1] == "t") { PTT[a[2]] = a[3]; PTV[a[2]] = a[4] }
++    else if (a[1] == "t") { PTT[a[2]] = a[3]; PTV[a[2]] = (a[4] == "-" ? "" : a[4]); PTSTHR[a[2]] = a[5] }
 +    return }
 +  if (tag == "stat") { split(l, a, " ")
 +    if (a[1] == "cpu") { for (k = 2; k <= 9; k++) NCPU[k] = a[k] } else if (a[1] == "ctxt") NCT = a[2]; else if (a[1] == "procs_running") PRUN = a[2]; else if (a[1] == "procs_blocked") PBLK = a[2]
@@ -2736,7 +2741,7 @@ new file mode 100755
 +    if (a[1] == "Threads") PTHR = a[2]; else if (a[1] == "VmRSS") RSS = a[2]; else if (a[1] == "VmHWM") HWM = a[2]; else if (a[1] == "RssAnon") RANON = a[2]; else if (a[1] == "RssFile") RFILE = a[2]
 +    return }
 +  if (tag == "limits") { if (l ~ /^Max open files/) { split(l, a, /  +/); FDLIM = a[2] } return }
-+  if (tag == "tstat") { if (pstat(l)) { tid = p; sub(/^.*\/task\//, "", tid); sub(/\/.*$/, "", tid); TK[tid] = F[12] + F[13]; TS0[tid] = F[1]; TG[tid] = tgroup(COMM); TIDS[++NTH] = tid } return }
++  if (tag == "tstat") { if (pstat(l)) { tid = p; sub(/^.*\/task\//, "", tid); sub(/\/.*$/, "", tid); TK[tid] = F[12] + F[13]; TSTART[tid] = F[20]; TS0[tid] = F[1]; TG[tid] = tgroup(COMM); TIDS[++NTH] = tid } return }
 +  if (tag == "tstatus") { if (l ~ /^nonvoluntary_ctxt_switches:/) { tid = p; sub(/^.*\/task\//, "", tid); sub(/\/.*$/, "", tid); split(l, a, /[: \t]+/); TV[tid] = a[2] } return }
 +  if (tag == "fd") { if (l ~ / -> /) NFD++; if (match(l, /socket:\[[0-9]+\]/)) SOCK[substr(l, RSTART + 8, RLENGTH - 9)] = 1; return }
 +  if (tag == "tcp") {
@@ -2764,7 +2769,7 @@ new file mode 100755
 +  el = (PMS != "") ? (nowms - PMS) / 1000.0 : 0
 +  # 前回の状態に同じ JBoss (PID) のプロセス・スレッドの CPU 時間があるか。無い区間 (JBoss の起動直後・
 +  # 再起動の直後) は、合計も用途別も差分を計算できないため空欄にする (0 は計算した結果だけ)
-+  jok = (el > 0 && jpid != "" && PPT != "" && (PJPID == "" || PJPID == jpid) && (PJPST == "" || JPST == "" || PJPST == JPST) && (PTK + 0) >= (PPT + 0)) ? 1 : 0
++  jok = (el > 0 && jpid != "" && PTK != "" && PPT != "" && (PJPID == "" || PJPID == jpid) && (PJPST == "" || JPST == "" || PJPST == JPST) && (PTK + 0) >= (PPT + 0)) ? 1 : 0
 +  # ---- JBoss のスレッドを用途別に ----
 +  if (jpid != "") {
 +    for (i = 1; i <= NTH; i++) {
@@ -2773,7 +2778,11 @@ new file mode 100755
 +        if (!(gg in GN)) GO[++NG] = gg
 +        GN[gg]++; s = TS0[t]
 +        if (s == "R") GR[gg]++; else if (s == "S" || s == "I") GS[gg]++; else if (s == "D") GD[gg]++; else GX[gg]++
-+        if (jok && (t in PTT)) { dt = TK[t] - PTT[t]; if (dt > 0) GT[gg] += dt; dv = TV[t] - PTV[t]; if (dv > 0) GV[gg] += dv }
++        # 同じ JVM 内でも TID は再利用される。旧状態ファイルには開始時刻がない。
++        if (jok && (t in PTT) && (PTSTHR[t] == "" || PTSTHR[t] == TSTART[t])) {
++          dt = TK[t] - PTT[t]; if (dt > 0) GT[gg] += dt
++          if (TV[t] != "" && PTV[t] != "") { dv = TV[t] - PTV[t]; if (dv > 0) GV[gg] += dv }
++        }
 +      }
 +    }
 +    for (i = 1; i <= NG; i++) { gg = GO[i]
@@ -2806,7 +2815,13 @@ new file mode 100755
 +  printf "ctxt %s\n", NCT > newstate
 +  if (PSIT != "") printf "psi %s\n", PSIT > newstate
 +  if (NNP != "") printf "thr %s %s %s\n", NNP, NNT, NTU > newstate
-+  if (jpid != "") { printf "pt %s %s %s\n", jpid, PTK, JPST > newstate; for (i = 1; i <= NTH; i++) printf "t %s %s %s\n", TIDS[i], TK[TIDS[i]], TV[TIDS[i]] + 0 > newstate }
++  if (jpid != "" && PTK != "") {
++    printf "pt %s %s %s\n", jpid, PTK, JPST > newstate
++    for (i = 1; i <= NTH; i++) {
++      t = TIDS[i]
++      printf "t %s %s %s %s\n", t, TK[t], (TV[t] == "" ? "-" : TV[t]), TSTART[t] > newstate
++    }
++  }
 +  close(newstate)
 +}
 +'

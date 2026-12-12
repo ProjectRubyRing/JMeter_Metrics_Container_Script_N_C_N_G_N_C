@@ -329,6 +329,10 @@ EOF
   check "ActiveProcessorCount がタスクの vCPU を超える → 要確認" '[ "$(J -v tcpu=1 -v napp=1 -v apc=4 -v eff=4 | cut -f1)" = 要確認 ]'
   check "取り分より少ない → 要検討" '[ "$(J -v tcpu=4 -v napp=1 -v q= -v apc=-1 -v eff=2 | cut -f1,2)" = "要検討	4" ]'
   check "メタデータもクォータも無い → 判定不可" '[ "$(J -v tcpu= -v ccpu= -v napp= -v q= -v apc=-1 -v eff=4 | cut -f1)" = 判定不可 ]'
+  check "128 CPU ユニットは 0.125 vCPU のまま記録" '[ "$(J -v ccpu=128 -v eff=1 | cut -f3)" = 0.125 ]'
+  quota="$(printf '149900 100000\n' | $AWK "$PM_QUOTA_AWK")"
+  check "クォータ 1.499 は 1.50 に丸めず推奨 1" '[ "$quota" = 1.499 ] && [ "$(J -v q="$quota" -v eff=1 | cut -f2)" = 1 ]'
+  check "クォータなし・周期 0 は空欄" '[ -z "$(printf "max 100000\n-1 100000\n100 0\n" | $AWK "$PM_QUOTA_AWK")" ]'
   check "クォータ 1.5 → 推奨 2" '[ "$(J -v q=1.50 -v apc=-1 -v eff=2 | cut -f1,2)" = "不要	2" ]'
   check "CPU 1 と判定され SerialGC が自動選択 → 説明を足す" '$AWK -v tcpu=1 -v napp=1 -v apc=-1 -v eff=1 -v gc=Serial -v gco={ergonomic} "$PM_JUDGE_AWK" | grep -q SerialGC'
   check "R9: share_source (第 4 列) が container / task-split / cgroup-quota / 空欄 を返す" \
@@ -483,6 +487,26 @@ EOF
   )
   check "A8: 同一 PID でも starttime が異なれば jboss/gc/jit/app CPU を空欄にする" \
     '[ "$(col "$T/a8/cpu_sched.csv" 2 jboss_cpu_cores)|$(col "$T/a8/cpu_sched.csv" 2 gc_cpu_cores)|$(col "$T/a8/cpu_sched.csv" 2 app_cpu_cores)" = "||" ]'
+
+  # 同じ TID でも開始時刻が異なるスレッドは CPU・コンテキスト切替の差分に含めない。
+  (
+    T="$T/tid"; mkdir -p "$T/task/22"
+    printf 'ms 1000\ncpu 10 0 0 0 0 0 0 0\npt 1 10 1\nt 22 10 3 1\n' > "$T/prev"
+    printf 'cpu 100 0 0 0 0 0 0 0\n' > "$T/stat"
+    printf '1 (java) R 0 0 0 0 0 0 0 0 0 0 60 0 0 0 0 0 0 0 1 0 0\n' > "$T/pstat"
+    printf '22 (GC Thread#1) R 0 0 0 0 0 0 0 0 0 0 35 0 0 0 0 0 0 0 9 0 0\n' > "$T/task/22/stat"
+    printf 'nonvoluntary_ctxt_switches: 30\n' > "$T/task/22/status"
+    printf 'prev %s/prev\nstat %s/stat\npstat %s/pstat\ntstat %s/task/22/stat\ntstatus %s/task/22/status\n' "$T" "$T" "$T" "$T" "$T" > "$T/list"
+    $AWK -v ts=t -v epoch=2 -v nowms=2000 -v hz=100 -v cpus=4 -v jpid=1 -v thf="$T/threads.csv" -v procf=/dev/null \
+        -v schedf="$T/sched.csv" -v newstate="$T/new" "$PM_PROC_AWK" "$T/list"
+    printf 'ms 1000\ncpu 10 0 0 0 0 0 0 0\nt 22 10 1\n' > "$T/prev"
+    $AWK -v mode=top -v ts=t -v epoch=2 -v nowms=2000 -v hz=100 -v topn=5 -v thf="$T/top.csv" -v sumf=/dev/null \
+        -v procf=/dev/null -v newstate="$T/topstate" "${pm_role_awk}${PM_PROCTOP_AWK}" "$T/list"
+  )
+  check "TID 再利用: 別スレッドとの差分を用途別 CPU と切替回数に足さない" \
+    'grep -q "^t 22 35 30 9$" "$T/tid/new" && grep -q ",gc,1,1,0,0,0,0.0,0.0$" "$T/tid/threads.csv"'
+  check "TID 再利用: /proc 版 top の上位スレッドから除外" \
+    'grep -q "^t 22 35 9$" "$T/tid/topstate" && [ ! -s "$T/tid/top.csv" ]'
 
   # P3: pcmd.cache ヒットで tr 呼び出しを抑止し、キャッシュにはマスク済みのみ保存・非キャッシュ出力と完全一致・PID 再利用時は行をスキップ
   mkdir -p "$T/p3/bin" "$T/p3/w"

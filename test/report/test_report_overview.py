@@ -492,6 +492,133 @@ class ReportOverview(unittest.TestCase):
         last = max(int(ref[len(col):]) for ref in sheet if ref.startswith(col) and ref[len(col):].isdigit())
         return [sheet.get(f"{col}{r}", "") for r in range(7, last + 1)]
 
+    def _task_digest(self, name):
+        path = next((self.out.parent / name / "out").rglob("perf_report_*.xlsx"))
+        with ZipFile(path) as book:
+            return json.loads(ET.fromstring(book.read("customXml/item1.xml")).text)
+
+    def test_http_counter_window_and_cpu_coverage(self):
+        t = 1792800000
+        http = ("epoch,server,listener_type,listener,request-count,error-count", [
+            (t + sec, "main", "http", "a", req, err)
+            for sec, req, err in [(0, "", ""), (5, 10, ""), (10, 60, 4), (15, 110, 9), (30, "", "")]])
+        for case, middle in (("edges", 1), ("missing", "")):
+            name = "window-" + case
+            self._single_task(name, {
+                "cli_undertow.csv": http,
+                "cpu_sched.csv": ("epoch,jboss_cpu_cores", [
+                    (t, ""), (t + 8, 2), (t + 12, middle), (t + 20, 3), (t + 30, 4)]),
+            })
+            metrics = self._task_digest(name)["metrics"]
+            with self.subTest(case=case):
+                self.assertEqual(100, metrics["req"])
+                self.assertAlmostEqual(10, metrics["rps"])  # only t+5 through t+15
+                self.assertEqual(5, metrics["err"])
+                self.assertAlmostEqual(0.1, metrics["errp"])  # paired interval t+10 through t+15
+                if case == "edges":
+                    self.assertAlmostEqual(190, metrics["msreq"])  # (3*2 + 4*1 + 3*3) CPU seconds
+                else:
+                    self.assertNotIn("msreq", metrics)
+
+    def test_http_error_chart_keeps_listener_missing_request_count(self):
+        t = 1792800000
+        sheets = self._single_task("errors-only", {
+            "cli_undertow.csv": ("epoch,server,listener_type,listener,request-count,error-count", [
+                (t, "main", "http", "a", 0, 0), (t + 10, "main", "http", "a", 100, 0),
+                (t, "main", "http", "b", "", 1), (t + 10, "main", "http", "b", "", 4)]),
+        })
+        metrics = self._task_digest("errors-only")["metrics"]
+        self.assertEqual(3, metrics["err"])
+        self.assertEqual(0, metrics["errp"])  # only listener a has both counters
+        charts = "\n".join(sheets["グラフ"].values())
+        self.assertIn("「main / http / b」で 3 件", charts)
+        self.assertNotIn("HTTP 500 エラー (Undertow error-count) はありませんでした", charts)
+
+    def test_duration_uses_epoch_seconds_at_ten_minute_boundary(self):
+        for start, seconds, clock in ((1792800000, 10, "00:00:10"),
+                                      (1792800002, 599, "00:09:59"),
+                                      (1792800002, 600, "00:10:00")):
+            with self.subTest(seconds=seconds):
+                sheets = self._single_task(f"duration-{seconds}", {
+                    "cpu_sched.csv": ("epoch,jboss_cpu_cores", [(start, 1), (start + seconds, 1)]),
+                })
+                text = "\n".join(value for sheet in sheets.values() for value in sheet.values())
+                self.assertIn(f"（{clock}）", text)
+                self.assertEqual(seconds < 600, "試験時間が 10 分未満" in text)
+
+    def test_db_pool_demand_and_bounds(self):
+        t = 1792800000
+        hdr = ("epoch,ds_type,ds_name,min_pool_size,max_pool_size,InUseCount,WaitCount,"
+               "TotalUsageTime,TotalBlockingTime,MaxUsedCount")
+        sheets = self._single_task("db-bounds", {
+            "cli_datasource.csv": (hdr, [
+                (t, "ds", "Floor", 15, 20, 1, 0, 0, 0, 1),
+                (t + 10, "ds", "Floor", 15, 20, 1, 0, 10000, 0, 1),
+                (t, "ds", "Demand", 0, 10, 1, 0, 0, 0, 1),
+                (t + 10, "ds", "Demand", 0, 10, 1, 1, 10000, "", 1),
+                (t + 20, "ds", "Demand", 0, 10, 9, 2, 100000, 200000, 9),
+                (t, "ds", "Between", 0, 10, 0, 0, 0, 0, 0),
+                (t + 10, "ds", "Between", 0, 10, 0, 0, 1000, 0, 10)]),
+            "cli_io_worker.csv": ("epoch,worker,max-pool-size", [(t, "a", 8), (t, "b", 16)]),
+        })
+        pools = {p["Name"]: p for p in self._task_digest("db-bounds")["ana"]["Db"]["Pools"]}
+        with self.subTest("min-pool-size"):
+            self.assertEqual(15, pools["Floor"]["RecMax"])
+        with self.subTest("common interval"):
+            self.assertEqual(15, pools["Demand"]["DMax"])  # (100000 + 200000) / 20000 ms
+            self.assertIn("平均使用 + 平均待ち の最大) は 15.0", "\n".join(
+                value for cells in sheets.values() for value in cells.values()))
+        with self.subTest("worker limits"):
+            self.assertEqual(18, pools["Demand"]["RecMax"])  # ceil(15 * 1.2), within 8+16
+        with self.subTest("activity between samples"):
+            self.assertIn("Between", pools)
+            self.assertTrue(pools["Between"]["HitMax"])
+
+    def test_full_gc_outside_displayed_rows(self):
+        t = 1792800000
+        for case in ("jstat", "partial", "partial-cause", "jfr"):
+            name = "fullgc-" + case
+            files = {"cli_jvm.csv": ("epoch,heap_max,heap_used", [(t, 256 * 1048576, 40 * 1048576)])}
+            if case != "jfr":
+                samples = [(t, 1, 1, ""), (t + 10, 2, 1, "")]
+                if case != "partial-cause":
+                    samples.append((t + 20, 2, 2, "System.gc()"))
+                samples.append((t + 30, 2, 3, "Allocation Failure"))
+                files["jvm_jstat_gc.csv"] = ("epoch,YGC,FGC,LGCC", samples)
+            if case != "jstat":
+                rows = [(t, "G1New", "", 10), (t + 10, "G1New", "", 15)]
+                if case in ("partial-cause", "jfr"):
+                    rows.append((t + 20, "G1Full", "System.gc()", 800))
+                if case == "jfr":
+                    rows.append((t + 30, "G1Full", "Allocation Failure", 1200))
+                files["jfr_gc.csv"] = ("epoch,name,cause,longest_pause_ms", rows)
+            self._single_task(name, files, "-MaxRows", 2)
+            digest = self._task_digest(name)
+            with self.subTest(case=case):
+                heap = digest["ana"]["Heap"]
+                self.assertEqual(1, heap["FullSys"])
+                self.assertEqual(1, heap["FullOther"])
+                self.assertEqual(2, digest["metrics"]["fgc"])
+                if case == "jfr":
+                    self.assertEqual(1200, digest["metrics"]["gcmax"])
+                    self.assertEqual(1200, heap["GcPauseMax"])
+
+    def test_legacy_cpu_share_keeps_unit_precision(self):
+        t = 1792800000
+        sheets = self._single_task("unit-precision", {
+            "cpu_env.csv": ("epoch,pid,category,key,value", [
+                (t, 1, "ecs", "container_cpu_units", 128),
+                (t, 1, "judgement", "share_vcpu", 0.13),
+                (t, 1, "judgement", "share_source", "container")]),
+            "cpu_sched.csv": ("epoch,jboss_cpu_cores", [(t, 0.125), (t + 10, 0.125)]),
+        })
+        digest = self._task_digest("unit-precision")
+        self.assertEqual(0.125, digest["metrics"]["share"])
+        self.assertEqual(1, digest["metrics"]["cpushr"])
+        self.assertEqual(128, digest["ana"]["Cpu"]["ContUnits"])
+        self.assertEqual(["0.125", "0.125"],
+                         self._column(sheets["③CPUスケジューリング"], "cpu_env: share_vcpu"))
+
     def test_interval_after_failed_cli_row_is_not_lost(self):
         """3.9.2: a row without the counter (jboss-cli did not answer, cli_ok=0) does not erase the next increase:
         the next row is compared with the last row that had the value, and 毎秒 divides by the time since that row."""
@@ -646,8 +773,71 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("断定しません", text)
         self.assertIn("JTL", text)
         self.assertIn("max-pool-size の合計は 15 本", text)
+        self.assertIn("サブプール考慮後の合計保管上限は 30 本", text)
         self.assertNotIn("IdleClientTimeout は 30", text)
         self.assertIn("validate-on-match と background-validation の一方だけを true", text)
+
+    def test_report_xa_subpool_capacity_and_wait_counts(self):
+        t = 1792800000
+        header = ("epoch,ds_type,ds_name,no_tx_separate_pool,statistics_enabled,max_pool_size,"
+                  "InUseCount,ActiveCount,IdleCount,AvailableCount,WaitCount,BlockingFailureCount")
+        files = {"cli_datasource.csv": (header, [
+            (t, "xa", "SplitDS", "true", "true", 20, 10, 14, 4, 10, 100, 0),
+            (t + 10, "xa", "SplitDS", "true", "true", 20, 20, 24, 4, 0, 105, 0),
+            (t + 20, "xa", "SplitDS", "true", "true", 20, "", "", "", "", "", ""),
+            (t + 30, "xa", "SplitDS", "true", "true", 20, 8, 12, 4, 12, 106, 0),
+            (t, "ds", "LocalDS", "false", "false", 20, 0, 0, 0, 0, 0, 0),
+        ])}
+        sheets = self._single_task("subpools-auto", files)
+        sheet = sheets["①DB接続プール"]
+
+        def values(key, source="SplitDS"):
+            return [value for name, value in zip(self._column(sheet, "ds_name"), self._column(sheet, key))
+                    if name == source]
+
+        self.assertIn("サブプール考慮", sheet.values())
+        self.assertIn("待ち発生（件）", sheet.values())
+        self.assertIn("今回の計測時点の接続数", sheet["A2"])
+        self.assertEqual(["10", "0", "", "12"], values("AvailableCount"))
+        self.assertEqual(["40"] * 4, values("max-pool-size × プール数"))
+        self.assertEqual(["30", "20", "", "32"], values("合計上限 − InUseCount（下限 0）"))
+        self.assertEqual(["0.25", "0.5", "", "0.2"], values("InUseCount ÷ 合計上限"))
+        self.assertEqual(["", "5", "", "1"], values("Δ WaitCount"))
+        self.assertEqual(["20"], values("max-pool-size × プール数", "LocalDS"))
+        self.assertEqual([""], values("InUseCount ÷ 合計上限", "LocalDS"))
+
+        workbook = next((self.out.parent / "subpools-auto/out").rglob("perf_report_*.xlsx"))
+        with ZipFile(workbook) as book:
+            digest = json.loads(ET.fromstring(book.read("customXml/item1.xml")).text)
+            split = next(p for p in digest["ana"]["Db"]["Pools"] if p["Name"] == "SplitDS")
+            self.assertEqual((40, 0.5, 6, False),
+                             (split["PoolCapacity"], split["UseR"], split["Wait"], split["HitMax"]))
+            charts = [book.read(name).decode("utf-8") for name in book.namelist()
+                      if name.startswith("xl/charts/chart") and name.endswith(".xml")]
+            pool_chart = next(chart for chart in charts if "SplitDS：接続数" in chart)
+            self.assertIn("最大プール（サブプール考慮）", pool_chart)
+            cap_col = next(ref[:-1] for ref, value in sheet.items() if ref.endswith("6")
+                           and value == "max-pool-size × プール数")
+            self.assertIn(f"!${cap_col}$7:${cap_col}$10</c:f>", pool_chart)
+
+        forced_false = self._single_task("subpools-false", files, "-NoTxSeparatePool", "false")
+        self.assertNotIn("サブプール考慮", forced_false["①DB接続プール"].values())
+        self.assertIn("20 / 20", forced_false["サマリー"].values())
+
+        comparison = self.out.parent / "subpool-comparison"
+        comparison.mkdir()
+        shutil.copy(workbook, comparison)
+        unsplit = next((self.out.parent / "subpools-false/out").rglob("perf_report_*.xlsx"))
+        shutil.copy(unsplit, comparison)
+        run_report("-SummaryFrom", comparison, "-SummaryAll", "-NoItemGuide")
+        compared = read_sheets(next(comparison.rglob("perf_summary_*.xlsx")))
+        comparison_text = "\n".join(value for cells in compared.values() for value in cells.values())
+        self.assertIn("SplitDS: 現在 60 → 推奨 75 接続", comparison_text)
+
+        legacy = {"cli_datasource.csv": ("epoch,ds_type,ds_name,InUseCount", [(t, "xa", "OldXA", 12)])}
+        forced_true = self._single_task("subpools-true", legacy, "-NoTxSeparatePool", "true")["①DB接続プール"]
+        self.assertEqual(["40"], self._column(forced_true, "max-pool-size × プール数"))
+        self.assertEqual(["0.3"], self._column(forced_true, "InUseCount ÷ 合計上限"))
 
     @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "requires JDK javac/java")
     def test_b1_b2_perfjfrcsv_staging_and_multijvm(self):

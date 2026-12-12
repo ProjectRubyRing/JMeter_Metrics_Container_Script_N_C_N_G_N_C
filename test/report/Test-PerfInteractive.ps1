@@ -418,6 +418,13 @@ try {
             if (-not $ru.Valid -or $ru.Options.ChartTimeUnit -ne $uk) { $unitClickOk = $false }
         }
         Ok $unitClickOk 'Step 2 switching ChartTimeUnit radio buttons (1h/3h/6h/12h) collects matching option'
+        Ok ($ctx2.PoolRadios['auto'].Checked) 'Step 2 no-tx-separate-pool defaults to the CSV setting'
+        foreach ($mode in @('true', 'false')) {
+            $ctx2.PoolRadios[$mode].Checked = $true
+            $poolResult = & $ctx2.ValidateAndCollect $ctx2
+            $saved = & $ctx2.CaptureState $ctx2
+            Ok ($poolResult.Valid -and $poolResult.Options.NoTxSeparatePool -eq $mode -and $saved.NoTxSeparatePool -eq $mode) "Step 2 validates and saves no-tx-separate-pool=$mode"
+        }
         $ctx2.ChartUnitRadios['3h'].Checked = $true; [System.Windows.Forms.Application]::DoEvents()
         $res2 = & $ctx2.ValidateAndCollect $ctx2
         Ok ($res2.Valid -and $res2.Options.LatestPerService -eq 2 -and ($res2.Options.Service -join ',') -eq 'intra-api,sf-api' -and $res2.Options.MaxRows -eq 400000 -and $res2.Options.NoItemGuide -and $res2.Options.NoRecommendedMetrics -and $res2.Options.From -ne '' -and $res2.Options.To -ne '' -and $res2.Options.ChartTimeUnit -eq '3h') 'Step 2 ValidateAndCollect returns all 7 configured options accurately'
