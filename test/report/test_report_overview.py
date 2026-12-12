@@ -1520,6 +1520,77 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("期間中に Old の回収 (並行マーキング 1 回 (JFR)) あり", with_old)
         self.assertNotIn("上限として扱いました", with_old)
 
+    def test_396_alloc_rate_skips_concurrent_cycle_overlapping_next_gc(self):
+        """3.9.6: a concurrent GC (G1Old) records the heap before at its start and the heap after at its end. When a
+        Young GC starts before it ends, chaining 'heap before - previous heap after' in start order mixes up the order
+        (here +40 MB counted). Such cycles are left out; one that ends before the next GC is kept (its heap after has
+        the regions freed by Cleanup, here 60 MB)."""
+        t = 1792800000000
+        jvm = ("epoch,heap_used,heap_committed,heap_max", [(1792800000 + 5 * i, 40 * 1048576, 256 * 1048576, 256 * 1048576) for i in range(11)])
+        # epoch_ms offset, name, sum_of_pauses_ms, duration_ms, heap before, heap after (MB)
+        events = [(0, "G1New", 10, 10, 200, 100), (10000, "G1New", 10, 10, 250, 100),
+                  (10010, "G1Old", 5, 15000, 100, 60),  # ends at +25010, after the Young GC at +20000
+                  (20000, "G1New", 10, 10, 250, 100), (30000, "G1New", 10, 10, 250, 100), (40000, "G1New", 10, 10, 250, 100),
+                  (40010, "G1Old", 5, 2000, 100, 40),  # ends at +42010, before the next GC
+                  (50000, "G1New", 10, 10, 190, 100)]
+        hdr = "epoch_ms,gc_id,name,cause,sum_of_pauses_ms,longest_pause_ms,duration_ms,heap_before_mb,heap_after_mb,heap_committed_mb"
+        rows = [(t + off, i + 1, nm, "G1 Evacuation Pause", sp, sp, du, b, a, 256) for i, (off, nm, sp, du, b, a) in enumerate(events)]
+        text = "\n".join(self._single_task("alloc396", {"jfr_gc.csv": (hdr, rows), "cli_jvm.csv": jvm})["サマリー"].values())
+        # 150 + 150 (the Young GC after the overlapping cycle, from the previous Young GC) + 150 + 150 + 0 + 150 = 750 MB over 50 s
+        self.assertIn("合計 750 MB ÷ 50 秒", text)
+        self.assertIn("約 15 MB/秒", text)
+        self.assertIn("GC 7 回", text)
+        self.assertIn("GC 1 回は除いています", text)
+        self.assertAlmostEqual(15.0, self._task_digest("alloc396")["metrics"]["alloc"])
+        # Without duration_ms / sum_of_pauses_ms the end of a G1Old is unknown, so both are left out:
+        # 150 + 150 + 150 + 150 + (190 - 100) = 690 MB over 50 s
+        hdr2 = "epoch_ms,gc_id,name,cause,heap_before_mb,heap_after_mb"
+        rows2 = [(t + off, i + 1, nm, "G1 Evacuation Pause", b, a) for i, (off, nm, sp, du, b, a) in enumerate(events)]
+        text2 = "\n".join(self._single_task("alloc396b", {"jfr_gc.csv": (hdr2, rows2), "cli_jvm.csv": jvm})["サマリー"].values())
+        self.assertIn("合計 690 MB ÷ 50 秒", text2)
+        self.assertIn("GC 6 回", text2)
+        self.assertIn("GC 2 回は除いています", text2)
+
+    def test_396_cpu_vs_share_uses_unrounded_share(self):
+        """3.9.6: the share column keeps 3 decimals (1 vCPU / 3 JVM containers = 0.333), but the usage-vs-share
+        column divides by the unrounded share: 0.25 / (1/3) = 75.00%, not 0.25 / 0.333 = 75.08%."""
+        t = 1792800000
+        env = ("timestamp,epoch,pid,category,key,value,note", [
+            ("2026-10-24 00:00:00", t, 100, cat, key, val, "")
+            for cat, key, val in [("ecs", "task_cpu_vcpu", "1"), ("ecs", "jvm_containers", "3"),
+                                  ("judgement", "share_vcpu", "0.3333333333"), ("judgement", "share_source", "task-split"),
+                                  ("judgement", "jvm_cpus", "2")]])
+        sched = ("epoch,cpus,jboss_cpu_cores", [(t + 10 * i, 2, 0.25) for i in range(6)])
+        sheets = self._single_task("share396", {"cpu_env.csv": env, "cpu_sched.csv": sched})
+        jcr = [v for v in self._column(sheets["③CPUスケジューリング"], "jboss_cpu_cores÷取り分×100") if v != ""]
+        self.assertEqual(6, len(jcr))
+        for v in jcr:
+            self.assertAlmostEqual(75.0, float(v), places=6)
+
+    def test_396_latest_per_service_epoch_fallback_in_recorded_time(self):
+        """3.9.6: a task whose cpu_sched.csv has no timestamp (perf_meta.csv has the start time) is ordered for
+        -LatestPerService by its last epoch in the recorded time (UTC+09:00), like the timestamp of the other task.
+        As UTC it would look 9 hours older and lose to the task that really ended 2 hours earlier."""
+        import calendar
+        root = self.out.parent / "latest396"
+        e_a = calendar.timegm((2026, 10, 24, 1, 0, 0))  # 10:00:00 at UTC+09:00
+        e_b = e_a + 7200  # 12:00:00 at UTC+09:00
+        a = root / "front/logs/intra-web/mid/task-a/perf"
+        b = root / "front/logs/intra-web/mid/task-b/perf"
+        for d, lid in ((a, "task-a"), (b, "task-b")):
+            d.mkdir(parents=True)
+            write_csv(d / "perf_meta.csv", "category,key,value",
+                      [("perf", "utc_offset", "+0900"), ("container", "log_id", lid)] +
+                      ([("perf", "start_time", "2026-10-24 11:00:00")] if lid == "task-b" else []))
+        write_csv(a / "cpu_sched.csv", "timestamp,epoch,cpus,jboss_cpu_cores",
+                  [("2026-10-24 09:59:50", e_a - 10, 2, 0.4), ("2026-10-24 10:00:00", e_a, 2, 0.4)])
+        write_csv(b / "cpu_sched.csv", "epoch,cpus,jboss_cpu_cores", [(e_b - 10, 2, 0.4), (e_b, 2, 0.4)])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-LatestPerService", "1", "-NoItemGuide", "-NoRecommendedMetrics")
+        reports = list(out.rglob("perf_report_*.xlsx"))
+        self.assertEqual(1, len(reports))
+        self.assertIn("task-b", reports[0].name)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

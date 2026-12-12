@@ -249,7 +249,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.9.5'
+$Version = '3.9.6'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -1933,53 +1933,51 @@ public class PerfRpt {
     // epoch_ms・heap_before_mb・heap_after_mb がそろった行を epoch_ms の順 (同じ時刻は元の行の順) に並べて求める。
     // jvm_start_ms 列がある場合は同一 JVM インスタンス内だけで差分と経過秒を合算し、JVM 再起動をまたぐ差分や停止時間、
     // jvm_start_ms が空欄の行同士・空欄と非空欄の間の差分は加算しない。
-    // 戻り値: { 有効 GC 数, 合計 (MB), 経過秒数 (JVM セグメント合計), jvm_start_ms 欠損行数 }。列が無ければ null
+    // アプリと並行して動く GC (G1 の並行マーキング G1Old など。所要時間 duration_ms が停止の合計 sum_of_pauses_ms より長いもの) は、
+    // GC 前のヒープを開始時、GC 後のヒープを終了時に記録する。その間に Young GC があると、開始時刻の順では「直前の GC の後」が
+    // 「GC 前」より後の時刻の値になり、差分が狂う (多く数える区間も少なく数える区間もできる)。そのため、終了より前に次の GC が
+    // 始まったもの (次の GC と重なったもの) は差分に使わない。終了してから次の GC が始まったものは使う (GC 後のヒープに、
+    // Cleanup で空いた領域の回収が反映されている)。
+    // 戻り値: { 使った GC 数, 合計 (MB), 経過秒数 (JVM セグメント合計), jvm_start_ms 欠損行数, 次の GC と重なったため除いた GC 数 }。
+    // 列が無ければ null
     public static double[] AllocTotals(PerfRptTable t) {
         if (t == null || t.Rows == null) return null;
         int mi = Col(t, "epoch_ms"), bi = Col(t, "heap_before_mb"), ai = Col(t, "heap_after_mb");
         if (mi < 0 || bi < 0 || ai < 0) return null;
-        int si = Col(t, "jvm_start_ms");
-        if (si < 0) {
-            List<double[]> g = new List<double[]>();
-            for (int i = 0; i < t.Rows.Count; i++) {
-                string[] r = t.Rows[i];
-                object m = V(r, mi), b = V(r, bi), a = V(r, ai);
-                if (m == null || b == null || a == null) continue;
-                g.Add(new double[] { (double)m, (double)b, (double)a, i });
-            }
-            if (g.Count == 0) return new double[] { 0, 0, 0, 0 };
-            g.Sort(delegate(double[] x, double[] y) {
-                int c = x[0].CompareTo(y[0]);
-                return c != 0 ? c : x[3].CompareTo(y[3]);
-            });
-            double mb = 0;
-            for (int i = 1; i < g.Count; i++) {
-                double d = g[i][1] - g[i - 1][2];
-                if (d > 0) mb += d;
-            }
-            return new double[] { g.Count, mb, (g[g.Count - 1][0] - g[0][0]) / 1000.0, 0 };
-        }
+        int si = Col(t, "jvm_start_ms"), di = Col(t, "duration_ms"), pi = Col(t, "sum_of_pauses_ms"), ni = Col(t, "name");
         Dictionary<string, List<double[]>> segs = new Dictionary<string, List<double[]>>(StringComparer.Ordinal);
         int missingStart = 0;
         for (int i = 0; i < t.Rows.Count; i++) {
             string[] r = t.Rows[i];
             object m = V(r, mi), b = V(r, bi), a = V(r, ai);
             if (m == null || b == null || a == null) continue;
-            string sk = (si < r.Length && r[si] != null) ? r[si].Trim() : "";
-            if (sk.Length == 0) { missingStart++; continue; }
+            // jvm_start_ms 列が無い (旧版の CSV) ときは全行を 1 つの区切りとして扱う
+            string sk = "";
+            if (si >= 0) {
+                sk = (si < r.Length && r[si] != null) ? r[si].Trim() : "";
+                if (sk.Length == 0) { missingStart++; continue; }
+            }
             List<double[]> list;
             if (!segs.TryGetValue(sk, out list)) { list = new List<double[]>(); segs[sk] = list; }
-            list.Add(new double[] { (double)m, (double)b, (double)a, i });
+            list.Add(new double[] { (double)m, (double)b, (double)a, i, ConcurrentGcEndMs(r, (double)m, di, pi, ni) });
         }
-        int totalN = 0;
+        int totalN = 0, dropped = 0;
         double totalMb = 0, totalSec = 0;
-        foreach (List<double[]> g in segs.Values) {
-            totalN += g.Count;
-            if (g.Count < 2) continue;
-            g.Sort(delegate(double[] x, double[] y) {
+        foreach (List<double[]> all in segs.Values) {
+            all.Sort(delegate(double[] x, double[] y) {
                 int c = x[0].CompareTo(y[0]);
                 return c != 0 ? c : x[3].CompareTo(y[3]);
             });
+            List<double[]> g = new List<double[]>(all.Count);
+            for (int i = 0; i < all.Count; i++) {
+                double end = all[i][4];
+                // 並行して動く GC で、終了が分からない (duration_ms 列が無い) もの・終了より前に次の GC が始まったものは除く
+                // (epoch_ms はミリ秒に切り捨てた開始時刻のため、1 ms 以内の差は重なりと見なさない)
+                if (!double.IsNegativeInfinity(end) && (double.IsNaN(end) || (i + 1 < all.Count && all[i + 1][0] + 1.0 < end))) { dropped++; continue; }
+                g.Add(all[i]);
+            }
+            totalN += g.Count;
+            if (g.Count < 2) continue;
             for (int i = 1; i < g.Count; i++) {
                 double d = g[i][1] - g[i - 1][2];
                 if (d > 0) totalMb += d;
@@ -1987,7 +1985,19 @@ public class PerfRpt {
             double span = (g[g.Count - 1][0] - g[0][0]) / 1000.0;
             if (span > 0) totalSec += span;
         }
-        return new double[] { totalN, totalMb, totalSec, missingStart };
+        return new double[] { totalN, totalMb, totalSec, missingStart, dropped };
+    }
+
+    // アプリと並行して動く GC の終了時刻 (epoch_ms)。所要時間 (duration_ms) が停止の合計 (sum_of_pauses_ms) より 1 ms を超えて
+    // 長いものを並行の GC とする (両方の列が無いときは、G1 の並行マーキング G1Old を並行の GC とする)。
+    // 停止だけの GC (Young GC・Full GC) は -∞、終了が分からない並行の GC は NaN
+    static double ConcurrentGcEndMs(string[] r, double startMs, int di, int pi, int ni) {
+        object dur = V(r, di), pauses = V(r, pi);
+        bool concurrent;
+        if (dur != null && pauses != null) concurrent = (double)dur > (double)pauses + 1.0;
+        else concurrent = ni >= 0 && ni < r.Length && r[ni] != null && string.Equals(r[ni].Trim(), "G1Old", StringComparison.Ordinal);
+        if (!concurrent) return double.NegativeInfinity;
+        return dur != null ? startMs + (double)dur : double.NaN;
     }
 
     // 各行の pos の位置に値を 1 つ差し込む (列を足す)。map を渡したときは、keyCol 列の値 (日時のシリアル値) で
@@ -3450,6 +3460,9 @@ function Get-WhoFromData($meta, [string]$dirHint, [string]$fallbackLogId, $st, [
     $endTm = $(if ($null -ne $st -and $st.PSObject.Properties['EndTime']) { $st.EndTime } else { $null })
     $sortStartEp = $(if ($null -ne $st -and $st.PSObject.Properties['SortStartEp']) { $st.SortStartEp } else { $null })
     $sortEndEp = $(if ($null -ne $st -and $st.PSObject.Properties['SortEndEp']) { $st.SortEndEp } else { $null })
+    # End (cpu_sched.csv の最後の timestamp) が無いときの最終日時。End と同じコンテナの記録時刻にする
+    # (UTC のままにすると、End のあるタスクと比べたときに UTC オフセットの分だけ古い・新しい扱いになる)
+    $sortEndLocal = $(if ($null -ne $sortEndEp) { Epoch-ToOffsetDateTime ([double]$sortEndEp) (Get-RecOffsetFromMeta $meta) } else { $null })
     $stamp = ''
     if ($null -ne $startTm -and $null -ne $endTm) {
         $stamp = $startTm.ToString('yyyyMMdd_HHmmss', $Inv) + '-' + $endTm.ToString('yyyyMMdd_HHmmss', $Inv)
@@ -3465,7 +3478,7 @@ function Get-WhoFromData($meta, [string]$dirHint, [string]$fallbackLogId, $st, [
     $dedupKey = $(if ($hasStableId) { $c + '|' + $s + '|' + $lid } else { 'anon|' + $c + '|' + $s + '|' + $inpLbl })
     return [pscustomobject]@{
         Comp = $c; CompLabel = $cl; Svc = $s; SvcLabel = $sl; LogId = $lid; HasStableId = $hasStableId; From = $src
-        Start = $startTm; End = $endTm; SortStartEp = $sortStartEp; SortEndEp = $sortEndEp
+        Start = $startTm; End = $endTm; SortStartEp = $sortStartEp; SortEndEp = $sortEndEp; SortEndLocal = $sortEndLocal
         StartSrc = $(if ($null -ne $st) { $st.Src } else { '' }); Stamp = $stamp; Input = $inpLbl
         Label = ((@($cl, $sl) | Where-Object { $_ -ne '' }) -join ' / ')
         FileName = ($parts -join '_') + '.xlsx'
@@ -4106,7 +4119,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 if ([string]::IsNullOrWhiteSpace([PerfRpt]::G($TB['jfr_gc'], $r0, 'jvm_start_ms'))) { $jgcMissingStart++ }
             }
         }
-        $jgcNote = '② JFR (Flight Recorder) の GC イベント 1 件 = 1 行。停止 = アプリのスレッドが止まった時間 (最長 = 1 回の停止の最大)。所要 = GC の開始から終了まで (G1 の並行マーキングなど、アプリと並行して動く時間を含む)。最長停止 200 ms 以上は濃淡で表示します (G1 の停止目標 MaxGCPauseMillis の既定値 200 ms)。'
+        $jgcNote = '② JFR (Flight Recorder) の GC イベント 1 件 = 1 行。停止 = アプリのスレッドが止まった時間 (最長 = 1 回の停止の最大)。所要 = GC の開始から終了まで (G1 の並行マーキングなど、アプリと並行して動く時間を含む)。アプリと並行して動く GC (G1Old など) の GC 前・GC 後は開始時・終了時のヒープのため、回収はその間に作られたオブジェクトの分だけ少なく (負の値にも) なります。最長停止 200 ms 以上は濃淡で表示します (G1 の停止目標 MaxGCPauseMillis の既定値 200 ms)。'
         if ($jgcMissingStart -gt 0) { $jgcNote += ' ※jvm_start_ms が空欄の行が ' + $jgcMissingStart + ' 件あります (jdk.JVMInformation 欠如等。割り当て速度の計算では JVM 境界の誤結合を防ぐため除外します)。' }
         $sh = Build-Sheet $TB['jfr_gc'] '②GC（JFR）' 'GC ごとの停止時間とヒープ（JFR jdk.GarbageCollection）' $jgcNote 1 $T2 @(
             $(if ($TB['jfr_gc'].I.ContainsKey('epoch_ms')) { C 't' '基本' '日時' 'epoch_ms' 'dtms' 22 'timems' 'epoch_ms' } else { CT }),
@@ -5354,6 +5367,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $gFullOther = (Z $fullCount) - $gFullSys
     # オブジェクトの割り当て速度 (MB/秒) = JFR の GC ごとのヒープの「GC 前 − 直前の GC の後」(GC と GC の間に新しく作られた量) の
     # 合計 ÷ 最初の GC から最後の GC までの時間。Young GC の回数・GC の CPU の元になる量で、1 リクエストあたりの量は処理の作りの目安
+    # (G1 の並行マーキングのように、アプリと並行して動いている間に次の GC が始まった GC は、ヒープを記録した時刻が前後の GC と
+    # 入れ違うため使わない。AllocTotals の 5 番目の値がその数)
     $aAlloc = $null
     if ($TB.ContainsKey('jfr_gc')) {
         # (GC の数だけの並べ替え・合計は C# で行う。PowerShell の比較関数で並べ替えると、GC が数万回の記録では数秒かかる)
@@ -5364,7 +5379,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($allocSec -ge 10 -and $allocMb -gt 0) {
                 $rate = $allocMb / $allocSec; $perReqKb = $null; $rpsAvg = $null
                 if ($httpRequests -ge 100 -and $httpAvgRps -gt 0) { $rpsAvg = $httpAvgRps; $perReqKb = $rate * 1024.0 / $rpsAvg }
-                $aAlloc = [pscustomobject]@{ Rate = $rate; Mb = $allocMb; Sec = $allocSec; N = [int]$allocT[0]; PerReqKb = $perReqKb; Rps = $rpsAvg }
+                $aAlloc = [pscustomobject]@{ Rate = $rate; Mb = $allocMb; Sec = $allocSec; N = [int]$allocT[0]; PerReqKb = $perReqKb; Rps = $rpsAvg; Dropped = $(if ($allocT.Count -gt 4) { [int]$allocT[4] } else { 0 }) }
             }
         }
     }
@@ -5486,6 +5501,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         if ($null -ne $aAlloc) {
             $t11 = 'JFR の GC の記録 (GC ' + (N0 $aAlloc.N) + ' 回) から、GC と GC の間に新しく作られたオブジェクトの量 (GC 前のヒープ − 直前の GC 後のヒープ) の合計 ' + (N0 $aAlloc.Mb) + ' MB ÷ ' + (N0 $aAlloc.Sec) + ' 秒。'
+            if ($aAlloc.Dropped -gt 0) { $t11 += 'G1 の並行マーキング (G1Old) のように、アプリと並行して動いている間に次の GC が始まった GC ' + (N0 $aAlloc.Dropped) + ' 回は除いています (GC 前のヒープを開始時、GC 後のヒープを終了時に記録するため、間に起きた GC と順序が入れ違います)。' }
             if ($null -ne $aAlloc.PerReqKb) { $t11 += '1 リクエストあたり約 ' + $(if ($aAlloc.PerReqKb -ge 1024) { (N1 ($aAlloc.PerReqKb / 1024.0)) + ' MB' } else { (N0 $aAlloc.PerReqKb) + ' KB' }) + ' (平均 ' + (N1 $aAlloc.Rps) + ' 件/秒)。' }
             if ($null -ne $youngInterval) { $t11 += 'Young GC は平均 ' + (N1 $youngInterval) + ' 秒に 1 回です。' }
             $t11 += '割り当てが多いほど Young GC が増え、GC の CPU も増えます。ヒープを広げると GC の回数は減りますが、割り当ての量そのものは減りません。大きな文字列の連結・不要なコピー・大量の一時オブジェクト (ログの文字列の組み立てなど) を減らすと、GC の負担を根本から下げられます (JFR の jdk.ObjectAllocationSample を JDK Mission Control で見ると、割り当ての多い場所が分かります)。'
@@ -5936,11 +5952,14 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($shCpu.C.ContainsKey('jc') -and $shCpu.C.ContainsKey('sh') -and $shCpu.C.ContainsKey('t')) {
             $ctC = [int]$shCpu.C['t'] - 1; $cjC = [int]$shCpu.C['jc'] - 1; $csC = [int]$shCpu.C['sh'] - 1
             $jcrBy = @{}
+            # 取り分の列のセルは小数 3 桁に丸めてある (1 vCPU を 3 つのコンテナで分けた 0.3333… は 0.333)。比は丸める前の取り分で求める
+            $shExact = $(if ($null -ne $aShare -and [double]$aShare -gt 0 -and -not $aShareTask) { [double]$aShare } else { $null })
             foreach ($row in $shCpu.Rows) {
                 $tv = $row[$ctC]; $jv0 = $row[$cjC]; $sv0 = $row[$csC]
                 if ($null -eq $tv -or $tv -isnot [double] -or $null -eq $jv0 -or $jv0 -is [string] -or $null -eq $sv0 -or $sv0 -is [string]) { continue }
                 if ([double]$sv0 -le 0.0) { continue }
-                $jcrBy[$tv] = [Math]::Round(([double]$jv0 / [double]$sv0) * 100.0, 2)
+                $den = $(if ($null -ne $shExact) { $shExact } else { [double]$sv0 })
+                $jcrBy[$tv] = [Math]::Round(([double]$jv0 / $den) * 100.0, 2)
             }
             if ($jcrBy.Count -gt 0) {
                 $afterCpu = $(if ($shCpu.C.ContainsKey('jv')) { 'jv' } else { 'sh' })
@@ -7728,7 +7747,7 @@ $CmpDefs = @(
     (CmpDef 'gcr' 'ヒープ・GC' 'GC 時間率' '' 'pct' 1 2 0.005 '期間の GC の時間の合計 ÷ 経過時間 (jstat)。5% 以上は注意です。'),
     (CmpDef 'ygcm' 'ヒープ・GC' 'Young GC の回数（毎分）' '回/分' 'dec1' 1 0 1 '期間の Young GC の回数 ÷ 経過時間 (分)。'),
     (CmpDef 'ygca' 'ヒープ・GC' 'Young GC の平均停止' 'ミリ秒' 'dec1' 1 1 1 '期間の Young GC の時間の合計 ÷ 回数。'),
-    (CmpDef 'alloc' 'ヒープ・GC' 'オブジェクトの割り当て速度' 'MB/秒' 'dec1' 1 1 1 'JFR の GC ごとのヒープの「GC 前 − 直前の GC 後」の合計 ÷ 時間 (jfr_gc.csv があるとき)。多いほど Young GC と GC の CPU が増えます。'),
+    (CmpDef 'alloc' 'ヒープ・GC' 'オブジェクトの割り当て速度' 'MB/秒' 'dec1' 1 1 1 'JFR の GC ごとのヒープの「GC 前 − 直前の GC 後」の合計 ÷ 時間 (jfr_gc.csv があるとき。アプリと並行して動いている間に次の GC が始まった GC (G1 の並行マーキングなど) は除く)。多いほど Young GC と GC の CPU が増えます。'),
     (CmpDef 'fgc' 'ヒープ・GC' 'Full GC の回数' '回' 'int' 1 0 1 '期間の Full GC の回数 (1 回以上は要対応)。'),
     (CmpDef 'gcmax' 'ヒープ・GC' 'GC の最長停止（JFR）' 'ミリ秒' 'dec1' 1 0 10 '②GC（JFR）の 1 回ごとの停止時間の最大。'),
     (CmpDef 'meta' 'ヒープ・GC' 'メタスペース使用量（最大）' 'MB' 'dec1' 0 0 16 '②ヒープ・GC（jstat）のメタスペース使用量の最大。'),
@@ -9386,7 +9405,7 @@ CPU の待ち|実行可能なスレッド > CPU 数・PSI・steal・スロット
 現在の設定|-Xms・-Xmx・GC の種類と、その値をどこから読んだか (cpu_env.csv・jvm_info.txt・jboss-cli)。
 ヒープ使用量|ヒープの使用量の最大・GC 直後の値と、最大ヒープに対する割合。
 GC|Young / Full GC の回数・GC 時間率・最長停止。
-割り当て速度|1 秒あたりに新しく作られたオブジェクトの量 (JFR の GC ごとの「GC 前のヒープ − 直前の GC 後のヒープ」の合計 ÷ 時間。jfr_gc.csv があるとき) と、1 リクエストあたりの量。Young GC の回数と GC の CPU の元になる量です。
+割り当て速度|1 秒あたりに新しく作られたオブジェクトの量 (JFR の GC ごとの「GC 前のヒープ − 直前の GC 後のヒープ」の合計 ÷ 時間。jfr_gc.csv があるとき。アプリと並行して動いている間に次の GC が始まった GC (G1 の並行マーキングなど) は、ヒープを記録した時刻が前後の GC と入れ違うため除く) と、1 リクエストあたりの量。Young GC の回数と GC の CPU の元になる量です。
 ライブデータ量|期間の後半の、GC 直後のヒープ・Old 使用量の最小値 (使われ続けているデータの量)。最大ヒープはその 3〜4 倍が目安です。
 メモリ全体|JVM 全体のメモリ (RSS の実測、無ければヒープ + ヒープ以外の推定) とコンテナのメモリ上限の比較。
 評価|不足・余裕が少ない・適正・減らせる (メモリ全体がコンテナの上限以上は ■ 要対応)。
@@ -10053,7 +10072,7 @@ lp|1 回の停止の最大。
 du|GC の開始から終了まで (G1 の並行マーキングなど、アプリと並行して動く時間を含む)。
 hb|GC の前のヒープの使用量。
 ha|GC の後のヒープの使用量。期間の後半の最小値がライブデータ量 (最大ヒープを決める基準) の目安です。
-hf|GC で回収した量。
+hf|GC で回収した量 (GC 前 − GC 後)。G1 の並行マーキング (G1Old) など、アプリと並行して動く GC は GC 前を開始時・GC 後を終了時に記録するため、その間に作られたオブジェクトの分だけ少なく (負の値にも) なります。
 hc|ヒープの確保量。
 mh|最大ヒープ (グラフの基準線。最大ヒープが分かるときだけ)。
 jsm|JVM の起動時刻 (UNIX エポックミリ秒、jdk.JVMInformation の jvmStartTime。JVM 再起動時の GC 番号衝突・割り当て速度の誤結合を防ぐ識別子)。
@@ -11072,6 +11091,7 @@ function Start-Key($x) { if ($null -ne $x.Who.Start) { return $x.Who.Start }; re
 function Start-Text($x) { if ($null -ne $x.Who.Start) { return $x.Who.Start.ToString('yyyy/MM/dd HH:mm:ss', $Inv) }; return '日時不明' }
 function Latest-Key($x) {
     if ($null -ne $x.Who -and $x.Who.PSObject.Properties['End'] -and $null -ne $x.Who.End) { return $x.Who.End }
+    if ($null -ne $x.Who -and $x.Who.PSObject.Properties['SortEndLocal'] -and $null -ne $x.Who.SortEndLocal) { return $x.Who.SortEndLocal }
     if ($null -ne $x.Who -and $x.Who.PSObject.Properties['SortEndEp'] -and $null -ne $x.Who.SortEndEp) {
         return ([DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Unspecified)).AddSeconds([double]$x.Who.SortEndEp)
     }
