@@ -275,20 +275,21 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.11.1'
+$Version = '3.11.2'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
 $DefaultMaxRows = 200000
 $DefaultInteractiveLatestPerService = 6
 $ExcelMaxDataRows = 1048570
-# perf-metrics.sh 3.0.0 ～ 3.3.1 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
-#   1 件目: 3.0.0 ～ 3.3.0 旧版 (2026-12-06 まで) / 2 件目: 3.3.0 以降 / 3 件目: 3.3.1 (チャンク引き継ぎ・CodeCache 境界補正)
-$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.1'
+# perf-metrics.sh 3.0.0 ～ 3.3.2 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
+#   1 件目: 3.0.0 ～ 3.3.0 旧版 (2026-12-06 まで) / 2 件目: 3.3.0 以降 / 3 件目: 3.3.1 (チャンク引き継ぎ・CodeCache 境界補正) / 4 件目: 3.3.2 (集計を JVM ごとに分離し jvm_start_ms 列を追加)
+$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.2'
 $JfrJavaSha256 = @(
     'FF12E2218FF562D8E4F849FF0C749A757FC7E334F068121A845CC4A8BA5CCA7A',
     '7DDD6FD2E4FB43F4B4C329EB4745E4ECE572999B122A5F8B13D4E212E3556446',
-    '7DADE77573BE0167293593660FAB85E8A9F47AA9407968DAF750E1DCBC2CC2A8'
+    '7DADE77573BE0167293593660FAB85E8A9F47AA9407968DAF750E1DCBC2CC2A8',
+    'C9FAC30C095663C41C285625BD393133A2376C7FB61C8CD1FEFAA6EF4E606676'
 )
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -3555,12 +3556,15 @@ function Convert-Jfr([string]$dir, [string]$interval) {
     $java = Find-Java
     if (-not $java) { Write-Warning 'java (JDK 17 以降) が見つかりません。-JavaPath で java.exe を指定してください'; return $null }
     $out = New-TempDir
-    if ($interval -notmatch '^[0-9]+$') { $interval = '10' }
+    if ($interval -notmatch '^[1-9][0-9]*$') { $interval = '10' }
     Write-Info ("JFR を CSV に変換しています ({0} ファイル、{1})..." -f $files.Count, $java)
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $rc = -1
     try {
         & $java -XX:+UseSerialGC -Xmx1g $src $out $interval $jd 2>&1 | ForEach-Object { Write-Info ('  ' + $_) }
         $rc = $LASTEXITCODE
+    } catch {
+        Write-Warning ('JFR の変換プログラムを起動できませんでした: ' + $_.Exception.Message)
     } finally { $ErrorActionPreference = $old }
     if ($rc -ne 0) {
         Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
@@ -3569,28 +3573,44 @@ function Convert-Jfr([string]$dir, [string]$interval) {
         else { Write-Warning "JFR の変換に失敗しました (終了コード $rc)。既存の jfr_*.csv がある場合はそちらを保持して使います" }
         return $null
     }
-    # 旧版 PerfJfrCsv.java (3.0.0～3.3.0 旧版) は破損 .jfr でも終了コード 0 を返すため、jfr_summary.csv の file 状態も検査する
+    # 旧版 PerfJfrCsv.java (3.0.0～3.3.0 旧版) は破損 .jfr でも終了コード 0 を返すため、jfr_summary.csv の file 状態も検査する。
+    # summary が無い・読めない・file 行が無い場合は「検証できた」とは言えないため、変換結果は採用しない (無検証で採用しない)
     $sumCsv = Join-Path $out 'jfr_summary.csv'
-    if ([IO.File]::Exists($sumCsv)) {
+    $reject = $null
+    if (-not [IO.File]::Exists($sumCsv)) {
+        $reject = 'jfr_summary.csv が出力されませんでした'
+    } else {
         $st = [PerfRpt]::ReadCsv($sumCsv, 'jfr_summary.csv', [double]::MinValue, [double]::MaxValue, $false)
         [PerfRpt]::PendingWarning = ''
-        if ($null -ne $st -and $st.I.ContainsKey('kind') -and $st.I.ContainsKey('detail')) {
+        if ($null -eq $st -or -not $st.I.ContainsKey('kind') -or -not $st.I.ContainsKey('detail')) {
+            $reject = 'jfr_summary.csv を読み取れませんでした'
+        } else {
             $badFiles = New-Object System.Collections.Generic.List[string]
+            $fileRows = 0
             foreach ($r in $st.Rows) {
                 if ([PerfRpt]::G($st, $r, 'kind') -ne 'file') { continue }
+                $fileRows++
                 $det = [string][PerfRpt]::G($st, $r, 'detail')
                 if ($det -notmatch '(?i)(?:^|\s)ok\s*$') {
                     $fn = [IO.Path]::GetFileName(([string][PerfRpt]::G($st, $r, 'name')).Replace('\', '/'))
                     $badFiles.Add($fn + ' (' + $det.Trim() + ')')
                 }
             }
-            if ($badFiles.Count -gt 0) {
-                Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
-                [void]$TempDirs.Remove($out)
-                Write-Warning ('JFR の変換結果に不完全なファイルが含まれていたため破棄しました: ' + ($badFiles.ToArray() -join '、') + '。既存の jfr_*.csv がある場合はそちらを保持して使います')
-                return $null
-            }
+            if ($fileRows -eq 0) { $reject = 'jfr_summary.csv に file 行がありません' }
+            elseif ($badFiles.Count -gt 0) { $reject = '不完全なファイルが含まれています: ' + ($badFiles.ToArray() -join '、') }
         }
+    }
+    if ($null -eq $reject) {
+        # 実データの CSV がそろっていることも確かめる (summary だけ正常で実ファイルが欠ける結果を採用しない)
+        foreach ($cn in @('jfr_stats.csv', 'jfr_gc.csv', 'jfr_hot_methods.csv', 'jfr_contention.csv', 'jfr_io.csv', 'jfr_vm_operations.csv', 'jfr_env.csv')) {
+            if (-not [IO.File]::Exists((Join-Path $out $cn))) { $reject = ($cn + ' が出力されませんでした'); break }
+        }
+    }
+    if ($null -ne $reject) {
+        Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
+        [void]$TempDirs.Remove($out)
+        Write-Warning ('JFR の変換結果を検証できなかったため破棄しました: ' + $reject + '。既存の jfr_*.csv がある場合はそちらを保持して使います')
+        return $null
     }
     return $out
 }
@@ -3718,7 +3738,13 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $t -and -not $t.I.ContainsKey('epoch')) {
             $timeKeys = if ($n -eq 'jfr_gc') { 'timestamp/epoch/epoch_ms' } else { 'timestamp/epoch' }
             Write-Warning ("{0}.csv: {1} 列がないためスキップしました" -f $n, $timeKeys)
-            continue
+            $t = $null
+        }
+        if (($null -eq $t -or $t.Rows.Count -eq 0) -and $n.StartsWith('jfr_') -and $jfrDir -ne $dir) {
+            # 変換結果に無い・空の jfr_* は入力ディレクトリの既存 CSV で補う (変換の採用をファイル単位にする)
+            $t = Read-PerfCsv $dir ($n + '.csv')
+            if ($null -ne $t -and -not $t.I.ContainsKey('epoch')) { $t = $null }
+            if ($null -ne $t -and $t.Rows.Count -gt 0) { Write-Info ("読み込み: {0}.csv は変換結果に無いため既存の CSV を使いました" -f $n) }
         }
         if ($null -ne $t -and $t.Rows.Count -gt 0) { $TB[$n] = $t; Write-Info ("読み込み: {0}.csv ({1:N0} 行)" -f $n, $t.Rows.Count) }
     }
@@ -3728,6 +3754,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     foreach ($n in $AllNames) {
         $src = $(if ($n.StartsWith('jfr_')) { $jfrDir } else { $dir })
         $t = Read-PerfTable (Join-Path $src ($n + '.csv')) $n ([double]::MinValue) ([double]::MaxValue) ($n -eq 'cpu_env')
+        if (($null -eq $t -or $t.Rows.Count -eq 0) -and $n.StartsWith('jfr_') -and $jfrDir -ne $dir) {
+            # 変換結果に無い・空の jfr_* は入力ディレクトリの既存 CSV で補う (変換の採用をファイル単位にする)
+            $t = Read-PerfTable (Join-Path $dir ($n + '.csv')) $n ([double]::MinValue) ([double]::MaxValue) ($n -eq 'cpu_env')
+            if ($null -ne $t -and $t.Rows.Count -gt 0) { Write-Info ("読み込み: {0}.csv は変換結果に無いため既存の CSV を使いました" -f $n) }
+        }
         if ($null -ne $t -and $t.Rows.Count -gt 0) { $AT[$n] = $t; Write-Info ("読み込み: {0}.csv ({1:N0} 行)" -f $n, $t.Rows.Count) }
     }
     $logLines = @()
