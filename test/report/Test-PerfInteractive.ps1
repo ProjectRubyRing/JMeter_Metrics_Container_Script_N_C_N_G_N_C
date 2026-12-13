@@ -21,6 +21,8 @@
       5. WinForms dialog builders (New-ZipSelectForm / New-ReportOptionsForm) construct all
          controls cleanly, toggle dependent inputs dynamically, select/deselect services and zips,
          validate inputs, and dispose without errors.
+      5b. Premise (report 3.10.0): value parsing (units, full-width), Test-PremiseInput validation,
+         Get-PremiseFor lookup, and the options dialog group 9 (defaults, edit, reset, disable, Back).
       6. End-to-end execution with an isolated copy of New-PerfMetricsReport.ps1 + .bat:
          default output directory (<scriptDir>\output when -OutputPath omitted), multi-zip
          Resolve-PerfInputs, MaxRows expansion/truncation, NoItemGuide, NoRecommendedMetrics,
@@ -435,6 +437,119 @@ try {
     try {
         Ok ($ctx2Empty.NumLatest.Value -eq 6 -and $ctx2Empty.RbGuideNo.Checked -and $ctx2Empty.RbRecNo.Checked -and $ctx2Empty.ChartUnitRadios['auto'].Checked) 'Step 2 empty state falls back to LatestPerService=6, NoItemGuide, NoRecommendedMetrics, ChartTimeUnit=auto'
     } finally { $ctx2Empty.Form.Dispose() }
+
+    Write-Host '== 5b. Premise (configuration assumed for evaluations): parsing, validation, lookup and dialog group 9'
+    $UNITS = U 0x30E6, 0x30CB, 0x30C3, 0x30C8
+    $cvU = ConvertFrom-PremiseValue ('3800' + $UNITS) 'cpu'
+    $cvG = ConvertFrom-PremiseValue '8GiB' 'mem'
+    $cvH = ConvertFrom-PremiseValue '5g' 'heap'
+    $cvM = ConvertFrom-PremiseValue '5460m' 'heap'
+    $cvS = ConvertFrom-PremiseValue ' 1.5 vCPU ' 'cpu'
+    $cvFw = ConvertFrom-PremiseValue ([string][char]0xFF16 + [char]0xFF47) 'heap'
+    $cvE = ConvertFrom-PremiseValue '' 'mem'
+    $cvX = ConvertFrom-PremiseValue 'x' 'cpu'
+    $cvBad = ConvertFrom-PremiseValue '8GiB' 'cpu'
+    Ok ($cvU.Ok -and [Math]::Abs($cvU.Value - 3800 / 1024) -lt 1e-9 -and $cvG.Value -eq 8192 -and $cvH.Value -eq 5120 -and $cvM.Value -eq 5460 -and $cvS.Value -eq 1.5 -and $cvFw.Value -eq 6144) 'ConvertFrom-PremiseValue: units (3800 units, 8GiB, 5g, 5460m, 1.5 vCPU, full-width 6g)'
+    Ok ($cvE.Ok -and $null -eq $cvE.Value -and -not $cvX.Ok -and -not $cvBad.Ok) 'ConvertFrom-PremiseValue: blank = no premise, invalid text and memory unit on cpu are rejected'
+    $pDef = New-DefaultPremise
+    $pf = Get-PremiseFor $pDef 'sf-api' 'front'
+    $pb = Get-PremiseFor $pDef 'intra-web' 'back'
+    Ok ($pf.TaskCpu -eq 8 -and $pf.TaskMem -eq 20480 -and $pf.Cpu -eq 3.711 -and $pf.Mem -eq 8192 -and $pf.Xms -eq 5460 -and $pf.Xmx -eq 5460 -and $pf.OtherUnits -eq 3800 -and $pf.OtherMem -eq 8192) 'Get-PremiseFor sf-api front: task 8 vCPU / 20480 MiB, 3.711 vCPU / 8192 MiB, -Xms5460m -Xmx5460m, other container 3800 units / 8192 MiB'
+    Ok ($pb.TaskCpu -eq 4 -and $pb.TaskMem -eq 16384 -and $pb.Cpu -eq 0.996 -and $pb.Mem -eq 6144 -and $pb.Xmx -eq 4096 -and $pb.OtherUnits -eq 1020) 'Get-PremiseFor intra-web back: task 4 vCPU / 16384 MiB, 0.996 vCPU / 6144 MiB, -Xmx4096m, other container 1020 units'
+    Ok ($null -eq (Get-PremiseFor $pDef 'other-svc' 'front') -and $null -eq (Get-PremiseFor $pDef 'sf-api' '') -and $null -eq (Get-PremiseFor (New-DisabledPremise) 'sf-api' 'front')) 'Get-PremiseFor returns nothing for unknown service / container and for a disabled premise'
+    $ptDef = ConvertTo-PremiseText $pDef
+    $tvDef = Test-PremiseInput $ptDef
+    Ok ($tvDef.Valid -and $tvDef.Premise.Enabled -and -not $tvDef.Premise.Edited -and $tvDef.Premise.LbAlgorithm -eq 'round_robin' -and $tvDef.Premise.RdsProxy -and $tvDef.Premise.ProxyShared -and $tvDef.Premise.GlobalDb -and $tvDef.Premise.WriterAz -eq 'AZ3' -and $tvDef.Premise.SecondaryRegion -eq 'ap-northeast-3') 'Test-PremiseInput accepts the defaults unchanged (round robin, RDS Proxy shared, global DB, writer AZ3)'
+    $ptBad = ConvertTo-PremiseText $pDef; $ptBad.Services['intra-api']['FrontXms'] = '6g'
+    $tvXms = Test-PremiseInput $ptBad
+    $ptBad = ConvertTo-PremiseText $pDef; $ptBad.Services['intra-api']['FrontCpu'] = '9'
+    $tvCpu = Test-PremiseInput $ptBad
+    $ptBad = ConvertTo-PremiseText $pDef; $ptBad.Services['intra-api']['BackCpu'] = '4.5'
+    $tvSum = Test-PremiseInput $ptBad
+    $ptBad = ConvertTo-PremiseText $pDef; $ptBad.Services['inter-api']['BackXmx'] = '6g'
+    $tvMem = Test-PremiseInput $ptBad
+    Ok (-not $tvXms.Valid -and $tvXms.FocusField -eq 'Premise:intra-api.FrontXms' -and -not $tvCpu.Valid -and $tvCpu.FocusField -eq 'Premise:intra-api.FrontCpu' -and -not $tvSum.Valid -and $tvSum.FocusField -eq 'Premise:intra-api.BackCpu' -and -not $tvMem.Valid -and $tvMem.FocusField -eq 'Premise:inter-api.BackXmx') 'Test-PremiseInput rejects -Xms > -Xmx, container > task, front + back > task, -Xmx >= container memory (with the field to focus)'
+    $ptBlank = ConvertTo-PremiseText $pDef; $ptBlank.Services['sf-api']['BackCpu'] = ''
+    $tvBlank = Test-PremiseInput $ptBlank
+    $pbBlank = Get-PremiseFor $tvBlank.Premise 'sf-api' 'back'
+    $pfBlank = Get-PremiseFor $tvBlank.Premise 'sf-api' 'front'
+    Ok ($tvBlank.Valid -and $tvBlank.Premise.Edited -and $null -eq $pbBlank.Cpu -and $null -eq $pfBlank.OtherUnits -and $pfBlank.OtherMem -eq 8192) 'Test-PremiseInput: a blank value means no premise for that value (and the other container total becomes unknown)'
+    $ptOff = ConvertTo-PremiseText $pDef; $ptOff.Enabled = $false
+    $tvOff = Test-PremiseInput $ptOff
+    Ok ($tvOff.Valid -and -not $tvOff.Premise.Enabled) 'Test-PremiseInput with Enabled = false returns a disabled premise'
+    $vNoPre = Test-InteractiveOptions @('sf-api') @('sf-api') 6 $false '' 200000 $false $false $false '' '' $minD $maxD
+    Ok ($vNoPre.Valid -and $vNoPre.Options.Premise.Enabled -and -not $vNoPre.Options.Premise.Edited) 'Test-InteractiveOptions without premise text returns the default premise'
+    $stPre = New-InteractiveInitialState @{} @() 0 200000 $false $false '' ''
+    $stPreOff = New-InteractiveInitialState @{ NoPremise = $true } @() 0 200000 $false $false '' '' 'auto' 'auto' $true
+    Ok ($stPre.PremiseText.Enabled -and $stPre.PremiseText.Services['intra-api']['TaskCpu'] -eq '8' -and -not $stPreOff.PremiseText.Enabled) 'New-InteractiveInitialState: premise shown by default, unchecked with -NoPremise'
+
+    $ctxP = New-ReportOptionsForm @($zFront, $zBack) $agg $stPre $outDirPreview $false
+    try {
+        $ctxP.Form.Opacity = 0; $ctxP.Form.ShowInTaskbar = $false; $ctxP.Form.TopMost = $false
+        $ctxP.Form.Show(); [System.Windows.Forms.Application]::DoEvents()
+        Ok ((Test-CtrlInForm $ctxP.Form $ctxP.BtnRun) -and (Test-CtrlInForm $ctxP.Form $ctxP.BtnCancel)) 'Step 2 (premise) footer buttons still inside the client area'
+        Ok ($ctxP.PreEnabled.Checked -and $ctxP.PreCtl['intra-api.TaskCpu'].Text -eq '8' -and $ctxP.PreCtl['intra-api.TaskMem'].Text -eq '20480' -and $ctxP.PreCtl['intra-api.FrontCpu'].Text -eq '3.711' -and $ctxP.PreCtl['intra-api.FrontMem'].Text -eq '8192' -and $ctxP.PreCtl['intra-api.FrontXms'].Text -eq '5460m' -and $ctxP.PreCtl['sf-api.BackXmx'].Text -eq '5460m') 'Step 2 group 9 shows the intra-api / sf-api defaults (8 vCPU / 20480 MiB, 3.711 vCPU / 8192 MiB, 5460m)'
+        Ok ($ctxP.PreCtl['inter-api.TaskCpu'].Text -eq '4' -and $ctxP.PreCtl['intra-web.TaskMem'].Text -eq '16384' -and $ctxP.PreCtl['intra-web.FrontCpu'].Text -eq '0.996' -and $ctxP.PreCtl['intra-web.BackMem'].Text -eq '6144' -and $ctxP.PreCtl['inter-api.BackXms'].Text -eq '4096m') 'Step 2 group 9 shows the inter-api / intra-web defaults (4 vCPU / 16384 MiB, 0.996 vCPU / 6144 MiB, 4096m)'
+        Ok ($ctxP.PreCtl['LbAlgorithm'].SelectedIndex -eq 0 -and $ctxP.PreAz.Checked -and $ctxP.PreHeap.Checked -and $ctxP.PreProxy.Checked -and $ctxP.PreShared.Checked -and $ctxP.PreGlobal.Checked -and $ctxP.PreCtl['PrimaryRegion'].Text -eq 'ap-northeast-1' -and $ctxP.PreCtl['WriterAz'].Text -eq 'AZ3' -and $ctxP.PreCtl['ReaderAzs'].Text -eq 'AZ1, AZ4' -and $ctxP.PreCtl['SecondaryRegion'].Text -eq 'ap-northeast-3') 'Step 2 group 9 shows round robin + AZ balancing, -Xms/-Xmx, RDS Proxy shared, global DB (ap-northeast-1 writer AZ3 / readers AZ1, AZ4 / ap-northeast-3)'
+        $rP0 = & $ctxP.ValidateAndCollect $ctxP
+        Ok ($rP0.Valid -and $rP0.Options.Premise.Enabled -and -not $rP0.Options.Premise.Edited -and $rP0.Options.Premise.Services['intra-api'].Front.Cpu -eq 3.711) 'Step 2 untouched premise is collected as the default (not edited)'
+        $ctxP.PreCtl['sf-api.BackXmx'].Text = ([string][char]0xFF16 + [char]0xFF47)
+        $ctxP.PreCtl['sf-api.BackMem'].Text = '10GiB'
+        $ctxP.PreCtl['sf-api.TaskMem'].Text = '24GiB'
+        $ctxP.PreCtl['LbAlgorithm'].SelectedIndex = 1
+        $ctxP.PreCtl['WriterAz'].Text = 'AZ1'
+        $rP1 = & $ctxP.ValidateAndCollect $ctxP
+        $sfB = $rP1.Options.Premise.Services['sf-api']
+        Ok ($rP1.Valid -and $rP1.Options.Premise.Edited -and $sfB.Back.Xmx -eq 6144 -and $sfB.Back.Mem -eq 10240 -and $sfB.TaskMem -eq 24576 -and $rP1.Options.Premise.LbAlgorithm -eq 'least_outstanding_requests' -and $rP1.Options.Premise.WriterAz -eq 'AZ1') 'Step 2 edited premise values are used (full-width 6g, 10GiB, 24GiB, LOR, writer AZ1)'
+        $ctxP.PreCtl['sf-api.BackXmx'].Text = '12g'
+        $rP2 = & $ctxP.ValidateAndCollect $ctxP
+        Ok (-not $rP2.Valid -and $rP2.FocusField -eq 'Premise:sf-api.BackXmx') 'Step 2 premise validation error points at the field (-Xmx >= container memory)'
+        $ctxP.PreReset.PerformClick(); [System.Windows.Forms.Application]::DoEvents()
+        $rP3 = & $ctxP.ValidateAndCollect $ctxP
+        Ok ($ctxP.PreCtl['sf-api.BackXmx'].Text -eq '5460m' -and $ctxP.PreCtl['sf-api.BackMem'].Text -eq '8192' -and $ctxP.PreCtl['LbAlgorithm'].SelectedIndex -eq 0 -and $rP3.Valid -and -not $rP3.Options.Premise.Edited) 'Step 2 Reset restores the default premise'
+        $ctxP.PreProxy.Checked = $false; [System.Windows.Forms.Application]::DoEvents()
+        Ok (-not $ctxP.PreShared.Enabled) 'Step 2 shared-endpoint box is disabled without RDS Proxy'
+        $ctxP.PreGlobal.Checked = $false; [System.Windows.Forms.Application]::DoEvents()
+        Ok (-not $ctxP.PreCtl['SecondaryRegion'].Enabled -and -not $ctxP.PreCtl['SecondaryInst'].Enabled) 'Step 2 secondary region boxes are disabled without a global database'
+        $stBack = & $ctxP.CaptureState $ctxP
+        $ctxP.PreEnabled.Checked = $false; [System.Windows.Forms.Application]::DoEvents()
+        Ok (-not $ctxP.PreCtl['intra-api.TaskCpu'].Enabled -and -not $ctxP.PreReset.Enabled -and -not $ctxP.PreProxy.Enabled) 'Step 2 unchecking the premise disables its inputs'
+        $rP4 = & $ctxP.ValidateAndCollect $ctxP
+        Ok ($rP4.Valid -and -not $rP4.Options.Premise.Enabled) 'Step 2 unchecked premise yields a disabled premise'
+    } finally { $ctxP.Form.Close(); $ctxP.Form.Dispose() }
+    $ctxPB = New-ReportOptionsForm @($zFront, $zBack) $agg $stBack $outDirPreview $false
+    try {
+        Ok ($ctxPB.PreEnabled.Checked -and -not $ctxPB.PreProxy.Checked -and -not $ctxPB.PreShared.Enabled -and -not $ctxPB.PreGlobal.Checked) 'Step 2 premise state survives Back (rebuilt form keeps RDS Proxy / global DB choices)'
+    } finally { $ctxPB.Form.Dispose() }
+
+    Write-Host '== 5b2. Memory leak guide (-MemoryLeakGuide): options, initial state and dialog group 10'
+    $vLk0 = Test-InteractiveOptions @('sf-api') @('sf-api') 6 $false '' 200000 $false $false $false '' '' $minD $maxD
+    $vLk1 = Test-InteractiveOptions @('sf-api') @('sf-api') 6 $false '' 200000 $false $false $false '' '' $minD $maxD 'auto' 'auto' $null $true
+    Ok ($vLk0.Valid -and $vLk0.Options.MemoryLeakGuide -eq $false -and $vLk1.Valid -and $vLk1.Options.MemoryLeakGuide -eq $true) 'Test-InteractiveOptions: MemoryLeakGuide is off by default and on when requested'
+    $stLk0 = New-InteractiveInitialState @{} @() 0 200000 $false $false '' ''
+    $stLk1 = New-InteractiveInitialState @{ MemoryLeakGuide = $true } @() 0 200000 $false $false '' '' 'auto' 'auto' $false $true
+    Ok ($stLk0.MemoryLeakGuide -eq $false -and $stLk1.MemoryLeakGuide -eq $true) 'New-InteractiveInitialState: memory leak guide off by default, on with -MemoryLeakGuide'
+    $ctxL = New-ReportOptionsForm @($zFront, $zBack) $agg $stLk0 $outDirPreview $false
+    try {
+        $ctxL.Form.Opacity = 0; $ctxL.Form.ShowInTaskbar = $false; $ctxL.Form.TopMost = $false
+        $ctxL.Form.Show(); [System.Windows.Forms.Application]::DoEvents()
+        $gLeak = $ctxL.RbLeakYes.Parent.Parent.Parent
+        Ok ($gLeak -is [System.Windows.Forms.GroupBox] -and $gLeak.Text.StartsWith('10. ') -and $gLeak.Text.Contains('-MemoryLeakGuide')) 'Step 2 group 10 is the memory leak guide (-MemoryLeakGuide)'
+        Ok ($ctxL.RbLeakNo.Checked -and -not $ctxL.RbLeakYes.Checked -and $ctxL.RbLeakNo.Text.Contains($DEFAULT_LBL) -and -not $ctxL.RbLeakYes.Text.Contains($DEFAULT_LBL)) 'Step 2 memory leak guide defaults to Do Not Add with default label'
+        $lLeak = @($gLeak.Controls[0].Controls | Where-Object { $_ -is [System.Windows.Forms.Label] })[0]
+        Ok ((Test-CtrlInForm $ctxL.Form $ctxL.BtnRun) -and $null -ne $lLeak -and $lLeak.Right -le $gLeak.ClientSize.Width) 'Step 2 (memory leak guide) footer buttons inside the client area and the group 10 text fits the group'
+        $rL0 = & $ctxL.ValidateAndCollect $ctxL
+        Ok ($rL0.Valid -and $rL0.Options.MemoryLeakGuide -eq $false) 'Step 2 untouched group 10 yields MemoryLeakGuide = false'
+        $ctxL.RbLeakYes.Checked = $true
+        $rL1 = & $ctxL.ValidateAndCollect $ctxL
+        Ok ($rL1.Valid -and $rL1.Options.MemoryLeakGuide -eq $true) 'Step 2 choosing Add yields MemoryLeakGuide = true'
+        $stLkBack = & $ctxL.CaptureState $ctxL
+        Ok ($stLkBack.MemoryLeakGuide -eq $true) 'Step 2 captured state keeps the memory leak guide choice'
+    } finally { $ctxL.Form.Close(); $ctxL.Form.Dispose() }
+    $ctxLB = New-ReportOptionsForm @($zFront, $zBack) $agg $stLkBack $outDirPreview $false
+    try {
+        Ok ($ctxLB.RbLeakYes.Checked -and -not $ctxLB.RbLeakNo.Checked) 'Step 2 memory leak guide choice survives Back (rebuilt form)'
+    } finally { $ctxLB.Form.Dispose() }
 
     Write-Host '== 5c. ChartTimeUnit normalization and X-Scale calculation (auto/1h/3h/6h/12h)'
     Ok ((Normalize-ChartTimeUnit '') -eq 'auto' -and (Normalize-ChartTimeUnit $AUTO_LBL) -eq 'auto' -and (Normalize-ChartTimeUnit '1') -eq '1h' -and (Normalize-ChartTimeUnit ('3' + $HOUR_LBL + $UNIT_LBL)) -eq '3h' -and (Normalize-ChartTimeUnit $FW6_HOUR) -eq '6h' -and (Normalize-ChartTimeUnit '12H') -eq '12h' -and (Normalize-ChartTimeUnit '2h') -eq '') 'Normalize-ChartTimeUnit handles canonical, numeric, Japanese, full-width, and invalid values'

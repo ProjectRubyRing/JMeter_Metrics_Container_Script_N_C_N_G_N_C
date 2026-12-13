@@ -1592,6 +1592,362 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("task-b", reports[0].name)
 
 
+    # ---- 3.10.0: 構成の前提 (評価項目・概要の記載に使う ECS・JVM・ALB・DB の構成) ----
+    def _premise_task(self, name, comp, svc, files, *args, task=None):
+        """Write {file name: (header, rows)} as one task of the given container / ECS service and return (sheets, digest)."""
+        root = self.out.parent / name
+        perf = root / f"{comp}/logs/{svc}/mid/{task or 'task-' + name}/perf"
+        perf.mkdir(parents=True)
+        for file_name, (header, rows) in files.items():
+            write_csv(perf / file_name, header, rows)
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", *args)
+        book = next(out.rglob("perf_report_*.xlsx"))
+        with ZipFile(book) as zf:
+            digest = json.loads(ET.fromstring(zf.read("customXml/item1.xml")).text)
+        return read_sheets(book), digest
+
+    @staticmethod
+    def _premise_rows(summary):
+        """Rows of the summary section 構成の前提とメトリクスの照合: {item: (premise, metric, used)}."""
+        head = next(ref for ref, text in summary.items() if text.startswith("■ 構成の前提とメトリクスの照合"))
+        row = int(head[1:]) + 3  # title, note, header
+        rows = {}
+        while summary.get(f"A{row}", "") not in ("", ) and not summary[f"A{row}"].startswith("■"):
+            rows[summary[f"A{row}"]] = (summary.get(f"B{row}", ""), summary.get(f"C{row}", ""), summary.get(f"H{row}", ""))
+            row += 1
+        return rows
+
+    @staticmethod
+    def _premise_minimal_files(t0=1792800000, heap_used_mb=1500, committed_mb=5460, heap_max_mb=None, extra_ds=None):
+        mb = 1048576
+        secs = list(range(0, 660, 10))
+        jvm_h = "epoch,cli_ok,heap_used,heap_committed,live_threads" + (",heap_max" if heap_max_mb else "")
+        files = {
+            "cpu_sched.csv": ("epoch,jboss_cpu_cores", [(t0 + s, 2.4 if s % 30 == 0 else 2.0) for s in secs]),
+            "cli_jvm.csv": (jvm_h, [(t0 + s, 1, heap_used_mb * mb, committed_mb * mb, 180) + ((heap_max_mb * mb,) if heap_max_mb else ()) for s in secs]),
+            "cli_datasource.csv": ("epoch,ds_name,ds_type,InUseCount,max_pool_size,WaitCount,idle_timeout_minutes,background_validation,validate_on_match",
+                                   [(t0 + s, ds, "normal", 5 + (s % 3), 30, 0, 30, "false", "true") for s in secs for ds in ("AppDS", "InfraDS")]),
+            "cli_undertow.csv": ("epoch,server,listener_type,listener,request-count", [(t0 + s, "default-server", "http", "default", s * 100) for s in secs]),
+        }
+        return files
+
+    def test_3100_premise_fills_values_missing_from_metrics(self):
+        """3.10.0: an intra-api back task without ECS metadata and max heap is evaluated with the premise
+        (task 8 vCPU / 20,480 MiB, container 3.711 vCPU = 3,800 units / 8,192 MiB, -Xms5460m -Xmx5460m, the front container
+        as the other container), and the summary shows which values came from the premise."""
+        sheets, digest = self._premise_task("premise-fill", "back", "intra-api", self._premise_minimal_files())
+        summary = sheets["サマリー"]
+        text = "\n".join(summary.values())
+        rows = self._premise_rows(summary)
+        for item in ("タスクの cpu", "タスクの memory", "このコンテナ (バック) の cpu", "このコンテナ (バック) の memory",
+                     "ほかのコンテナ", "最大ヒープ (-Xmx)", "初期ヒープ (-Xms)", "ヒープの指定方法", "負荷分散", "DB の接続先", "DB"):
+            self.assertEqual("構成の前提", rows[item][2], item)
+        self.assertEqual("8 vCPU (8,192 ユニット)", rows["タスクの cpu"][0])
+        self.assertEqual("3.711 vCPU (3,800 ユニット)", rows["このコンテナ (バック) の cpu"][0])
+        self.assertEqual("ヒープの確保量 (committed) の最小 5,460 MB (推定)", rows["初期ヒープ (-Xms)"][1])
+        self.assertEqual("データソース: AppDS・InfraDS (cli_datasource.csv)", rows["DB の接続先"][1])
+        cpu, heap = digest["ana"]["Cpu"], digest["ana"]["Heap"]
+        self.assertAlmostEqual(3800 / 1024, digest["metrics"]["share"])
+        self.assertTrue(cpu["SharePre"])
+        self.assertEqual(8, cpu["TaskCpu"])
+        self.assertEqual(3800, cpu["OthersUnits"])
+        self.assertEqual(5460, digest["metrics"]["xmx"])
+        self.assertEqual(5460, heap["Xms"])
+        self.assertEqual(8192, heap["MemLim"])
+        self.assertIs(False, heap["XmxErg"])
+        self.assertEqual("premise", heap["XmxSrc"])
+        self.assertEqual("", digest["eval"]["prediff"])
+        self.assertIn("このコンテナの cpu (取り分)", digest["eval"]["preused"])
+        self.assertTrue(digest["premise"]["Enabled"])
+        # CPU: 95% value 2.40 cores / 3.71 vCPU = 65% -> 適正; the task size uses the front container (3,800 units) as the other container
+        self.assertEqual("適正", digest["eval"]["cpuv"])
+        self.assertIn("取り分 = コンテナ定義の cpu 3,800 ユニット (構成の前提の 3.711 vCPU。", text)
+        self.assertIn("ほかのコンテナ (構成の前提: フロント 3.711 vCPU / 8,192 MiB) の cpu 3,800 ユニットと合わせて 7.42 vCPU", text)
+        self.assertIn("最大ヒープ 5,460 MB (構成の前提の -Xmx5460m。メトリクスに最大ヒープがありません)", text)
+        self.assertIn("コンテナのメモリ 8,192 MiB (コンテナ定義の memory (構成の前提。", text)
+        # overview row and the RDS Proxy / Aurora wording in the DB pool analysis
+        self.assertIn("・ECS: intra-api（イントラAPI） サービスのバックコンテナ。タスク 8 vCPU (8,192 ユニット) / 20,480 MiB (20 GiB)", text)
+        self.assertIn("・DB: RDS Proxy (アプリ DB・インフラ DB とも同じエンドポイント) → Aurora Serverless v2 (MySQL 8.4.7 互換)", text)
+        self.assertIn("接続先は RDS Proxy のエンドポイント (アプリ DB・インフラ DB 共通) → Aurora Serverless v2 (MySQL 8.4.7 互換) のライター (AZ3) です (構成の前提)。", text)
+        self.assertIn("IdleClientTimeout (既定 1,800 秒 = 30 分)", text)
+        self.assertNotIn("途中のプロキシ", text)
+        # the jstat sheet is absent, but the CPU sheet draws the share line from the premise
+        self.assertIn("取り分 (vCPU)", "\n".join(sheets["③CPUスケジューリング"].values()))
+
+    def test_3100_metrics_take_priority_over_premise(self):
+        """3.10.0: the bundled sample (intra-web front, task 1 vCPU / 4,096 MiB, container 512 units / 2,048 MiB, max heap 512 MB)
+        keeps its metric values; every value that differs from the premise is marked and listed in the overview."""
+        root = self.out.parent / "premise-metrics"
+        shutil.copytree(Path(__file__).resolve().parents[1] / "fixtures" / "perf_sample", root / "perf")
+        out = root / "out"
+        run_report("-InputPath", root / "perf", "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide")
+        book = next(out.rglob("perf_report_*.xlsx"))
+        summary = read_sheets(book)["サマリー"]
+        with ZipFile(book) as zf:
+            digest = json.loads(ET.fromstring(zf.read("customXml/item1.xml")).text)
+        rows = self._premise_rows(summary)
+        diff = "メトリクス（前提と異なる）"
+        for item in ("タスクの cpu", "タスクの memory", "このコンテナ (フロント) の cpu", "このコンテナ (フロント) の memory", "最大ヒープ (-Xmx)", "初期ヒープ (-Xms)"):
+            self.assertEqual(diff, rows[item][2], item)
+        self.assertEqual("1 vCPU (cpu_env.csv)", rows["タスクの cpu"][1])
+        self.assertEqual("メトリクス", rows["ほかのコンテナ"][2])
+        self.assertAlmostEqual(0.5, digest["metrics"]["share"])
+        self.assertEqual(512, digest["metrics"]["xmx"])
+        self.assertFalse(digest["ana"]["Cpu"]["SharePre"])
+        self.assertIn("タスクの cpu (前提 4 / メトリクス 1 vCPU)", digest["eval"]["prediff"])
+        self.assertEqual("", digest["eval"]["preused"])
+        text = "\n".join(summary.values())
+        self.assertIn("・前提と違う値: タスクの cpu (前提 4 / メトリクス 1 vCPU)", text)
+        self.assertIn("構成の前提 (タスク 4 vCPU・このコンテナ 0.996 vCPU) とタスク定義の値が違うため、タスク定義 (メトリクス) の値で評価しています", text)
+
+    def test_3100_no_premise_keeps_metric_only_behaviour(self):
+        """3.10.0: -NoPremise leaves out the premise section and evaluates only with the metrics (share unknown)."""
+        sheets, digest = self._premise_task("premise-off", "back", "intra-api", self._premise_minimal_files(), "-NoPremise")
+        text = "\n".join(sheets["サマリー"].values())
+        self.assertNotIn("構成の前提とメトリクスの照合", text)
+        self.assertNotIn("構成の前提", text)
+        self.assertNotIn("share", digest["metrics"])
+        self.assertEqual("取り分が不明 (実測から算出)", digest["eval"]["cpuv"])
+        self.assertIn("途中のプロキシ", text)
+        self.assertFalse(digest["premise"]["Enabled"])
+
+    def test_3100_any_ecs_conflict_disables_ecs_premise(self):
+        """3.10.0: when one ECS value in the metrics differs from the premise (here the container memory 4,096 MiB vs 8,192 MiB),
+        the task does not follow the premise, so no ECS premise value is used (not even the task cpu that the metrics lack);
+        the heap premise is checked on its own and still fills the missing max heap."""
+        files = self._premise_minimal_files()
+        files["perf_meta.csv"] = ("category,key,value", [("ecs", "container.Limits.Memory", "4096"), ("perf", "utc_offset", "+0900")])
+        sheets, digest = self._premise_task("premise-conflict", "back", "intra-api", files)
+        rows = self._premise_rows(sheets["サマリー"])
+        self.assertEqual("メトリクス（前提と異なる）", rows["このコンテナ (バック) の memory"][2])
+        self.assertEqual("4,096 MiB (perf_meta.csv)", rows["このコンテナ (バック) の memory"][1])
+        for item in ("タスクの cpu", "タスクの memory", "このコンテナ (バック) の cpu", "ほかのコンテナ"):
+            self.assertEqual("－", rows[item][2], item)
+        self.assertNotIn("share", digest["metrics"])
+        self.assertEqual("取り分が不明 (実測から算出)", digest["eval"]["cpuv"])
+        self.assertNotIn("タスクの cpu", digest["eval"]["preused"])
+        self.assertEqual(4096, digest["ana"]["Heap"]["MemLim"])
+        self.assertEqual(5460, digest["metrics"]["xmx"])
+        self.assertIn("このコンテナ (バック) の memory (前提 8,192 MiB)", digest["eval"]["prediff"])
+
+    def test_3100_premise_heap_checked_against_observed_heap(self):
+        """3.10.0: a premise -Xmx that the observed heap exceeds is not used; a committed heap below the premise -Xms
+        means the JVM did not start with that -Xms (JVM never commits less than -Xms), so the estimate is used."""
+        sheets, digest = self._premise_task("premise-xmx", "back", "intra-api", self._premise_minimal_files(heap_used_mb=6000, committed_mb=6200))
+        rows = self._premise_rows(sheets["サマリー"])
+        self.assertEqual("メトリクス（前提と異なる）", rows["最大ヒープ (-Xmx)"][2])
+        self.assertIn("実測のヒープ (使用量・確保量の最大 6,200 MB) が前提の -Xmx を上回るため", rows["最大ヒープ (-Xmx)"][1])
+        self.assertNotIn("xmx", digest["metrics"])
+        sheets, digest = self._premise_task("premise-xms", "back", "intra-api", self._premise_minimal_files(heap_used_mb=800, committed_mb=1024, heap_max_mb=5460))
+        rows = self._premise_rows(sheets["サマリー"])
+        self.assertEqual("メトリクス", rows["最大ヒープ (-Xmx)"][2])
+        self.assertEqual("メトリクス（前提と異なる）", rows["初期ヒープ (-Xms)"][2])
+        self.assertEqual(1024, digest["ana"]["Heap"]["Xms"])
+        self.assertIs(False, digest["ana"]["Heap"]["XmxErg"])
+
+    def test_3100_premise_cross_check_in_comparison_and_rebuild(self):
+        """3.10.0: the comparison summary checks ALB round robin / AZ balancing, the total of all pools behind the
+        RDS Proxy, the Aurora side and the tasks that differ from the premise; a rebuild uses the premise stored in the books."""
+        root = self.out.parent / "premise-cmp"
+        mb = 1048576
+        t0 = 1792800000
+        secs = list(range(0, 660, 10))
+        def task(comp, svc, tid, rps, az, wait=0, heap_max=None):
+            perf = root / "in" / comp / "logs" / svc / "mid" / tid / "perf"
+            perf.mkdir(parents=True)
+            write_csv(perf / "cpu_sched.csv", "epoch,jboss_cpu_cores", [(t0 + s, 1.0) for s in secs])
+            h = "epoch,cli_ok,heap_used,heap_committed" + (",heap_max" if heap_max else "")
+            committed = heap_max or 5460
+            write_csv(perf / "cli_jvm.csv", h, [(t0 + s, 1, min(1500, committed // 2) * mb, committed * mb) + ((heap_max * mb,) if heap_max else ()) for s in secs])
+            write_csv(perf / "cli_datasource.csv", "epoch,ds_name,ds_type,InUseCount,max_pool_size,WaitCount",
+                      [(t0 + s, ds, "normal", 8, 20, i * wait) for i, s in enumerate(secs) for ds in ("AppDS", "InfraDS")])
+            write_csv(perf / "cli_undertow.csv", "epoch,server,listener_type,listener,request-count", [(t0 + s, "default-server", "http", "default", s * rps) for s in secs])
+            write_csv(perf / "perf_meta.csv", "category,key,value", [("ecs", "AvailabilityZone", az), ("perf", "utc_offset", "+0900")])
+        task("back", "intra-api", "aaaa1111", 100, "ap-northeast-1a")
+        task("back", "intra-api", "bbbb2222", 100, "ap-northeast-1c")
+        task("back", "intra-api", "cccc3333", 160, "ap-northeast-1a", wait=3)
+        task("front", "intra-web", "dddd4444", 50, "ap-northeast-1d", heap_max=1024)
+        out = root / "out"
+        run_report("-InputPath", root / "in", "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide")
+        summary_path = next(out.glob("01_全体サマリーレポート/perf_summary_*.xlsx"))
+        def cross(path):
+            s = read_sheets(path)["サマリー"]
+            head = next(ref for ref, text in s.items() if text.startswith("■ 構成の前提に基づく横断確認（ALB・RDS Proxy・Aurora）"))
+            r = int(head[1:]) + 3
+            rows = {}
+            while s.get(f"A{r}", ""):
+                rows[s[f"A{r}"]] = (s.get(f"B{r}", ""), s.get(f"C{r}", ""), s.get(f"D{r}", ""), s.get(f"G{r}", ""))
+                r += 1
+            return s, rows
+        s, rows = cross(summary_path)
+        self.assertEqual(["負荷分散（ALB・AZ）", "RDS Proxy（接続の合計）", "Aurora（DB 側の確認）", "構成の前提との差"], list(rows))
+        self.assertIn("リクエスト 毎秒 中央値 100.0 (最小 100.0・最大 160.0、CV 29%)、AZ: ap-northeast-1a 2・ap-northeast-1c 1", rows["負荷分散（ALB・AZ）"][0])
+        self.assertTrue(rows["負荷分散（ALB・AZ）"][1].startswith("▲ 注意"))
+        self.assertIn("cccc3333 (中央値の 1.60 倍)", rows["負荷分散（ALB・AZ）"][2])
+        self.assertIn("プールの上限の合計 160 本 (AppDS 80・InfraDS 80)", rows["RDS Proxy（接続の合計）"][0])
+        self.assertIn("バック intra-api cccc3333", rows["RDS Proxy（接続の合計）"][2])
+        self.assertIn("MaxDatabaseConnectionsAllowed", rows["RDS Proxy（接続の合計）"][3])
+        self.assertIn("ライター (AZ3) の ACUUtilization", rows["Aurora（DB 側の確認）"][3])
+        self.assertIn("メトリクスと前提が違うタスク 1 / 4", rows["構成の前提との差"][0])
+        self.assertIn("フロント intra-web dddd4444: 最大ヒープ (-Xmx) (前提 -Xmx4096m)", rows["構成の前提との差"][2])
+        self.assertIn("構成の前提 (ALB・RDS Proxy・Aurora) に基づく確認では、", "\n".join(s.values()))
+        run_report("-SummaryFrom", out, "-SummaryAll")
+        rebuilt = next(p for p in summary_path.parent.glob("perf_summary_*.xlsx") if p != summary_path)
+        _, rows2 = cross(rebuilt)
+        self.assertEqual(rows, rows2)
+        # -NoPremise on the rebuild leaves the section out
+        run_report("-SummaryFrom", out, "-SummaryAll", "-NoPremise")
+        third = [p for p in summary_path.parent.glob("perf_summary_*.xlsx") if p not in (summary_path, rebuilt)]
+        self.assertEqual(1, len(third))
+        self.assertNotIn("構成の前提に基づく横断確認", "\n".join(read_sheets(third[0])["サマリー"].values()))
+
+
+    # ---- 3.11.0: メモリリーク調査 (-MemoryLeakGuide) ----
+    @staticmethod
+    def _leak_files(t0=1792800000, leak=True):
+        """JFR GCs with one Old collection: the heap after GC rises from 300 MB to 900 MB (max heap 2,048 MB) when leak,
+        else it stays at 300 MB; the open files rise from 200 to 500 when leak. perf_meta.csv has the ECS values."""
+        mb = 1048576
+        n = 30
+        gcs = []
+        for i in range(n):
+            after = 300 + (600 * i // (n - 1) if leak else 0)
+            gcs.append(((t0 + 20 * i) * 1000, i + 1, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, after + 200, after, 2048))
+        gcs.insert(10, ((t0 + 185) * 1000, 99, "G1Old", "G1 Evacuation Pause", 4.0, 3.9, 40.0, gcs[9][8] + 150, gcs[9][8], 2048))
+        secs = range(0, 600, 20)
+        return {
+            "jfr_gc.csv": ("epoch_ms,gc_id,name,cause,sum_of_pauses_ms,longest_pause_ms,duration_ms,heap_before_mb,heap_after_mb,heap_committed_mb", gcs),
+            "cli_jvm.csv": ("epoch,cli_ok,heap_used,heap_committed,heap_max,live_threads,loaded_classes",
+                            [(t0 + s, 1, 600 * mb, 2048 * mb, 2048 * mb, 120, 15000) for s in secs]),
+            "os_jboss_proc.csv": ("epoch,pid,threads,fd_count,fd_limit,vm_rss_kb",
+                                  [(t0 + s, 750, 130, 200 + (s // 2 if leak else 0), 65536, 2500 * 1024) for s in secs]),
+            "perf_meta.csv": ("category,key,value", [
+                ("perf", "utc_offset", "+0900"), ("perf", "output_dir", "/mnt/logs/front/logs/intra-web/mid/leak-task/perf"),
+                ("perf", "jfr_mode", "startup"), ("ecs", "Cluster", "arn:aws:ecs:ap-northeast-1:123456789012:cluster/perf-cluster"),
+                ("ecs", "TaskARN", "arn:aws:ecs:ap-northeast-1:123456789012:task/perf-cluster/abcdef0123456789"),
+                ("ecs", "container.Name", "intra-web-front"),
+                ("jvm", "jcmd_command", "/usr/lib/jvm/java-21-openjdk/bin/jcmd")]),
+        }
+
+    @staticmethod
+    def _sec_rows(sheet, title, cols):
+        """Rows of a section (title prefix) of a sections sheet: {column A: (cols...)}, from the header row to the next section."""
+        head = next(ref for ref, text in sheet.items() if ref.startswith("A") and text.startswith("■ " + title))
+        r = int(head[1:]) + 1
+        while sheet.get(f"A{r}", "") not in ("観点", "優先度", "項目", "No.", "行", "手順"):
+            r += 1
+        r += 1
+        rows = []
+        while not sheet.get(f"A{r}", "").startswith("■") and (f"A{r}" in sheet or f"B{r}" in sheet):
+            rows.append(tuple([sheet.get(f"A{r}", "")] + [sheet.get(f"{c}{r}", "") for c in cols]))
+            r += 1
+        return rows
+
+    def test_3110_memory_leak_guide_summary_sheet_and_samples(self):
+        """3.11.0: -MemoryLeakGuide adds the leak indicators (here the heap after GC rises: リークの疑いあり, and the open
+        files: 要確認) and the metrics needed to find the program to the summary, a next action, and the メモリリーク調査
+        sheet with the commands for this task and both samples (method 1 = additions to perf-metrics.sh, method 2 =
+        the standalone perf-leak.sh), one code line per cell in column B in a monospace style."""
+        root = self.out.parent / "leak3110"
+        perf = root / "front/logs/intra-web/mid/leak-task/perf"
+        perf.mkdir(parents=True)
+        for file_name, (header, rows) in self._leak_files().items():
+            write_csv(perf / file_name, header, rows)
+        out = root / "out"
+        stdout = run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-MemoryLeakGuide")
+        self.assertNotIn("説明の無い項目", stdout)
+        self.assertIn("メモリリーク調査: サマリーに", stdout)
+        book = next(out.rglob("perf_report_*.xlsx"))
+        sheets = read_sheets(book)
+        summary = sheets["サマリー"]
+        signs = {r[0]: r for r in self._sec_rows(summary, "メモリリークの兆候（このブックのデータ）", ("B", "C", "E"))}
+        self.assertEqual("リークの疑いあり", signs["総合"][2])
+        self.assertEqual("増加（リークの疑い）", signs["ヒープ（GC の後に残る量）"][2])
+        self.assertIn("②GC（JFR）の GC 直後のヒープ", signs["ヒープ（GC の後に残る量）"][1])
+        self.assertEqual("増加（要確認）", signs["ファイル記述子"][2])
+        self.assertEqual("増えていない", signs["スレッド数"][2])
+        self.assertIn("ほかに ファイル記述子 も増加", signs["総合"][3])
+        self.assertIn("期間が 10 分と短いため", signs["総合"][3])
+        need = self._sec_rows(summary, "原因のプログラムを特定するために必要なメトリクス", ("B", "C", "G"))
+        self.assertEqual(("高", "クラス別ヒストグラムの時系列（GC.class_histogram）"), need[0][:2])
+        self.assertEqual(["高", "高", "高", "高"], [r[0] for r in need[:4]])
+        self.assertIn("ファイル記述子の一覧の時系列（/proc/<PID>/fd）", [r[1] for r in need[:4]])
+        self.assertIn("JFR を記録しています", next(r[3] for r in need if r[1].startswith("JFR の OldObjectSample")))
+        text = "\n".join(summary.values())
+        self.assertIn("メモリリークの原因を特定する: 「メモリリーク調査」シートの方法 1 (PERF_COLLECTORS に leak) か方法 2 (perf-leak.sh)", text)
+        self.assertIn("原因のプログラムの特定のしかたは「メモリリーク調査」シートにあります。", text)
+        # the sheet: commands with this task's values, both methods and the full scripts
+        names = list(sheets)
+        self.assertEqual(names.index("グラフ") + 1, names.index("メモリリーク調査"))
+        leak = sheets["メモリリーク調査"]
+        values = {r[0]: r[1] for r in self._sec_rows(leak, "このタスクの値", ("B",))}
+        self.assertEqual("perf-cluster", values["<クラスター>"])
+        self.assertEqual("abcdef0123456789", values["<タスク ID>"])
+        self.assertEqual("/mnt/logs/front/logs/intra-web/mid/leak-task", values["<ログ>"])
+        manual = [r[1] for r in self._sec_rows(leak, "1-2. ", ("B",))]
+        self.assertEqual('aws ecs execute-command --cluster perf-cluster --task abcdef0123456789 --container intra-web-front --interactive --command "/bin/sh"', manual[0])
+        self.assertEqual("JCMD=/usr/lib/jvm/java-21-openjdk/bin/jcmd", manual[1])
+        self.assertIn('"$JCMD" "$PID" GC.heap_dump -gz=1 "$OUT/heap_$(date +%Y%m%d_%H%M%S).hprof.gz"', manual)
+        self.assertIn('"$JCMD" "$PID" JFR.dump name=perf-metrics path-to-gc-roots=true filename="$OUT/leak_$(date +%s).jfr"', manual)
+        auto = [r[1] for r in self._sec_rows(leak, "1-1. ", ("B",))]
+        self.assertIn('{ "name": "PERF_COLLECTORS", "value": "cli jstat jcmd top ps proc leak" },', auto)
+        self.assertIn('{ "name": "PERF_LEAK_ENABLED", "value": "true" },', auto)
+        method1 = [r[1] for r in self._sec_rows(leak, "2-3. ", ("B",))]
+        self.assertTrue(method1[0].startswith("# ===== (1)"))
+        self.assertIn("pm_run_leak() {", method1)
+        self.assertIn('PM_COLLECTOR_NAMES="cli jstat jcmd top ps proc leak"', method1)
+        script = [r[1] for r in self._sec_rows(leak, "3-3. ", ("B",))]
+        self.assertEqual("#!/bin/sh", script[0])
+        self.assertEqual('leak_main "$@"', script[-1])
+        self.assertIn("leak_jfr_dump() {  # pid [maxage]", script)
+        self.assertTrue(all(isinstance(r, str) for r in script))
+        sh = shutil.which("sh")
+        if sh:
+            src = root / "perf-leak.sh"
+            src.write_bytes(("\n".join(script) + "\n").encode("utf-8"))
+            self.assertEqual(0, subprocess.run([sh, "-n", str(src)]).returncode)
+        compare = {r[0]: r for r in self._sec_rows(leak, "4. 2 つの方法の比較", ("B", "C"))}
+        self.assertIn("リークの疑いがある", compare["おすすめ"][1])
+        with ZipFile(book) as zf:
+            styles = zf.read("xl/styles.xml").decode("utf-8")
+        self.assertIn('<name val="ＭＳ ゴシック"/>', styles)
+        self.assertIn('<cellXfs count="34">', styles)
+        guide = next(out.rglob("*item_guide*.xlsx"))
+        guide_txt = "\n".join(v for sh2 in read_sheets(guide).values() for v in sh2.values())
+        self.assertIn("メモリリーク調査", guide_txt)
+        self.assertIn("クラス別ヒストグラム", guide_txt)
+
+    def test_3110_without_memory_leak_guide_nothing_is_added(self):
+        """3.11.0: without -MemoryLeakGuide (the default) the summary, the sheets and the item guide's glossary are as before."""
+        root = self.out.parent / "leak3110off"
+        perf = root / "front/logs/intra-web/mid/leak-task/perf"
+        perf.mkdir(parents=True)
+        for file_name, (header, rows) in self._leak_files(leak=False).items():
+            write_csv(perf / file_name, header, rows)
+        out = root / "out"
+        stdout = run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime")
+        self.assertNotIn("メモリリーク調査:", stdout)
+        sheets = read_sheets(next(out.rglob("perf_report_*.xlsx")))
+        self.assertNotIn("メモリリーク調査", sheets)
+        text = "\n".join(sheets["サマリー"].values())
+        self.assertNotIn("メモリリークの兆候", text)
+        self.assertNotIn("原因のプログラムを特定するために必要なメトリクス", text)
+        self.assertNotIn("メモリリーク調査", "\n".join(sheets["凡例"].values()))
+        guide_txt = "\n".join(v for sh in read_sheets(next(out.rglob("*item_guide*.xlsx"))).values() for v in sh.values())
+        self.assertNotIn("クラス別ヒストグラム", guide_txt)
+        # the same data with -MemoryLeakGuide: no growth -> 兆候なし, the histogram is still the first to collect
+        out2 = root / "out2"
+        run_report("-InputPath", root, "-OutputPath", out2, "-UseRecordedTime", "-NoItemGuide", "-MemoryLeakGuide")
+        summary = read_sheets(next(out2.rglob("perf_report_*.xlsx")))["サマリー"]
+        signs = {r[0]: r for r in self._sec_rows(summary, "メモリリークの兆候（このブックのデータ）", ("B", "C", "E"))}
+        self.assertEqual("兆候なし", signs["総合"][2])
+        self.assertEqual("増えていない", signs["ヒープ（GC の後に残る量）"][2])
+        need = self._sec_rows(summary, "原因のプログラムを特定するために必要なメトリクス", ("B",))
+        self.assertEqual(("中", "クラス別ヒストグラムの時系列（GC.class_histogram）"), need[0][:2])
+        self.assertNotIn("メモリリークの原因を特定する", "\n".join(summary.values()))
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         SHELL = sys.argv.pop(1)
