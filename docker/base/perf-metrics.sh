@@ -264,6 +264,7 @@ pm_mask_args() {
     printf '%s' "${_pm_out}"
 }
 
+PM_RAND_SEQ=0
 pm_rand8() {
     _pm_r=""
     if [ -r /dev/urandom ]; then
@@ -273,8 +274,9 @@ pm_rand8() {
         _pm_r="$(LC_ALL=C tr -dc 'a-z0-9' < /proc/sys/kernel/random/uuid 2>/dev/null | head -c 8 || true)"
     fi
     if [ "${#_pm_r}" -lt 8 ]; then
-        _pm_r="$(awk -v s="$$" -v t="$(date +%s 2>/dev/null || echo 1)" 'BEGIN {
-            srand(s * 1103515245 + t); c = "abcdefghijklmnopqrstuvwxyz0123456789"; o = ""
+        PM_RAND_SEQ=$((PM_RAND_SEQ + 1))
+        _pm_r="$(awk -v s="$$" -v t="$(date +%s 2>/dev/null || echo 1)" -v q="${PM_RAND_SEQ}" 'BEGIN {
+            srand(((t % 100000) * 10000 + (s % 1000) * 10 + (q % 10)) % 2147483647); c = "abcdefghijklmnopqrstuvwxyz0123456789"; o = ""
             for (i = 0; i < 8; i++) o = o substr(c, int(rand() * 36) + 1, 1)
             print o
         }')"
@@ -322,9 +324,25 @@ pm_is_uint() {
     return 0
 }
 
-# 正の整数でなければ既定値に戻す
+# 正の整数でなければ既定値に戻す (先頭の 0 を除き POSIX 算術の 8 進数解釈を防ぐ)
 pm_uint_or() {  # value default
-    if pm_is_uint "$1" && [ "$1" -gt 0 ]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+    if pm_is_uint "$1"; then
+        _pm_u="$1"
+        while [ "${#_pm_u}" -gt 1 ] && [ "${_pm_u#0}" != "${_pm_u}" ]; do _pm_u="${_pm_u#0}"; done
+        if [ "${_pm_u}" -gt 0 ]; then printf '%s' "${_pm_u}"; return 0; fi
+    fi
+    printf '%s' "$2"
+}
+
+# 0 以上の整数でなければ既定値に戻す (先頭の 0 を除く)
+pm_u0_or() {  # value default
+    if pm_is_uint "$1"; then
+        _pm_u="$1"
+        while [ "${#_pm_u}" -gt 1 ] && [ "${_pm_u#0}" != "${_pm_u}" ]; do _pm_u="${_pm_u#0}"; done
+        printf '%s' "${_pm_u}"
+        return 0
+    fi
+    printf '%s' "$2"
 }
 
 # ディレクトリへ実際に書き込めるか (EROFS / EACCES の両方を実書き込みで判定)
@@ -355,8 +373,9 @@ pm_ms() {
 
 # 次の「間隔の倍数の時刻」まで待つ (各収集の時刻をそろえる)
 pm_sleep_tick() {  # interval
+    _pm_iv="$(pm_uint_or "$1" 10)"
     _pm_s="$(date +%s)"
-    sleep $(( $1 - _pm_s % $1 ))
+    sleep $(( _pm_iv - _pm_s % _pm_iv ))
 }
 
 # CSV ファイルが無い (または空) なら見出し行を書く
@@ -483,12 +502,20 @@ pm_tool_exec() {  # args...
         _pm_mark="-Dperf.metrics.collector=${PM_TOOL_NAME:-tool}"
         if [ -n "${PM_TOOL_BIN}" ]; then
             _pm_jo="-J${_pm_mark}"
-            for _pm_o in ${PERF_TOOL_JAVA_OPTS} ${PM_TOOL_SYSPROPS:-}; do _pm_jo="${_pm_jo} -J${_pm_o}"; done
+            for _pm_o in ${PERF_TOOL_JAVA_OPTS}; do _pm_jo="${_pm_jo} -J${_pm_o}"; done
+            if [ -n "${PM_TOOL_SYSPROPS:-}" ]; then
+                # shellcheck disable=SC2086
+                exec "${PM_TOOL_BIN}" ${_pm_jo} "-J${PM_TOOL_SYSPROPS}" "$@"
+            fi
             # shellcheck disable=SC2086
             exec "${PM_TOOL_BIN}" ${_pm_jo} "$@"
         fi
+        if [ -n "${PM_TOOL_SYSPROPS:-}" ]; then
+            # shellcheck disable=SC2086
+            exec "${PM_TOOL_JAVA}" "${_pm_mark}" ${PERF_TOOL_JAVA_OPTS} "${PM_TOOL_SYSPROPS}" -m "jdk.jcmd/${PM_TOOL_MAIN}" "$@"
+        fi
         # shellcheck disable=SC2086
-        exec "${PM_TOOL_JAVA}" "${_pm_mark}" ${PERF_TOOL_JAVA_OPTS} ${PM_TOOL_SYSPROPS:-} -m "jdk.jcmd/${PM_TOOL_MAIN}" "$@"
+        exec "${PM_TOOL_JAVA}" "${_pm_mark}" ${PERF_TOOL_JAVA_OPTS} -m "jdk.jcmd/${PM_TOOL_MAIN}" "$@"
     )
 }
 
@@ -841,8 +868,14 @@ pm_start_body() {
         fi
     fi
     if [ -n "${PERF_PREPEND_JAVA_OPTS}" ] && [ "${PRESERVE_JAVA_OPTS:-}" = "true" ]; then
-        pm_say "WARN: PRESERVE_JAVA_OPTS=true のため standalone.sh は PREPEND_JAVA_OPTS を使いません。JFR は JVM の起動後に jcmd で始めます (NMT は無効)" >&2
-        [ "${PM_JFR_MODE}" = startup ] && PM_JFR_MODE=jcmd
+        if [ "${PM_JFR_MODE}" = startup ]; then
+            pm_say "WARN: PRESERVE_JAVA_OPTS=true のため standalone.sh は PREPEND_JAVA_OPTS を使いません。JFR は JVM 起動後に jcmd で開始します (NMT は無効)" >&2
+            PM_JFR_MODE=jcmd
+            PM_JFR_NOTE="PRESERVE_JAVA_OPTS=true のため JVM 起動後に jcmd で開始 (settings=${PERF_JFR_SETTINGS}, maxage=${PERF_JFR_MAXAGE}, maxsize=${PERF_JFR_MAXSIZE})"
+        else
+            pm_say "WARN: PRESERVE_JAVA_OPTS=true のため standalone.sh は PREPEND_JAVA_OPTS を使いません (NMT は無効)" >&2
+        fi
+        [ "${PERF_NMT}" != "off" ] && ! pm_jvm_opts_have NativeMemoryTracking && PM_NMT_NOTE="無効 (PRESERVE_JAVA_OPTS=true のため)"
         PERF_PREPEND_JAVA_OPTS=""
     fi
 
@@ -919,7 +952,7 @@ pm_start_body() {
     pm_banner_line " ① jboss-cli : ${PERF_CLI_INTERVAL} 秒間隔$(_pm_off cli)  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM"
     pm_banner_line " ② jstat     : ${PERF_JSTAT_INTERVAL} 秒間隔$(_pm_off jstat)  ヒープ・GC・GC 原因・セーフポイント   jcmd: ${PERF_JCMD_INTERVAL} 秒間隔$(_pm_off jcmd)  (${_pm_jc})"
     pm_banner_line "    JFR       : ${PM_JFR_NOTE}"
-    pm_banner_line " ③ top / ps  : ${PERF_TOP_INTERVAL} / ${PERF_PS_INTERVAL} 秒間隔$(_pm_off top)$(_pm_off ps)  (${_pm_ps_src})  JBoss のスレッド別 CPU・FD・TCP: ${PERF_PROC_INTERVAL} 秒間隔$(_pm_off proc)"
+    pm_banner_line " ③ top / ps  : top ${PERF_TOP_INTERVAL} 秒間隔$(_pm_off top) / ps ${PERF_PS_INTERVAL} 秒間隔$(_pm_off ps)  (${_pm_ps_src})  JBoss のスレッド別 CPU・FD・TCP: ${PERF_PROC_INTERVAL} 秒間隔$(_pm_off proc)"
     pm_banner_line " ④ CPU 数    : JVM 起動後に ActiveProcessorCount の要否を判定 (cpu_env.csv)。CPU の待ち・steal: ${PERF_PROC_INTERVAL} 秒間隔 (cpu_sched.csv)"
     [ -n "${PERF_SERVER_OPTS}" ] && pm_banner_line " 統計の有効化: ${PERF_SERVER_OPTS} を standalone.sh へ追加"
     [ -n "${PERF_PREPEND_JAVA_OPTS}" ] && pm_banner_line " JVM オプション: PREPEND_JAVA_OPTS へ追加 (JAVA_OPTS は変更しません): ${PERF_PREPEND_JAVA_OPTS}"
@@ -1322,6 +1355,7 @@ pm_cli_resolve() {
     if [ -r "/proc/${PM_JPID}/cmdline" ]; then
         _pm_oifs="${IFS}"; IFS='
 '
+        set -f
         for _pm_a in $(tr '\0' '\n' 2>/dev/null < "/proc/${PM_JPID}/cmdline"); do
             case "${_pm_a}" in
                 -Djboss.home.dir=*) [ -z "${JBOSS_HOME}" ] && JBOSS_HOME="${_pm_a#*=}" ;;
@@ -1332,13 +1366,14 @@ pm_cli_resolve() {
             [ "${_pm_prev}" = "-bmanagement" ] && _pm_addr="${_pm_a}"
             _pm_prev="${_pm_a}"
         done
+        set +f
         IFS="${_pm_oifs}"
     fi
     JBOSS_HOME="${JBOSS_HOME:-/opt/jboss-eap}"
     PM_CLI="${JBOSS_HOME}/bin/jboss-cli.sh"
     [ -f "${PM_CLI}" ] || return 1
     _pm_port="$(pm_uint_or "${_pm_port}" 9990)"
-    pm_is_uint "${_pm_off}" || _pm_off=0
+    _pm_off="$(pm_u0_or "${_pm_off}" 0)"
     case "${_pm_addr}" in ""|0.0.0.0|::|"[::]"|localhost) _pm_addr=127.0.0.1 ;; esac
     PM_CLI_CTRL="${PERF_CLI_CONTROLLER:-remote+http://${_pm_addr}:$(( _pm_port + _pm_off ))}"
     PM_CLI_JAVA="$(pm_java_of_jboss)" || PM_CLI_JAVA=""
@@ -1419,7 +1454,7 @@ pm_cli_enable_stats() {  # seq
             >> "${PM_W}/enable.cli"
         pm_log INFO "データソース ${_pm_dn} のプール統計を実行時に有効化します (設定ファイルは変えません)"
     done < "${PM_W}/cli.enable"
-    if pm_cli_exchange "$1" "${PM_W}/enable.cli"; then
+    if pm_cli_exchange "$1" "${PM_W}/enable.cli" && ! grep -q '^PERF_F en$' "${PM_W}/cli.out" 2>/dev/null; then
         [ -n "${PM_EN_META:-}" ] || pm_meta cli ds_stats_enabled_at_runtime "$(date '+%Y-%m-%d %H:%M:%S')"
         PM_EN_META=1
     else
@@ -1666,7 +1701,8 @@ function kb(s,    n, u) {
   n = n + 0; if (u == "M") n *= 1024; else if (u == "G") n *= 1048576; else if (u == "B") n = n / 1024
   return int(n)
 }
-function num(line, word,    re, s) { re = word "[ =]+[0-9]+[KMGBkb]*"; if (match(line, re)) { s = substr(line, RSTART, RLENGTH); sub(word "[ =]+", "", s); return kb(s) } return "" }
+function num(line, word,    re, s) { re = word "[ =]+[0-9]+(\\.[0-9]+)?[KMGkmgBb]*"; if (match(line, re)) { s = substr(line, RSTART, RLENGTH); sub(word "[ =]+", "", s); return kb(s) } return "" }
+function num_before(line, word,    re, s) { re = "[0-9]+(\\.[0-9]+)?[KMGkmgBb]+[ ]+" word "([^A-Za-z]|$)"; if (match(line, re)) { s = substr(line, RSTART, RLENGTH); sub(/[ ]+.*/, "", s); return kb(s) } return "" }
 function csvq(s) { if (s ~ /[",\r\n]/) { gsub(/"/, "\"\"", s); return "\"" s "\"" } return s }
 function hex(s,    i, n, c) { n = 0; s = toupper(s); sub(/^0X/, "", s); for (i = 1; i <= length(s); i++) { c = index("0123456789ABCDEF", substr(s, i, 1)); if (c == 0) return n; n = n * 16 + c - 1 } return n }
 # Thread.print で数えるのは Java スレッドだけ (GC・VM Thread などは Java の状態が無いため数えない)。
@@ -1689,9 +1725,13 @@ function endthread(    g, st, idle) {
 }
 BEGIN { SQ = sprintf("%c", 39); NG = 0; NC = 0; NN = 0 }
 # ---- GC.heap_info ----
-/garbage-first heap|Shenandoah Heap|ZHeap|^ *ZGC/ {
+/^ *(garbage-first heap|Shenandoah Heap|ZHeap|ZGC)/ && !TD {
   gc = ($0 ~ /garbage-first/) ? "G1" : ($0 ~ /Shenandoah/) ? "Shenandoah" : "Z"
   ht = num($0, "total"); hc = num($0, "committed"); hr = num($0, "reserved"); hu = num($0, "used")
+  if (gc == "Z") {
+    if (hc == "") hc = num($0, "capacity")
+    if (hr == "") hr = num($0, "max capacity")
+  }
   if (ht == "" && hc != "") ht = hc
   # JDK 21 の G1 はヒープ行に reserved の語が無く、予約した範囲を [開始, 終了) のアドレスで書く
   #   例: garbage-first heap   total 449536K, used 225966K [0x00000000e0000000, 0x0000000100000000)
@@ -1700,6 +1740,13 @@ BEGIN { SQ = sprintf("%c", 39); NG = 0; NC = 0; NN = 0 }
     if (hex(a[2]) > hex(a[1])) hr = int((hex(a[2]) - hex(a[1])) / 1024)
   }
   HEAP = 1; next
+}
+gc == "Shenandoah" && /committed/ && /used/ && !TD {
+  if (hr == "") hr = num_before($0, "max")
+  if (hc == "") hc = num_before($0, "committed")
+  if (hu == "") hu = num_before($0, "used")
+  if (ht == "" && hc != "") ht = hc
+  next
 }
 /region size/ && !TD {
   rs = num($0, "region size")
@@ -1827,7 +1874,9 @@ function pstr(    s, c, e) {
   return s
 }
 function pval(p,    c, k, idx, s) {
-  skipws(); c = substr(buf, i, 1)
+  skipws()
+  if (i > n) return
+  c = substr(buf, i, 1)
   if (c == "{") {
     i++; skipws(); if (substr(buf, i, 1) == "}") { i++; return }
     while (i <= n) {
@@ -1862,7 +1911,7 @@ END { n = length(buf); i = 1; pval("") }
 PM_SIDECAR_RE='cloudwatch-agent|cwagent|aws-otel|adot|otel-collector|fluent|firelens|log_router|envoy|appmesh|xray|datadog|newrelic|ecs-exec|ssm-agent'
 
 # cgroup v1 / v2 共通。推奨 CPU 数の判定前に 1.499 などを 1.50 に丸めない。
-PM_QUOTA_AWK='$1 ~ /^[0-9]+$/ && $1 > 0 && $2 > 0 { printf "%.12g", $1 / $2 }'
+PM_QUOTA_AWK='$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 > 0 && $2 > 0 { printf "%.12g", $1 / $2 }'
 
 # ④ の判定 (pm_cpu_env から呼ぶ。単体試験でも使う)
 #   入力: tcpu=タスクの vCPU ccpu=コンテナの CPU ユニット napp=JVM のコンテナ数 q=クォータ (コア)
@@ -1874,17 +1923,18 @@ PM_JUDGE_AWK='
     share = ""; how = ""; src = ""
     # コンテナの cpu が未指定でも、ECS は最小のシェア (2 など) を入れることがあるため 64 未満は未指定と見なす
     if (ccpu + 0 >= 64) { share = ccpu / 1024; src = "container"; how = "コンテナ定義の cpu " ccpu " ユニット" }
-    else if (tcpu + 0 > 0) { n = (napp + 0 > 0) ? napp : 1; share = tcpu / n; src = "task-split"; how = "タスクの " tcpu " vCPU を JVM のコンテナ " n " 個で分けた値" }
+    else if (tcpu + 0 > 0) { n = (napp + 0 > 0) ? napp : 1; share = tcpu / n; src = "task-split"; how = "タスクの " tcpu " vCPU を JVM コンテナ " n " 個で分けた値" }
     else if (q + 0 > 0) { share = q; src = "cgroup-quota"; how = "cgroup のクォータ" }
     rec = ""
     # 1 CPU ユニット = 1/1024 vCPU。比率計算に使う CSV には小数点以下 10 桁まで残す。
     if (share != "") { rec = int(share + 0.5); if (rec < 1) rec = 1; share = sprintf("%.10f", share); sub(/\.?0+$/, "", share) }
+    eff_ok = (eff ~ /^[1-9][0-9]*$/)
     r = ""; msg = ""
     if (apc + 0 > 0) {
       r = "設定済み"; msg = "-XX:ActiveProcessorCount=" apc " が指定されています"
       if (tcpu + 0 > 0 && apc > ceil(tcpu)) { r = "要確認"; msg = msg "。タスクの vCPU (" tcpu ") を超えています" }
       else if (rec != "" && apc != rec) msg = msg "。取り分の目安は " rec " (" how ")"
-    } else if (eff == "") {
+    } else if (!eff_ok) {
       r = "判定不可"; msg = "JVM が認識した CPU 数を取得できません"
     } else if (rec == "") {
       r = "判定不可"; msg = "ECS メタデータ・クォータが無く、割り当てられた CPU が分かりません (JVM は " eff " CPU と認識)"
@@ -1892,13 +1942,13 @@ PM_JUDGE_AWK='
       r = "要"; msg = "JVM は CPU を " eff " 個と認識していますが、このコンテナの取り分は約 " share " vCPU (" how ") です"
       if (q == "") msg = msg "。cgroup に CPU の上限 (クォータ) が無いため、JVM はタスクの VM の CPU 数をそのまま使います"
       msg = msg "。GC・JIT・Undertow (I/O・タスク) などのスレッド数が " eff " CPU 前提で作られるため、-XX:ActiveProcessorCount=" rec " の指定を推奨します"
-      if (napp + 0 > 1 && ccpu + 0 < 64) msg = msg "。同じタスクの他の JVM のコンテナも同じ CPU 数を前提にします"
+      if (napp + 0 > 1 && ccpu + 0 < 64) msg = msg "。同じタスク内の他の JVM コンテナも同じ CPU 数を前提にします"
     } else if (eff + 0 == rec + 0) {
       r = "不要"; msg = "JVM の認識 (" eff " CPU) と取り分 (約 " share " vCPU、" how ") が一致しています"
     } else {
       r = "要検討"; msg = "JVM の認識 (" eff " CPU) が取り分 (約 " share " vCPU) より少ないため、-XX:ActiveProcessorCount=" rec " で増やせます"
     }
-    if (eff + 0 == 1 && gc == "Serial" && gco ~ /ergonomic/) msg = msg "。CPU 1 と判定されたため SerialGC が自動で選ばれています (2 以上で G1)。ActiveProcessorCount=2 または -XX:+UseG1GC の明示を検討してください"
+    if (eff_ok && eff + 0 == 1 && gc == "Serial" && gco ~ /ergonomic/) msg = msg "。CPU 1 と判定されたため SerialGC が自動で選ばれています (2 以上で G1)。-XX:ActiveProcessorCount=2 または -XX:+UseG1GC の明示を検討してください"
     printf "%s\t%s\t%s\t%s\t%s\n", r, rec, share, src, msg
   }
 '
@@ -1940,8 +1990,12 @@ pm_cpu_env() {
     else
         _pm_cr ecs metadata "" "ECS タスクメタデータ (ECS_CONTAINER_METADATA_URI_V4) を取得できません (ECS 外での実行)"
     fi
-    pm_is_uint "${PERF_JVM_CONTAINERS}" && [ "${PERF_JVM_CONTAINERS}" -gt 0 ] && _pm_napp="${PERF_JVM_CONTAINERS}"
-    _pm_cr ecs jvm_containers "${_pm_napp}" "$(if [ -n "${PERF_JVM_CONTAINERS}" ]; then echo 'PERF_JVM_CONTAINERS で指定'; else echo '自動判定 (PERF_JVM_CONTAINERS で上書き可)'; fi)"
+    _pm_napp_note="自動判定 (PERF_JVM_CONTAINERS で上書き可)"
+    if pm_is_uint "${PERF_JVM_CONTAINERS}" && [ "${PERF_JVM_CONTAINERS}" -gt 0 ]; then
+        _pm_napp="$(pm_uint_or "${PERF_JVM_CONTAINERS}" "")"
+        _pm_napp_note="PERF_JVM_CONTAINERS で指定"
+    fi
+    _pm_cr ecs jvm_containers "${_pm_napp}" "${_pm_napp_note}"
     # ---- OS から見える CPU ----
     _pm_nproc="$(nproc 2>/dev/null)"
     _pm_cr os nproc "${_pm_nproc}" "このプロセスが使える CPU 数 (sched_getaffinity)"
@@ -1991,30 +2045,41 @@ pm_cpu_env() {
             esac
         done
         _pm_cr jvm gc "${_pm_gc}" "${_pm_gco}"
+        rm -f "${PM_W}/flags.all" 2>/dev/null
     fi
-    if pm_jcmd_run "${PM_W}/vminfo.txt" VM.info; then
+    if pm_is_uint "${_pm_apc}" && [ "${_pm_apc}" -gt 0 ]; then
+        _pm_eff="$(pm_uint_or "${_pm_apc}" "")"
+    fi
+    if pm_jcmd_run_masked "${PM_W}/vminfo.txt" VM.info; then
         awk '/container \(cgroup\) information:/ { p = 1; next } p && /^$/ { exit } p && /:/ { k = $0; sub(/:.*$/, "", k); v = $0; sub(/^[^:]*: */, "", v); print k "\t" v }' \
             "${PM_W}/vminfo.txt" > "${PM_W}/vminfo.container"
         while IFS="${PM_TAB}" read -r _pm_k _pm_v; do
             [ -n "${_pm_k}" ] || continue
             _pm_cr jvm_container "${_pm_k}" "${_pm_v}" "jcmd VM.info の container (cgroup) information"
-            [ "${_pm_k}" = active_processor_count ] && _pm_eff="${_pm_v}"
+            if [ "${_pm_k}" = active_processor_count ] && [ -z "${_pm_eff}" ] && pm_is_uint "${_pm_v}" && [ "${_pm_v}" -gt 0 ]; then
+                _pm_eff="$(pm_uint_or "${_pm_v}" "")"
+            fi
         done < "${PM_W}/vminfo.container"
+        rm -f "${PM_W}/vminfo.container" 2>/dev/null
     fi
-    # VM.info に container 情報が無い (JVM がコンテナと判定していない) ときの代わり:
-    #   ActiveProcessorCount の指定値 → 管理インタフェースの availableProcessors → VM.info の CPU 行
-    if [ -z "${_pm_eff}" ] && pm_is_uint "${_pm_apc}" && [ "${_pm_apc}" -gt 0 ]; then
-        _pm_eff="${_pm_apc}"
-    fi
+    # VM.info に有効な active_processor_count が無いときの代わり:
+    #   管理インタフェースの availableProcessors → VM.info の CPU 行
     if [ -z "${_pm_eff}" ] && [ -s "${PM_OUT}/cli_jvm.csv" ]; then
-        _pm_eff="$(awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "available_processors") c = i; next } c && $c != "" { v = $c } END { print v }' "${PM_OUT}/cli_jvm.csv")"
-        [ -n "${_pm_eff}" ] && _pm_cr jvm available_processors "${_pm_eff}" "jboss-cli の platform-mbean (Runtime.availableProcessors())"
+        _pm_cli_ap="$(awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "available_processors") c = i; next } c && $c != "" { v = $c } END { print v }' "${PM_OUT}/cli_jvm.csv")"
+        if pm_is_uint "${_pm_cli_ap}" && [ "${_pm_cli_ap}" -gt 0 ]; then
+            _pm_eff="$(pm_uint_or "${_pm_cli_ap}" "")"
+            _pm_cr jvm available_processors "${_pm_eff}" "jboss-cli の platform-mbean (Runtime.availableProcessors())"
+        fi
     fi
     if [ -z "${_pm_eff}" ] && [ -s "${PM_W}/vminfo.txt" ]; then
         # 例: "CPU: total 4 (initial active 4) (4 cores per cpu, ...)"
-        _pm_eff="$(sed -n 's/^CPU: total [0-9]* (initial active \([0-9]*\)).*/\1/p' "${PM_W}/vminfo.txt" | head -n 1)"
-        [ -n "${_pm_eff}" ] && _pm_cr jvm initial_active_processors "${_pm_eff}" "jcmd VM.info の CPU 行 (JVM がコンテナと判定していないため、OS の CPU 数をそのまま使っています)"
+        _pm_vi_ap="$(sed -n 's/^CPU: total [0-9]* (initial active \([0-9]*\)).*/\1/p' "${PM_W}/vminfo.txt" | head -n 1)"
+        if pm_is_uint "${_pm_vi_ap}" && [ "${_pm_vi_ap}" -gt 0 ]; then
+            _pm_eff="$(pm_uint_or "${_pm_vi_ap}" "")"
+            _pm_cr jvm initial_active_processors "${_pm_eff}" "jcmd VM.info の CPU 行 (JVM がコンテナと判定していないため、OS の CPU 数をそのまま使っています)"
+        fi
     fi
+    rm -f "${PM_W}/vminfo.txt" 2>/dev/null
     # ---- 同じコンテナで、オプション無しの JVM を起動したら何と判定されるか (プローブ) ----
     _pm_java="$(pm_java_of_jboss)"
     if [ -n "${_pm_java}" ]; then
@@ -2185,18 +2250,26 @@ PM_PS_AWK='
 
 # top -b の出力 (要約行とプロセス行) を CSV にする
 PM_TOP_AWK='
-function fullrole(pid, cmd,    r, c, l) {
+function fullrole(pid, user, cmd,    r, c, l, rk) {
   r = role(cmd)
   if (r != "other" || length(cmd) < 200) return r
-  if (pid in RC) return RC[pid]
+  rk = pid SUBSEP user SUBSEP substr(cmd, 1, 80)
+  if (rk in RC) return RC[rk]
+  if (++RCN > 2048) { split("", RC); RCN = 1 }
   c = "tr \"\\000\" \" \" 2>/dev/null < /proc/" pid "/cmdline"; l = ""; c | getline l; close(c)
-  RC[pid] = (l == "") ? r : role(l)
-  return RC[pid]
+  RC[rk] = (l == "") ? r : role(l)
+  return RC[rk]
 }
 function getn(s, w,    re, t) { re = "[0-9.]+[ ]+" w; if (match(s, re)) { t = substr(s, RSTART, RLENGTH); sub(/[ ]+.*/, "", t); return t } return "" }
-function tokb(v,    u, n) { u = substr(v, length(v)); if (u ~ /[0-9]/) return v; n = substr(v, 1, length(v) - 1) + 0
-  if (u == "m") n *= 1024; else if (u == "g") n *= 1048576; else if (u == "t") n *= 1073741824; else if (u == "p") n *= 1099511627776
-  return sprintf("%.0f", n) }
+function mval(s, w, f,    t) { t = getn(s, w); if (t == "") return ""; return sprintf("%.1f", (t + 0) * f) }
+function tokb(v,    u, n) {
+  if (v == "") return ""
+  u = tolower(substr(v, length(v)))
+  if (u ~ /[0-9]/) return v
+  n = substr(v, 1, length(v) - 1) + 0
+  if (u == "m") n *= 1024; else if (u == "g") n *= 1048576; else if (u == "t") n *= 1073741824; else if (u == "p") n *= 1099511627776; else if (u == "e") n *= 1125899906842624
+  return sprintf("%.0f", n)
+}
 function stamp(    cmd, l) { cmd = "date \"+%Y-%m-%d %H:%M:%S|%s\""; cmd | getline l; close(cmd); split(l, T, "|"); TS = T[1]; EP = T[2] }
 function flush_sum() {
   if (frame > 1 && TS != "") {
@@ -2206,7 +2279,7 @@ function flush_sum() {
     fflush(sumf)
   }
 }
-BEGIN { frame = 0 }
+BEGIN { frame = 0; RCN = 0 }
 { if (rawf != "") print mask($0) >> rawf }
 /^top - / {
   flush_sum(); frame++; inproc = 0; stamp()
@@ -2218,18 +2291,18 @@ BEGIN { frame = 0 }
 /^(Tasks|Threads):/ { TK["total"] = getn($0, "total"); TK["running"] = getn($0, "running"); TK["sleeping"] = getn($0, "sleeping"); TK["stopped"] = getn($0, "stopped"); TK["zombie"] = getn($0, "zombie"); next }
 /^%Cpu/ { s = $0; sub(/^[^:]*:/, "", s); C["us"] = getn(s, "us"); C["sy"] = getn(s, "sy"); C["ni"] = getn(s, "ni"); C["id"] = getn(s, "id"); C["wa"] = getn(s, "wa"); C["hi"] = getn(s, "hi"); C["si"] = getn(s, "si"); C["st"] = getn(s, "st"); next }
 /^[KMGTP]iB Mem/ {
-  f = 1; u = substr($0, 1, 1); if (u == "K") f = 1 / 1024; else if (u == "G") f = 1024; else if (u == "T") f = 1048576
-  M["total"] = getn($0, "total") * f; M["free"] = getn($0, "free") * f; M["used"] = getn($0, "used") * f; M["buff"] = getn($0, "buff/cache") * f; next
+  f = 1; u = substr($0, 1, 1); if (u == "K") f = 1 / 1024; else if (u == "G") f = 1024; else if (u == "T") f = 1048576; else if (u == "P") f = 1073741824
+  M["total"] = mval($0, "total", f); M["free"] = mval($0, "free", f); M["used"] = mval($0, "used", f); M["buff"] = mval($0, "buff/cache", f); next
 }
 /^[KMGTP]iB Swap/ {
-  f = 1; u = substr($0, 1, 1); if (u == "K") f = 1 / 1024; else if (u == "G") f = 1024; else if (u == "T") f = 1048576
-  S["total"] = getn($0, "total") * f; S["free"] = getn($0, "free") * f; S["used"] = getn($0, "used") * f; M["avail"] = getn($0, "avail") * f; next
+  f = 1; u = substr($0, 1, 1); if (u == "K") f = 1 / 1024; else if (u == "G") f = 1024; else if (u == "T") f = 1048576; else if (u == "P") f = 1073741824
+  S["total"] = mval($0, "total", f); S["free"] = mval($0, "free", f); S["used"] = mval($0, "used", f); M["avail"] = mval($0, "avail", f); next
 }
 /^ *PID +USER/ { inproc = 1; next }
 inproc && NF >= 12 && $1 ~ /^[0-9]+$/ {
   if (frame < 2) next
   cmd = $0; for (k = 1; k <= 11; k++) sub(/^ *[^ ]+/, "", cmd); sub(/^ +/, "", cmd); cmd = mask(cmd)
-  print TS "," EP "," $1 "," fullrole($1, cmd) "," csvq($2) "," $3 "," $4 "," tokb($5) "," tokb($6) "," tokb($7) "," $8 "," $9 "," $10 "," $11 "," csvq(cmd) >> procf
+  print TS "," EP "," $1 "," fullrole($1, $2, cmd) "," csvq($2) "," $3 "," $4 "," tokb($5) "," tokb($6) "," tokb($7) "," $8 "," $9 "," $10 "," $11 "," csvq(cmd) >> procf
   fflush(procf); next
 }
 END { flush_sum() }
@@ -2326,9 +2399,11 @@ END {
     for (i = 1; i <= NP; i++) { s = PS[PIDS[i]]; ta++; if (s == "R") tr++; else if (s == "T" || s == "t") tt++; else if (s == "Z") tz++; else tsl++ }
     tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; if (d[k] < 0) d[k] = 0; tot += d[k] }
     if (el > 0 && tot > 0) {
+      mused = memt - MI["MemFree"] - MI["Buffers"] - MI["Cached"] - MI["SReclaimable"]
+      if (mused < 0) mused = 0
       printf "%s,%s,%s,%s,%s,%d,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", ts, epoch, L1, L5, L15, ta, tr, tsl, tt, tz, \
         d[2] * 100 / tot, d[4] * 100 / tot, d[3] * 100 / tot, d[5] * 100 / tot, d[6] * 100 / tot, d[7] * 100 / tot, d[8] * 100 / tot, d[9] * 100 / tot, \
-        memt / 1024, MI["MemFree"] / 1024, (memt - MI["MemFree"] - MI["Buffers"] - MI["Cached"] - MI["SReclaimable"]) / 1024, (MI["Buffers"] + MI["Cached"] + MI["SReclaimable"]) / 1024, \
+        memt / 1024, MI["MemFree"] / 1024, mused / 1024, (MI["Buffers"] + MI["Cached"] + MI["SReclaimable"]) / 1024, \
         MI["SwapTotal"] / 1024, MI["SwapFree"] / 1024, (MI["SwapTotal"] - MI["SwapFree"]) / 1024, MI["MemAvailable"] / 1024 >> sumf
       for (i = 1; i <= NP; i++) {
         pid = PIDS[i]; if (!(pid in PT)) continue
@@ -2407,8 +2482,9 @@ pm_proc_top_once() {
 }
 
 pm_hz_page() {
-    PM_HZ="$(getconf CLK_TCK 2>/dev/null)"; pm_is_uint "${PM_HZ}" || PM_HZ=100
-    PM_PAGEKB=$(( $(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024 ))
+    PM_HZ="$(pm_uint_or "$(getconf CLK_TCK 2>/dev/null)" 100)"
+    _pm_pg="$(pm_uint_or "$(getconf PAGESIZE 2>/dev/null)" 4096)"
+    PM_PAGEKB=$(( _pm_pg / 1024 ))
     [ "${PM_PAGEKB}" -gt 0 ] || PM_PAGEKB=4
 }
 
@@ -2431,10 +2507,10 @@ pm_run_top() {
     pm_csv_init "${PM_OUT}/os_top_summary.csv" "${PM_TOP_SUM_H}"
     pm_csv_init "${PM_OUT}/os_top_process.csv" "${PM_TOP_PROC_H}"
     [ "${PERF_TOP_THREADS}" -gt 0 ] && pm_csv_init "${PM_OUT}/os_top_threads.csv" "${PM_TOP_TH_H}"
-    if ! command -v top >/dev/null 2>&1; then
+    if ! command -v top >/dev/null 2>&1 || ! LC_ALL=C TERM=dumb top -b -c -n 1 >/dev/null 2>&1; then
         pm_hz_page
-        pm_meta os top_source "/proc (top がありません)"
-        pm_log INFO "③ top がないため /proc から top 相当の値を ${PERF_TOP_INTERVAL} 秒間隔で算出します"
+        pm_meta os top_source "/proc (procps-ng 互換 top がありません)"
+        pm_log INFO "③ procps-ng 互換 top がないため /proc から top 相当の値を ${PERF_TOP_INTERVAL} 秒間隔で算出します"
         while :; do
             pm_proc_top_once
             pm_sleep_tick "${PERF_TOP_INTERVAL}"
@@ -2462,7 +2538,7 @@ pm_run_ps() {
     PM_NAME="ps"
     trap 'exit 0' TERM INT
     pm_csv_init "${PM_OUT}/os_ps.csv" "${PM_PS_H}"
-    if command -v ps >/dev/null 2>&1; then
+    if command -v ps >/dev/null 2>&1 && LC_ALL=C ps -e -ww -o pid=,ppid=,user=,stat=,nlwp=,rss=,vsz=,pcpu=,pmem=,etimes=,times=,args= >/dev/null 2>&1; then
         pm_meta os ps_source "ps"
         pm_log INFO "③ ps: ${PERF_PS_INTERVAL} 秒間隔"
         while :; do
@@ -2473,8 +2549,8 @@ pm_run_ps() {
         done
     fi
     pm_hz_page
-    pm_meta os ps_source "/proc (ps がありません)"
-    pm_log INFO "③ ps がないため /proc から ps 相当の値を ${PERF_PS_INTERVAL} 秒間隔で算出します"
+    pm_meta os ps_source "/proc (procps-ng 互換 ps がありません)"
+    pm_log INFO "③ procps-ng 互換 ps がないため /proc から ps 相当の値を ${PERF_PS_INTERVAL} 秒間隔で算出します"
     while :; do
         pm_now
         PM_PREV=""
@@ -2575,9 +2651,11 @@ END {
       printf "%s,%s,%s,%s,%d,%d,%d,%d,%d,%s,%s\n", ts, epoch, jpid, gg, GN[gg], GR[gg], GS[gg], GD[gg], GX[gg], \
         (jok ? sprintf("%.1f", GT[gg] * 100.0 / (el * hz)) : ""), (jok ? sprintf("%.1f", GV[gg] / el) : "") >> thf }
     # ---- FD・TCP (JBoss が持っているソケットだけを数える。TIME_WAIT は持ち主が無いのでタスク全体) ----
-    for (i = 1; i <= NE; i++) { if (EL[i] in LP) { NIN++; IN[EL[i]]++ } else { NOUT++; OUTP[ER[i]]++ } }
-    printf "%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s\n", ts, epoch, jpid, PTHR, NFD, FDLIM, RSS, HWM, RANON, RFILE, NSOCK, NE, NIN, NOUT, CLOSEW, LISTEN, OTHER, TWALL, \
-      topports(OUTP), topports(IN) >> procf
+    if (PTK != "" || PTHR != "") {
+      for (i = 1; i <= NE; i++) { if (EL[i] in LP) { NIN++; IN[EL[i]]++ } else { NOUT++; OUTP[ER[i]]++ } }
+      printf "%s,%s,%s,%s,%d,%s,%s,%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s\n", ts, epoch, jpid, PTHR, NFD, FDLIM, RSS, HWM, RANON, RFILE, NSOCK, NE, NIN, NOUT, CLOSEW, LISTEN, OTHER, TWALL, \
+        topports(OUTP), topports(IN) >> procf
+    }
   }
   # ---- ④ CPU の待ち・steal・スロットリング ----
   tot = 0; for (k = 2; k <= 9; k++) { d[k] = NCPU[k] - PC[k]; if (d[k] < 0) d[k] = 0; tot += d[k] }
@@ -2821,7 +2899,7 @@ public class PerfJfrCsv {
             if (dirStart != null && coveredStarts.contains(dirStart)) continue;
             if (dirStart == null && pid != null && coveredPidsNoStart.contains(pid)) continue;
             for (Path c : list) {
-                read(c, pid == null ? "" : pid);
+                read(c, pid == null ? "" : pid, dirStart);
                 count++;
             }
         }
@@ -2866,6 +2944,10 @@ public class PerfJfrCsv {
     }
 
     static FileData read(Path f, String pid) {
+        return read(f, pid, null);
+    }
+
+    static FileData read(Path f, String pid, Long fallbackStartMs) {
         FileData fd = new FileData(f, nextFileIdx++, pid);
         try (RecordingFile rf = new RecordingFile(f)) {
             while (rf.hasMoreEvents()) {
@@ -2888,6 +2970,7 @@ public class PerfJfrCsv {
         } catch (Throwable t) {
             fd.status = (fd.events > 0 ? "partial: " : "error: ") + t.getClass().getSimpleName() + " " + String.valueOf(t.getMessage());
         }
+        if (fd.jvmStartMs == null && fallbackStartMs != null) fd.jvmStartMs = fallbackStartMs;
         mergeGc(fd);
         FILES.add(new String[] { f.toString(), String.valueOf(fsize(f)), String.valueOf(fd.events), fd.status });
         return fd;
@@ -3189,17 +3272,33 @@ public class PerfJfrCsv {
                 "classes_loaded", "classes_unloaded", "compiles", "osr_compiles", "bailouts", "invalidated", "compile_time_ms", "nmethod_code_mb",
                 "code_cache_free_mb", "code_cache_full_count", "throwables", "ctx_switch_per_sec", "rss_mb", "rss_peak_mb",
                 "direct_buffer_count", "direct_buffer_used_mb", "nmt_reserved_mb", "nmt_committed_mb", "throttled_slices", "elapsed_slices", "throttled_ms" };
+        Set<String> allCcFree = new HashSet<>(), allCcFull = new HashSet<>();
+        for (Map<String, Double> v : STATS.values()) {
+            for (String k : v.keySet()) {
+                if (k.startsWith("cc_free.")) allCcFree.add(k);
+                else if (k.startsWith("cc_full.")) allCcFull.add(k);
+            }
+        }
+        Map<String, Double> lastCcFree = new HashMap<>(), lastCcFull = new HashMap<>();
         try (BufferedWriter w = open(dir, "jfr_stats.csv")) {
             line(w, "timestamp,epoch," + String.join(",", sc));
             for (Map.Entry<Long, Map<String, Double>> en : STATS.entrySet()) {
                 Map<String, Double> v = en.getValue();
-                Double free = null, full = null;
+                boolean hasFree = false, hasFull = false;
                 for (Map.Entry<String, Double> x : v.entrySet()) {
-                    if (x.getKey().startsWith("cc_free.")) free = (free == null ? 0 : free) + x.getValue();
-                    else if (x.getKey().startsWith("cc_full.")) full = (full == null ? 0 : full) + x.getValue();
+                    if (x.getKey().startsWith("cc_free.")) { lastCcFree.put(x.getKey(), x.getValue()); hasFree = true; }
+                    else if (x.getKey().startsWith("cc_full.")) { lastCcFull.put(x.getKey(), x.getValue()); hasFull = true; }
                 }
-                if (free != null) v.put("code_cache_free_mb", free);
-                if (full != null) v.put("code_cache_full_count", full);
+                if (hasFree && lastCcFree.size() == allCcFree.size()) {
+                    double free = 0;
+                    for (double d : lastCcFree.values()) free += d;
+                    v.put("code_cache_free_mb", free);
+                }
+                if (hasFull && lastCcFull.size() == allCcFull.size()) {
+                    double full = 0;
+                    for (double d : lastCcFull.values()) full += d;
+                    v.put("code_cache_full_count", full);
+                }
                 StringBuilder b = new StringBuilder(ts(en.getKey())).append(",").append(en.getKey());
                 for (String k : sc) b.append(",").append(n(v.get(k)));
                 line(w, b.toString());
@@ -3566,6 +3665,15 @@ pm_main() {
     pm_setup_tz
     case "${_pm_cmd}" in
         run)
+            PERF_INTERVAL="$(pm_uint_or "${PERF_INTERVAL}" 10)"
+            PERF_CLI_INTERVAL="$(pm_uint_or "${PERF_CLI_INTERVAL}" "${PERF_INTERVAL}")"
+            PERF_JSTAT_INTERVAL="$(pm_uint_or "${PERF_JSTAT_INTERVAL}" "${PERF_INTERVAL}")"
+            PERF_JCMD_INTERVAL="$(pm_uint_or "${PERF_JCMD_INTERVAL}" 30)"
+            PERF_JFR_INTERVAL="$(pm_uint_or "${PERF_JFR_INTERVAL}" "${PERF_INTERVAL}")"
+            PERF_TOP_INTERVAL="$(pm_uint_or "${PERF_TOP_INTERVAL}" "${PERF_INTERVAL}")"
+            PERF_PS_INTERVAL="$(pm_uint_or "${PERF_PS_INTERVAL}" 30)"
+            PERF_PROC_INTERVAL="$(pm_uint_or "${PERF_PROC_INTERVAL}" "${PERF_INTERVAL}")"
+            PERF_TOP_THREADS="$(pm_u0_or "${PERF_TOP_THREADS}" 10)"
             case "${1:-}" in
                 cli) pm_run_cli ;;
                 jstat) pm_run_jstat ;;

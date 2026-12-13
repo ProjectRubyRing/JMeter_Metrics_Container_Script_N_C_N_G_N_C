@@ -77,8 +77,11 @@ def udiff(old_root, new_root, out):
 
 
 def rep(text, old, new, path):
-    if text.count(old) != 1:
+    cnt = text.count(old)
+    if cnt == 0:
         raise SystemExit('挿入位置が見つかりません (%s): %s' % (path, old[:60]))
+    if cnt > 1:
+        raise SystemExit('挿入位置が複数一致しました (%d 件, %s): %s' % (cnt, path, old[:60]))
     return text.replace(old, new)
 
 
@@ -111,6 +114,8 @@ def verify_patch_with_git(old_root, patch_path, label):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding='utf-8',
+            errors='replace',
         )
         if r.returncode != 0:
             detail = (r.stderr or r.stdout or '').strip()
@@ -147,6 +152,12 @@ def commit_staged(pairs):
                     os.remove(final)
                 except OSError:
                     pass
+        for bak, _ in backups:
+            if os.path.exists(bak):
+                try:
+                    os.remove(bak)
+                except OSError:
+                    pass
         raise
     else:
         for bak, _ in backups:
@@ -181,10 +192,10 @@ try:
         shutil.rmtree(dst_tmp)
     os.makedirs(WORK, exist_ok=True)
     shutil.copytree(os.path.join(SRC, 'docker'), os.path.join(dst_tmp, 'docker'))
-    for _d, _s, _fs in os.walk(os.path.join(dst_tmp, 'docker')):
-        for _f in _fs:
-            _p = os.path.join(_d, _f)
-            _t = read(_p)
+    for rel in REQUIRED_BASE_FILES:
+        _p = os.path.join(dst_tmp, rel)
+        _t = read(_p)
+        if _t is not None:
             write_lf(_p, _t)
     mine = {rel: read(os.path.join(ROOT, rel)) for rel in FILES}
 

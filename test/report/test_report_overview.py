@@ -2099,6 +2099,146 @@ class ReportOverview(unittest.TestCase):
         self.assertEqual(("中", "クラス別ヒストグラムの時系列（GC.class_histogram）"), need[0][:2])
         self.assertNotIn("メモリリークの原因を特定する", "\n".join(summary.values()))
 
+    def test_regression_zero_load_cpu_oom_without_gc_and_http_without_rr(self):
+        """Regression: zero-load CPU (<0.05 cores) does not report missing CPU data; OOM without GC data emits
+        container memory recommendation; HTTP without record_request_start_time clears avg/max; blank-epoch DS row does not crash."""
+        root = self.out.parent / "reg-single1"
+        perf = root / "front/logs/intra-web/mid/reg11111/perf"
+        perf.mkdir(parents=True)
+        t0 = 1792800000
+        mb = 1048576
+        secs = list(range(0, 120, 10))
+        write_csv(perf / "cpu_sched.csv", "epoch,jboss_cpu_cores", [(t0 + s, 0.01) for s in secs])
+        write_csv(perf / "cli_jvm.csv", "epoch,cli_ok,heap_used,heap_committed,heap_max",
+                  [(t0 + s, 1, 400 * mb, 1024 * mb, 1024 * mb) for s in secs])
+        write_csv(perf / "os_jboss_proc.csv", "epoch,pid,threads,fd_count,fd_limit,vm_rss_kb",
+                  [(t0 + s, 100, 50, 100, 65536, 1200 * 1024) for s in secs])
+        write_csv(perf / "cli_undertow.csv",
+                  "epoch,server,listener_type,listener,request-count,error-count,processing-time,max-processing-time",
+                  [(t0 + s, "default-server", "http", "default", i * 10, 0, i * 50000000, 20000000) for i, s in enumerate(secs)])
+        write_csv(perf / "cli_datasource.csv",
+                  "epoch,ds_name,ds_type,InUseCount,max_pool_size,WaitCount,TotalUsageTime,TotalBlockingTime",
+                  [("", "AppDS", "normal", 1, 20, 0, 0, 0)] + [(t0 + s, "AppDS", "normal", 2, 20, 0, i * 100, 0) for i, s in enumerate(secs)])
+        write_csv(perf / "perf_meta.csv", "category,key,value",
+                  [("perf", "utc_offset", "+0900"), ("ecs", "container.Limits.Memory", "1024"), ("ecs", "Limits.Memory", "2048")])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoPremise")
+        book = next(out.rglob("perf_report_*.xlsx"))
+        sheets = read_sheets(book)
+        summary_txt = "\n".join(sheets["サマリー"].values())
+        self.assertNotIn("JBoss の CPU 使用量のデータがありません", summary_txt)
+        self.assertIn("負荷中の観測点がありません", summary_txt)
+        self.assertIn("memory 1,536 MiB", summary_txt)
+        self.assertIn("コンテナの memory を 1,536 MiB に増やす", summary_txt)
+        http_sheet = sheets["①HTTP"]
+        # Columns G (avg) and H (max) must be empty because record_request_start_time column is absent
+        for r in range(7, 7 + len(secs)):
+            self.assertEqual("", http_sheet.get(f"G{r}", ""), f"avg should be cleared at row {r}")
+            self.assertEqual("", http_sheet.get(f"H{r}", ""), f"max should be cleared at row {r}")
+
+    def test_regression_partial_http_chart_and_alloc_totals_multi_jvm(self):
+        """Regression: partial record_request_start_time listener is charted in 平均処理時間; AllocTotals skips
+        1-GC JVM segments so totalN and MB/s rate are not inflated."""
+        root = self.out.parent / "reg-single2"
+        perf = root / "front/logs/intra-web/mid/reg22222/perf"
+        perf.mkdir(parents=True)
+        t0 = 1792800000
+        mb = 1048576
+        secs = list(range(0, 120, 10))
+        http_rows = []
+        for i, s in enumerate(secs):
+            rec = "true" if i >= 4 else "false"
+            http_rows.append((t0 + s, "default-server", "http", "default", i * 100, 0, i * 1000000000, 30000000, rec))
+        write_csv(perf / "cli_undertow.csv",
+                  "epoch,server,listener_type,listener,request-count,error-count,processing-time,max-processing-time,record_request_start_time",
+                  http_rows)
+        write_csv(perf / "cli_jvm.csv", "epoch,cli_ok,heap_used,heap_committed,heap_max",
+                  [(t0 + s, 1, 300 * mb, 1024 * mb, 1024 * mb) for s in secs])
+        gc_rows = [
+            # JVM 1: 1-GC segment (must be skipped: Count < 2)
+            ((t0 + 10) * 1000, 1, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, 500.0, 200.0, 1024.0, 1000),
+            # JVM 2: 2-GC segment with 0 ms span (must be skipped: span <= 0, must NOT add 900 MB or 2 GCs!)
+            ((t0 + 15) * 1000, 1, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, 1000.0, 100.0, 1024.0, 1500),
+            ((t0 + 15) * 1000, 2, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, 1000.0, 100.0, 1024.0, 1500),
+            # JVM 3: 5-GC segment over 40s allocating 400 MB -> exact 10 MB/s, GC 5 回
+            ((t0 + 20) * 1000, 1, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, 300.0, 200.0, 1024.0, 2000),
+            ((t0 + 30) * 1000, 2, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, 300.0, 200.0, 1024.0, 2000),
+            ((t0 + 40) * 1000, 3, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, 300.0, 200.0, 1024.0, 2000),
+            ((t0 + 50) * 1000, 4, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, 300.0, 200.0, 1024.0, 2000),
+            ((t0 + 60) * 1000, 5, "G1New", "G1 Evacuation Pause", 5.0, 5.0, 5.0, 300.0, 200.0, 1024.0, 2000),
+        ]
+        write_csv(perf / "jfr_gc.csv",
+                  "epoch_ms,gc_id,name,cause,sum_of_pauses_ms,longest_pause_ms,duration_ms,heap_before_mb,heap_after_mb,heap_committed_mb,jvm_start_ms",
+                  gc_rows)
+        write_csv(perf / "perf_meta.csv", "category,key,value", [("perf", "utc_offset", "+0900")])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoPremise")
+        book = next(out.rglob("perf_report_*.xlsx"))
+        sheets = read_sheets(book)
+        summary_txt = "\n".join(sheets["サマリー"].values())
+        self.assertIn("約 10 MB/秒", summary_txt)
+        self.assertIn("JFR の GC の記録 (GC 5 回) から", summary_txt)
+        self.assertIn("合計 400 MB ÷ 40 秒", summary_txt)
+        self.assertNotIn("JFR の GC の記録 (GC 8 回)", summary_txt)
+        charts_txt = "\n".join(sheets["グラフ"].values())
+        self.assertIn("区間ごとの平均処理時間 (サーバー側)", charts_txt)
+        with ZipFile(book) as zf:
+            chart_xmls = "\n".join(zf.read(n).decode("utf-8") for n in zf.namelist() if n.startswith("xl/charts/chart") and n.endswith(".xml"))
+        self.assertIn("平均処理時間（ミリ秒、リスナー別）", chart_xmls)
+
+    def test_regression_comparison_oom_no_gc_apc_scale_up_single_az_and_proxy_total(self):
+        """Regression: comparison summary detects single-AZ concentration, matches RDS Proxy recommended total
+        with Eval-SvcDb service-wide total, proposes updating ActiveProcessorCount when scaling up from 1, and
+        recommends raising container memory on OOM without GC data."""
+        root = self.out.parent / "reg-cmp"
+        t0 = 1792800000
+        mb = 1048576
+        secs = list(range(0, 200, 10))
+        def make_task(tid, wait):
+            perf = root / "in" / "back" / "logs" / "intra-api" / "mid" / tid / "perf"
+            perf.mkdir(parents=True)
+            write_csv(perf / "cpu_sched.csv", "epoch,jboss_cpu_cores", [(t0 + s, 1.4) for s in secs])
+            write_csv(perf / "cli_jvm.csv", "epoch,cli_ok,heap_used,heap_committed,heap_max",
+                      [(t0 + s, 1, 500 * mb, 1024 * mb, 1024 * mb) for s in secs])
+            write_csv(perf / "os_jboss_proc.csv", "epoch,pid,threads,fd_count,fd_limit,vm_rss_kb",
+                      [(t0 + s, 200, 60, 100, 65536, 1200 * 1024) for s in secs])
+            write_csv(perf / "cli_datasource.csv", "epoch,ds_name,ds_type,InUseCount,max_pool_size,WaitCount",
+                      [(t0 + s, "AppDS", "normal", 8, 20, i * wait) for i, s in enumerate(secs)])
+            write_csv(perf / "cli_undertow.csv", "epoch,server,listener_type,listener,request-count",
+                      [(t0 + s, "default-server", "http", "default", s * 50) for s in secs])
+            write_csv(perf / "cpu_env.csv", "category,key,value,note", [
+                ("ecs", "task_cpu_vcpu", "2", ""),
+                ("ecs", "task_memory_mib", "2048", ""),
+                ("ecs", "container_cpu_units", "1024", ""),
+                ("ecs", "container_memory_mib", "1024", ""),
+                ("jvm", "ActiveProcessorCount", "1", ""),
+                ("jvm", "available_processors", "1", ""),
+                ("judgement", "result", "設定済み", ""),
+                ("judgement", "share_vcpu", "1.0", ""),
+                ("judgement", "share_source", "container", ""),
+                ("judgement", "jvm_cpus", "1", ""),
+                ("judgement", "message", "-XX:ActiveProcessorCount=1 が指定されています。", ""),
+            ])
+            write_csv(perf / "perf_meta.csv", "category,key,value",
+                      [("ecs", "AvailabilityZone", "ap-northeast-1a"), ("perf", "utc_offset", "+0900")])
+        make_task("t1111111", wait=3)
+        make_task("t2222222", wait=0)
+        make_task("t3333333", wait=0)
+        out = root / "out"
+        run_report("-InputPath", root / "in", "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide")
+        summary_path = next(out.glob("01_全体サマリーレポート/perf_summary_*.xlsx"))
+        s = read_sheets(summary_path)["サマリー"]
+        full_txt = "\n".join(s.values())
+        # 1. Single-AZ concentration detected
+        self.assertIn("ap-northeast-1a 3 に集中", full_txt)
+        # 2. RDS Proxy recommended total matches Eval-SvcDb service-wide total (3 tasks * 25 = 75, NOT 25+20+20=65)
+        self.assertIn("AppDS: 現在 60 → 推奨 75 接続", full_txt)
+        self.assertIn("プールの上限の合計 60 本 (AppDS 60)、推奨値にした場合 75 本", full_txt)
+        # 3. Scaling up from ActiveProcessorCount=1 proposes ActiveProcessorCount=2
+        self.assertIn("-XX:ActiveProcessorCount=2", full_txt)
+        # 4. OOM without GC data still proposes raising container memory
+        self.assertIn("コンテナの memory を 1,536 MiB 以上に引き上げ", full_txt)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:

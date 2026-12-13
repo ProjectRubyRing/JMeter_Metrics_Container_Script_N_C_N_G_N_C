@@ -219,6 +219,23 @@ SS
   check "9 語幹と --db-token と引用符付き秘匿値を **** で伏せ、-p 8080 と空値は保持" \
     '[ -n "$EXEC_LINE" ] && ( for v in s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 "q val"; do grep -qF "$v" <<<"$EXEC_LINE" && exit 1; done; true ) && grep -qF -- "-Dpassword=****" <<<"$EXEC_LINE" && grep -qF -- "--db-token ****" <<<"$EXEC_LINE" && grep -qF -- "-Dempty.password=" <<<"$EXEC_LINE" && ! grep -qF -- "-Dempty.password=****" <<<"$EXEC_LINE" && grep -qF -- "-p 8080" <<<"$EXEC_LINE"'
   rm -rf "$R"
+
+  echo "  [15] 回帰: -Djboss.server.log.dir の後勝ち評価 (JAVA_OPTS vs 引数) と PRESERVE_JAVA_OPTS+PERF_JFR=false"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=false "JAVA_OPTS=-Djboss.server.log.dir=/tmp/foreign-log" -- "$JH/bin/standalone.sh" "-Djboss.server.log.dir=$JH/standalone/log" -b 0.0.0.0
+  D=$(own_dir)
+  check "JAVA_OPTS の独自ログ先より後続の共有引数が勝つ (自タスクへ固定)" '[ $RC -eq 0 ] && [ "$(args)" = "ARG[-Djboss.server.log.dir=$D]|ARG[-b]|ARG[0.0.0.0]|" ]'
+  rm -rf "$R"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=false "JAVA_OPTS=-Djboss.server.log.dir=$JH/standalone/log" -- "$JH/bin/standalone.sh" "-Djboss.server.log.dir=/tmp/foreign-arg" -b 0.0.0.0
+  check "共有 JAVA_OPTS より後続の独自引数が勝つ (独自ログ先を尊重)" '[ $RC -eq 0 ] && [ "$(args)" = "ARG[-Djboss.server.log.dir=/tmp/foreign-arg]|ARG[-b]|ARG[0.0.0.0]|" ]'
+  rm -rf "$R"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=true PRESERVE_JAVA_OPTS=true PERF_JFR=false PERF_NMT=summary -- "$JH/bin/standalone.sh"
+  D=$(own_dir)
+  check "PRESERVE_JAVA_OPTS=true + PERF_JFR=false: 偽の JFR 警告を出さず NMT 無効を記録" \
+    '[ $RC -eq 0 ] && ! grep -q "JFR は起動後に jcmd で" <<<"$OUT" && grep -q "^perf,jfr_mode,\"off\"" "$D/perf/perf_meta.csv" && grep -q "^perf,nmt,\"無効 (PRESERVE_JAVA_OPTS=true のため)\"" "$D/perf/perf_meta.csv"'
+  rm -rf "$R"
 done
 
 echo

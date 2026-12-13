@@ -623,6 +623,76 @@ EOF
   ) && i5_ok=1
   check "I5: rootfs_it_inner.sh の quote 対応 col_max / 欠損列 / 非数値 / csv_cpu_env_result" '[ "$i5_ok" -eq 1 ]'
 
+  echo "  [11] 数値解析・境界条件の回帰テスト"
+  # 11-1: PM_QUOTA_AWK の非数値周期 ($2) で 0 除算・inf にならない
+  q_bad="$({ printf '100000 max\n100000 abc\n' | $AWK "$PM_QUOTA_AWK"; } 2>&1)"; q_rc=$?
+  check "PM_QUOTA_AWK: 第 2 列が非数値でもエラー/inf にせず空欄" '[ "$q_rc" -eq 0 ] && [ -z "$q_bad" ]'
+  # 11-2: PM_JUDGE_AWK の非数値 eff と SerialGC の -XX: プレフィックス
+  j_bad="$($AWK -v tcpu=2 -v ccpu=512 -v napp=1 -v q= -v apc=-1 -v eff="not supported" "$PM_JUDGE_AWK")"
+  check "PM_JUDGE_AWK: 非数値の eff は要検討ではなく判定不可" '[ "$(printf "%s" "$j_bad" | cut -f1)" = "判定不可" ]'
+  j_ser="$($AWK -v tcpu=1 -v napp=1 -v apc=-1 -v eff=1 -v gc=Serial -v gco={ergonomic} "$PM_JUDGE_AWK")"
+  check "PM_JUDGE_AWK: SerialGC 補足の提案に -XX:ActiveProcessorCount=2 が付く" 'printf "%s" "$j_ser" | grep -qF -- "-XX:ActiveProcessorCount=2"'
+  # 11-3: pm_uint_or / pm_u0_or の先頭 0 正規化 (8 進エラー/誤算防止)
+  check "pm_uint_or / pm_u0_or: 先頭 0 の 08 / 010 を 10 進の 8 / 10 に正規化" \
+    '[ "$(pm_uint_or 08 10)" = 8 ] && [ "$(pm_uint_or 010 10)" = 10 ] && [ "$(pm_uint_or 00 15)" = 15 ] && [ "$(pm_u0_or 00 5)" = 0 ] && [ "$(pm_u0_or 09 5)" = 9 ]'
+  # 11-4: PM_JCMD_AWK (小文字単位・ZGC・Shenandoah・Thread.print による上書き防止)
+  mkdir -p "$T/jcmd_edge"
+  printf '%s\n' "$PM_JCMD_HEAP_H" > "$T/jcmd_edge/jvm_jcmd_heap.csv"
+  cat > "$T/jcmd_edge/zgc.out" <<'EOF'
+ ZHeap           used 512M, capacity 1024M, max capacity 2048M
+ Metaspace       used 100mb, committed 128mb, reserved 1gb
+Full thread dump OpenJDK 64-Bit Server VM:
+"ZHeap-monitor" #99 prio=5 os_prio=0 tid=0x1 nid=0x1 runnable
+   java.lang.Thread.State: RUNNABLE
+EOF
+  $AWK -v ts=t -v epoch=1 -v ms=10 -v dir="$T/jcmd_edge" "$PM_JCMD_AWK" "$T/jcmd_edge/zgc.out"
+  check "PM_JCMD_AWK: ZGC capacity/max capacity・小文字単位・Thread.print の ZHeap 名で上書きしない" \
+    '[ "$(col "$T/jcmd_edge/jvm_jcmd_heap.csv" 2 gc)" = Z ] && [ "$(col "$T/jcmd_edge/jvm_jcmd_heap.csv" 2 heap_used_kb)" = 524288 ] && [ "$(col "$T/jcmd_edge/jvm_jcmd_heap.csv" 2 heap_committed_kb)" = 1048576 ] && [ "$(col "$T/jcmd_edge/jvm_jcmd_heap.csv" 2 heap_reserved_kb)" = 2097152 ] && [ "$(col "$T/jcmd_edge/jvm_jcmd_heap.csv" 2 metaspace_used_kb)" = 102400 ] && [ "$(col "$T/jcmd_edge/jvm_jcmd_heap.csv" 2 metaspace_reserved_kb)" = 1048576 ]'
+  printf '%s\n' "$PM_JCMD_HEAP_H" > "$T/jcmd_edge/shen.csv"
+  mkdir -p "$T/jcmd_edge/shd"; printf '%s\n' "$PM_JCMD_HEAP_H" > "$T/jcmd_edge/shd/jvm_jcmd_heap.csv"
+  cat > "$T/jcmd_edge/shen.out" <<'EOF'
+Shenandoah Heap
+ 2097152K max, 1048576K soft max, 524288K committed, 262144K used
+EOF
+  $AWK -v ts=t -v epoch=1 -v ms=10 -v dir="$T/jcmd_edge/shd" "$PM_JCMD_AWK" "$T/jcmd_edge/shen.out"
+  check "PM_JCMD_AWK: Shenandoah の max/committed/used 行を解析" \
+    '[ "$(col "$T/jcmd_edge/shd/jvm_jcmd_heap.csv" 2 gc)" = Shenandoah ] && [ "$(col "$T/jcmd_edge/shd/jvm_jcmd_heap.csv" 2 heap_reserved_kb)" = 2097152 ] && [ "$(col "$T/jcmd_edge/shd/jvm_jcmd_heap.csv" 2 heap_committed_kb)" = 524288 ] && [ "$(col "$T/jcmd_edge/shd/jvm_jcmd_heap.csv" 2 heap_used_kb)" = 262144 ]'
+  # 11-5: PM_TOP_AWK (PiB Mem・大文字単位・欠損フィールドが空のまま)
+  printf '%s\n' "$PM_TOP_SUM_H" > "$T/top_edge_sum.csv"
+  printf '%s\n' "$PM_TOP_PROC_H" > "$T/top_edge_proc.csv"
+  cat > "$T/top_edge.txt" <<'EOF'
+top - 12:00:00 up 1 day,  0:00,  0 users,  load average: 0.10, 0.20, 0.30
+Tasks:   1 total,   1 running,   0 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  1.0 us,  0.5 sy,  0.0 ni, 98.5 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+PiB Mem :    1.0 total,    0.5 free,    0.2 used,    0.3 buff/cache
+PiB Swap:    0.0 total,    0.0 free,    0.0 used.
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+    100 root      20   0    1.5G   512M   128K S  10.0   5.0   0:01.00 java -Djboss.home.dir=/opt/jboss
+top - 12:00:05 up 1 day,  0:00,  0 users,  load average: 0.15, 0.20, 0.30
+Tasks:   1 total,   1 running,   0 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  2.0 us,  0.5 sy,  0.0 ni, 97.5 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+PiB Mem :    1.0 total,    0.5 free,    0.2 used,    0.3 buff/cache
+PiB Swap:    0.0 total,    0.0 free,    0.0 used.
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+    100 root      20   0    1.5G   512M   128K S  10.0   5.0   0:01.00 java -Djboss.home.dir=/opt/jboss
+EOF
+  $AWK -v rawf=/dev/null -v sumf="$T/top_edge_sum.csv" -v procf="$T/top_edge_proc.csv" "${pm_role_awk}${PM_TOP_AWK}" "$T/top_edge.txt"
+  check "PM_TOP_AWK: PiB Mem の MiB 換算・欠損 avail は空欄・大文字 G/M/K の tokb" \
+    'wellformed "$T/top_edge_sum.csv" && [ "$(col "$T/top_edge_sum.csv" 2 mem_total_mib)" = 1073741824.0 ] && [ "$(col "$T/top_edge_sum.csv" 2 mem_avail_mib)" = "" ] && [ "$(col "$T/top_edge_proc.csv" 2 virt_kb)" = 1572864 ] && [ "$(col "$T/top_edge_proc.csv" 2 res_kb)" = 524288 ] && [ "$(col "$T/top_edge_proc.csv" 2 shr_kb)" = 128 ]'
+  # 11-6: PM_JSON_AWK の空入力でタブのみの行を出さない
+  j_empty="$(printf '   \n\t\n' | $AWK "$PM_JSON_AWK")"
+  check "PM_JSON_AWK: 空/空白のみの入力では空出力 (タブ行を出さない)" '[ -z "$j_empty" ]'
+  # 11-7: PM_PROC_AWK で JBoss 消失時 (pstat/pstatus なし) に偽の 0-FD 行を出さない
+  mkdir -p "$T/gone"
+  printf '%s\n' "$PM_JBOSS_PROC_H" > "$T/gone/os_jboss_proc.csv"
+  printf '%s\n' "$PM_SCHED_H" > "$T/gone/cpu_sched.csv"
+  printf 'stat /proc/stat\nloadavg /proc/loadavg\n' > "$T/gone/list"
+  $AWK -v ts=t1 -v epoch=1 -v nowms=10000 -v hz=100 -v cpus=2 -v jpid=999999 -v thf=/dev/null -v procf="$T/gone/os_jboss_proc.csv" \
+      -v schedf="$T/gone/cpu_sched.csv" -v newstate="$T/gone/new" "$PM_PROC_AWK" "$T/gone/list"
+  check "PM_PROC_AWK: JBoss 消失時は os_jboss_proc.csv に 0-FD 行を書かない" '[ "$(rows "$T/gone/os_jboss_proc.csv")" = 0 ]'
+
   rm -rf "$T"
 done
 

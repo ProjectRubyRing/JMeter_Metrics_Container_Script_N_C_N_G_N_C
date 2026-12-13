@@ -379,6 +379,7 @@ classify_log_dir_opt() {   # classify_log_dir_opt <引数> <出どころ>
         -Djboss.server.log.dir=*)
             if is_shared_log_dir "${1#*=}"; then
                 SHARED_LOG_DIRS="${SHARED_LOG_DIRS:+${SHARED_LOG_DIRS}, }$2: ${1#*=}"
+                FOREIGN_LOG_DIR=""
             else
                 FOREIGN_LOG_DIR="${1#*=}"
             fi
@@ -387,6 +388,7 @@ classify_log_dir_opt() {   # classify_log_dir_opt <引数> <出どころ>
 }
 
 # 尊重すべき明示指定があれば 0 を返す (その値は FOREIGN_LOG_DIR)。引数には CMD ("$@") を渡す。
+# standalone.sh は JAVA_OPTS の後に起動引数を渡すため、後勝ち評価に合わせて JAVA_OPTS → 起動引数 の順に調べる。
 # CMD=eap のとき JBoss に渡る利用者指定の引数は JBOSS_SERVER_OPTS だけなので、
 # 6 章の exec と同じく空白で分けて調べる (パス名展開はしない)。
 find_foreign_log_dir() {
@@ -398,14 +400,14 @@ find_foreign_log_dir() {
         set -- ${JBOSS_SERVER_OPTS:-}
         set +f
     fi
-    for _a in "$@"; do
-        classify_log_dir_opt "${_a}" "起動引数"
-    done
     set -f
     for _a in ${JAVA_OPTS:-}; do
         classify_log_dir_opt "$(printf '%s' "${_a}" | tr -d "'\"")" "JAVA_OPTS"
     done
     set +f
+    for _a in "$@"; do
+        classify_log_dir_opt "${_a}" "起動引数"
+    done
     [ -n "${FOREIGN_LOG_DIR}" ]
 }
 
