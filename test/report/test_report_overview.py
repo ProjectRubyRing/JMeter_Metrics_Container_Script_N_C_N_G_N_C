@@ -497,6 +497,156 @@ class ReportOverview(unittest.TestCase):
         with ZipFile(path) as book:
             return json.loads(ET.fromstring(book.read("customXml/item1.xml")).text)
 
+    def test_cpu_wait_and_partial_breakdown(self):
+        t = 1792800000
+        for name, peak, expected in (("wait-increase", 0.7, 1.25), ("wait-review", 0.5, 1)):
+            sheets = self._single_task(name, {
+                "cpu_env.csv": ("category,key,value", [("ecs", "container_cpu_units", 1024),
+                                                         ("judgement", "share_vcpu", 1)]),
+                "cpu_sched.csv": ("epoch,jboss_cpu_cores,gc_cpu_cores,jit_cpu_cores,cfs_throttled", [
+                    (t, peak, peak * 0.14, "", 1), (t + 5, 0.2, "", 0.06, 0),
+                    (t + 10, 0.2, "", 0.02, 0)]),
+            }, "-NoPremise")
+            cpu = self._task_digest(name)["ana"]["Cpu"]
+            text = "\n".join(sheets["サマリー"].values())
+            with self.subTest(name=name):
+                self.assertAlmostEqual(0.14, cpu["GcRatio"])
+                self.assertAlmostEqual(0.20, cpu["JitRatio"])
+                self.assertEqual(expected, cpu["FinalVcpu"])
+                self.assertNotEqual("適正", cpu["Eval"])
+                self.assertNotIn("CPU の待ちもありません", text)
+                self.assertNotIn("GC の CPU を減らす", text)
+
+    def test_db_conclusions_require_matching_observations(self):
+        t = 1792800000
+        sheets = self._single_task("db-last", {
+            "cli_datasource.csv": ("epoch,ds_type,ds_name,max_pool_size,InUseCount,WaitCount", [
+                (t, "ds", "Earlier", 20, 1, 0), (t + 10, "ds", "Earlier", 20, 1, 0),
+                (t, "ds", "Paired", 20, 1, 0), (t + 20, "ds", "Paired", 20, 2, 0),
+                (t, "ds", "Missing", 20, 1, ""), (t + 20, "ds", "Missing", 20, 0, "")]),
+            "cli_jvm.csv": ("epoch,active_requests", [(t, 1), (t + 10, 1), (t + 20, 0)]),
+        })
+        pools = {p["Name"]: p for p in self._task_digest("db-last")["ana"]["Db"]["Pools"]}
+        self.assertFalse(pools["Earlier"]["Leak"])
+        self.assertTrue(pools["Paired"]["Leak"])
+        self.assertEqual(20, pools["Missing"]["RecMax"])
+        self.assertIn("待ちの件数を確認できません", "\n".join(sheets["サマリー"].values()))
+
+    def test_uneven_intervals_use_elapsed_seconds(self):
+        t = 1792800000
+        sheets = self._single_task("uneven", {
+            "cli_transactions.csv": ("epoch,number-of-committed-transactions", [
+                (t, 0), (t + 5, 100), (t + 10, ""), (t + 25, 200), (t + 30, 300)]),
+            "cli_jvm.csv": ("epoch,active_requests", [(t + 5, 1), (t + 25, 4), (t + 30, 1)]),
+            "cli_undertow.csv": ("epoch,listener,request-count", [
+                (t, "a", 0), (t + 5, "a", 100), (t + 25, "a", 200), (t + 30, "a", 300)]),
+        })
+        metrics = self._task_digest("uneven")["metrics"]
+        self.assertAlmostEqual(10, metrics["tps"])  # 300 commits in 30 seconds
+        self.assertAlmostEqual(300, metrics["rtest"])  # (1*5 + 4*20 + 1*5) / 300 s
+        self.assertIn("コミットは平均 10.0 件/秒", "\n".join(sheets["サマリー"].values()))
+
+    def test_thread_limits_are_compared_at_the_same_time(self):
+        t = 1792800000
+        sheets = self._single_task("worker-limit", {
+            "cli_io_worker.csv": ("epoch,worker,busy-task-thread-count,max-pool-size,queue-size", [
+                (t, "Reduced", 8, 16, 0), (t + 10, "Reduced", 1, 4, 0),
+                (t, "Raised", 4, 4, 0), (t + 10, "Raised", 2, 16, 0)]),
+            "cli_threadpool.csv": ("epoch,pool_type,pool,active,max", [
+                (t, "ejb", "ReducedPool", 8, 16), (t + 10, "ejb", "ReducedPool", 1, 4),
+                (t, "ejb", "RaisedPool", 4, 4), (t + 10, "ejb", "RaisedPool", 2, 16)]),
+            "cli_transactions.csv": ("epoch,number-of-timed-out-transactions", [(t, 0), (t + 10, 1)]),
+        })
+        summary = sheets["サマリー"]
+        text = "\n".join(summary.values())
+        self.assertIn("IO ワーカー「Raised」", summary["B6"])
+        self.assertNotIn("IO ワーカー「Reduced」", summary["B6"])
+        self.assertNotRegex(text, r"ReducedPool」の実行中のスレッドが")
+        self.assertRegex(text, r"RaisedPool」の実行中のスレッドが")
+        self.assertIn("上限に対する使用率は最大 50%", "\n".join(sheets["グラフ"].values()))
+        self.assertNotIn("ヒューリスティックは 0 件", text)
+
+    def test_disjoint_http_windows_do_not_imply_continuous_load(self):
+        t = 1792800000
+        sheets = self._single_task("disjoint", {
+            "cli_undertow.csv": ("epoch,listener,request-count", [
+                (t, "a", 0), (t + 10, "a", 100), (t + 90, "b", 0), (t + 100, "b", 100)]),
+            "cpu_sched.csv": ("epoch,jboss_cpu_cores", [(t + i, 1) for i in range(0, 101, 10)]),
+        })
+        metrics = self._task_digest("disjoint")["metrics"]
+        self.assertEqual(200, metrics["req"])
+        self.assertNotIn("rps", metrics)
+        self.assertNotIn("msreq", metrics)
+        self.assertIn("リスナーごとに観測期間が異なる", "\n".join(sheets["サマリー"].values()))
+
+    def test_sparse_heap_and_idle_cpu_are_not_sizing_evidence(self):
+        t = 1792800000
+        sheets = self._single_task("sparse-sizing", {
+            "cli_jvm.csv": ("epoch,heap_max", [(t, 1024 ** 3)]),
+            "jvm_jstat_gc.csv": ("epoch,FGC,GCT", [(t, 0, 0)]),
+            "cpu_sched.csv": ("epoch,jboss_cpu_cores", [(t + i, i / 1000) for i in range(30)]),
+        })
+        digest = self._task_digest("sparse-sizing")
+        text = "\n".join(sheets["サマリー"].values())
+        self.assertNotIn("recxmx", digest["metrics"])
+        self.assertIn("判断できません", digest["eval"]["heapv"])
+        self.assertNotIn("ヒープの大きさ・GC・メモリ全体に問題はありません", text)
+        self.assertNotIn("最大ヒープが分からない", text)
+        self.assertNotIn("reccpu", digest["metrics"])
+        self.assertIn("負荷中の基準", text)
+
+    def test_top_missing_process_is_not_a_zero_cpu_sample(self):
+        t = 1792800000
+        self._single_task("top-missing", {
+            "os_top_summary.csv": ("epoch,cpu_id", [(t + s, 90) for s in (0, 5, 10, 15)]),
+            "os_top_process.csv": ("epoch,role,pid,cpu_pct", [
+                (t, "other", 11, 5), (t + 5, "jboss", 10, ""),
+                (t + 10, "jboss", 10, 0), (t + 15, "jboss", 10, 10)]),
+        })
+        metrics = self._task_digest("top-missing")["metrics"]
+        self.assertEqual(0.05, metrics["cpu"])
+        self.assertEqual(0.1, metrics["cpumax"])
+
+    def test_missing_wait_count_in_comparison_and_rebuild(self):
+        root = self.out.parent / "unmeasured-waits"
+        for task in ("task-one", "task-two"):
+            self._db_task(root, task, 20, 2, ["", ""])
+        out = root / "out"
+        run_report("-InputPath", root, "-OutputPath", out, "-NoItemGuide", "-NoRecommendedMetrics")
+        run_report("-SummaryFrom", out, "-SummaryAll")
+        summaries = list(out.rglob("perf_summary_*.xlsx"))
+        self.assertEqual(2, len(summaries))
+        for path in summaries:
+            text = "\n".join(read_sheets(path)["サマリー"].values())
+            self.assertIn("待ち件数が不明", text)
+            self.assertNotIn("期間の待ち 0 件", text)
+
+    def test_comparison_uses_each_tasks_own_limits(self):
+        root = self.out.parent / "different-limits"
+        t = 1792800000
+        for tid, cores, share, used, mem, heap in [
+                ("aaaa1111", 1, 0.5, 0.30, 700, 400), ("bbbb2222", 8, 3.25, 1.25, 3000, 1200)]:
+            for comp in ("front", "back"):
+                perf = root / "in" / comp / "logs" / "intra-web" / "mid" / tid / "perf"
+                perf.mkdir(parents=True)
+                write_csv(perf / "cpu_env.csv", "category,key,value", [
+                    ("ecs", "task_cpu_vcpu", cores), ("ecs", "container_cpu_units", int(share * 1024)),
+                    ("judgement", "share_vcpu", share), ("ecs", "task_memory_mib", mem * 2),
+                    ("ecs", "container_memory_mib", mem)])
+                write_csv(perf / "cpu_sched.csv", "epoch,jboss_cpu_cores", [(t, used), (t + 5, used)])
+                write_csv(perf / "cli_jvm.csv", "epoch,heap_max", [(t, heap * 1048576)])
+        out = root / "out"
+        run_report("-InputPath", root / "in", "-OutputPath", out, "-NoPremise", "-NoItemGuide",
+                   "-NoRecommendedMetrics")
+        text = "\n".join(read_sheets(next(out.rglob("perf_summary_*.xlsx")))["サマリー"].values())
+        # The larger task has the highest absolute demand but the smaller one has the highest ratios.
+        self.assertIn("0.60/1.00 vCPU (60%)", text)
+        self.assertNotIn("タスク定義の vCPU を 8.00 vCPU 以上に調整", text)
+        # Even without GC counters we can compare the estimated JVM footprint to the memory limit.
+        self.assertIn("840/700 MiB (120%)", text)
+        self.assertIn("1,680/1,400 MiB (120%)", text)
+        self.assertIn("OOM", text)
+
     def test_http_counter_window_and_cpu_coverage(self):
         t = 1792800000
         http = ("epoch,server,listener_type,listener,request-count,error-count", [
@@ -530,6 +680,8 @@ class ReportOverview(unittest.TestCase):
         metrics = self._task_digest("errors-only")["metrics"]
         self.assertEqual(3, metrics["err"])
         self.assertEqual(0, metrics["errp"])  # only listener a has both counters
+        self.assertNotIn("rps", metrics)
+        self.assertNotIn("全リスナーで計測区間がそろったときのピーク", "\n".join(sheets["サマリー"].values()))
         charts = "\n".join(sheets["グラフ"].values())
         self.assertIn("「main / http / b」で 3 件", charts)
         self.assertNotIn("HTTP 500 エラー (Undertow error-count) はありませんでした", charts)
