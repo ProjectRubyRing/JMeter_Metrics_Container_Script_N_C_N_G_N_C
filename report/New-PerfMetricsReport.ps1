@@ -8621,13 +8621,16 @@ pm_heapdump() (
     _pm_hd_tmp="$(mktemp -d "${PM_OUT}/leak/.heap-capture-XXXXXX")" || exit 1
     trap 'rm -rf "${_pm_hd_tmp}"' 0
     pm_log INFO "ヒープダンプを取得します (JVM は書き終わるまで止まります): ${_pm_hd}"
-    if pm_tool_exec "${PM_JPID}" GC.heap_dump -gz=1 "${_pm_hd_tmp}/dump.hprof.gz" >> "${PM_W}/jcmd.err" 2>&1 &&
-        [ -s "${_pm_hd_tmp}/dump.hprof.gz" ] &&
-        mv "${_pm_hd_tmp}/dump.hprof.gz" "${_pm_hd}"; then
+    command -v gzip >/dev/null 2>&1 || { pm_log WARN "gzip がないためダンプを検証できません"; exit 1; }
+    if LC_ALL=C pm_tool_exec "${PM_JPID}" GC.heap_dump -gz=1 "${_pm_hd_tmp}/dump.hprof.gz" > "${_pm_hd_tmp}/jcmd.out" 2>&1 &&
+        grep -q '^Heap dump file created' "${_pm_hd_tmp}/jcmd.out" &&
+        gzip -t "${_pm_hd_tmp}/dump.hprof.gz" &&
+        ln "${_pm_hd_tmp}/dump.hprof.gz" "${_pm_hd}"; then
         pm_log INFO "ヒープダンプを取得しました: ${_pm_hd}"
         echo "${_pm_hd}"
     else
-        pm_log WARN "ヒープダンプを取得できませんでした (詳細: ${PM_W}/jcmd.err)"
+        cat "${_pm_hd_tmp}/jcmd.out" >> "${PM_W}/jcmd.err"
+        pm_log WARN "ヒープダンプを取得・検証できませんでした (詳細: ${PM_W}/jcmd.err)"
         exit 1
     fi
 )
@@ -8677,6 +8680,7 @@ $LeakSampleScript = @'
 #     来歴付き取得: LEAK_TRIAL_ID=run01 LEAK_PHASE=before sh perf-leak.sh histo
 #     試験後は同じ trial ID で LEAK_PHASE=after。ECS v4 メタデータ、curl、jq が必要。
 #     .meta.tsv は対象データと同じディレクトリに保管する。ヒープダンプと一緒に共有先を制限する。
+#     ダンプの完全性検証には gzip が必要。手動で同条件を確認した旧形式の report のみ LEAK_TRUST_SNAPSHOTS=true。
 #     sh perf-leak.sh report [件数]   最初と最後のヒストグラムを比べ、増えたクラスを多い順に表示する (JVM は不要)
 #   環境変数 (タスク定義の environment で指定できる):
 #     LEAK_INTERVAL     ヒストグラムの間隔 (秒、既定 600)。毎回 Full GC (アプリの停止) を伴うため長めにする
@@ -8802,6 +8806,8 @@ leak_histo() {  # pid
     if [ -n "${LEAK_TRIAL_ID:-}" ]; then _f="${LEAK_OUT}/histo_${LEAK_PHASE:-unknown}_${_ep}.txt"; fi
     [ ! -e "${_f}" ] && [ ! -e "${_f}.meta.tsv" ] || return 1
     _tmp="$(mktemp -d "${LEAK_OUT}/.heap-capture-XXXXXX")" || return 1
+    _lock="${LEAK_OUT}/.heap-capture-${_f##*/}.lock"
+    if ! mkdir "${_lock}" 2>/dev/null; then rmdir "${_tmp}"; return 1; fi
     _ticks=""; [ -z "${LEAK_TRIAL_ID:-}" ] || _ticks="$(leak_start_ticks "$1")"
     _mode=live; [ -z "${_opt}" ] || _mode=all
     # shellcheck disable=SC2086
@@ -8809,8 +8815,9 @@ leak_histo() {  # pid
         leak_valid_histo "${_tmp}/histogram.txt" &&
         leak_write_meta "${_tmp}/meta.tsv" "$1" histogram "${_mode}" "${_ticks}" &&
         { [ ! -f "${_tmp}/meta.tsv" ] || mv "${_tmp}/meta.tsv" "${_f}.meta.tsv"; } &&
-        mv "${_tmp}/histogram.txt" "${_f}"; then
-        rmdir "${_tmp}"
+        ln "${_tmp}/histogram.txt" "${_f}"; then
+        rm -rf "${_tmp}"
+        rmdir "${_lock}"
         [ -s "${LEAK_OUT}/class_histo.csv" ] || echo "timestamp,epoch,pid,rank,instances,bytes,class" > "${LEAK_OUT}/class_histo.csv"
         awk -v ts="${_ts}" -v ep="${_ep}" -v pid="$1" -v top="${LEAK_TOP}" '
             $1 ~ /^[0-9]+:$/ && NF >= 4 {
@@ -8822,9 +8829,25 @@ leak_histo() {  # pid
     else
         rm -rf "${_tmp}"
         [ -e "${_f}" ] || rm -f "${_f}.meta.tsv"
+        rmdir "${_lock}"
         leak_log "GC.class_histogram に失敗しました (詳細: ${LEAK_OUT}/jcmd.err)"
         return 1
     fi
+}
+
+leak_snapshot_key() {
+    [ -f "$1" ] || return 1
+    LC_ALL=C awk -F '\t' '
+        NF != 2 || seen[$1]++ || $2 == "" { bad=1 }
+        { v[$1]=$2 }
+        END {
+            if (bad || v["schema"] != "1" || v["kind"] != "histogram" ||
+                (v["mode"] != "live" && v["mode"] != "all") ||
+                v["task_id"] == "" || v["container_id"] == "" || v["boot_id"] == "" ||
+                v["pid"] !~ /^[1-9][0-9]*$/ || v["jvm_start_ticks"] !~ /^[1-9][0-9]*$/ || v["trial_id"] == "") exit 1
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", v["task_id"], v["container_id"], v["boot_id"], v["pid"],
+                v["jvm_start_ticks"], v["trial_id"], v["mode"]
+        }' "$1"
 }
 
 # 最初と最後のヒストグラムを比べ、増えたバイト数の多い順に表示 (全件は growth_<最初>_<最後>.tsv)
@@ -8839,6 +8862,14 @@ leak_report() {  # [件数]
     done
     if [ -z "${_first}" ] || [ "${_e1}" = "${_e2}" ]; then
         echo "時刻が異なる完全なヒストグラムが 2 つ以上必要です (${LEAK_OUT}/histo_*.txt)" >&2
+        return 1
+    fi
+    if [ -e "${_first}.meta.tsv" ] || [ -e "${_last}.meta.tsv" ]; then
+        _keyA="$(leak_snapshot_key "${_first}.meta.tsv")" &&
+        _keyB="$(leak_snapshot_key "${_last}.meta.tsv")" &&
+        [ "${_keyA}" = "${_keyB}" ] || { leak_log "比較不能: 最初と最後の取得元、JVM、試験、採取条件が一致しません"; return 1; }
+    elif [ "${LEAK_TRUST_SNAPSHOTS:-false}" != true ]; then
+        leak_log "比較不能: 取得元情報がありません。手動で確認済みの場合のみ LEAK_TRUST_SNAPSHOTS=true を使ってください"
         return 1
     fi
     _out="${LEAK_OUT}/growth_${_e1}_${_e2}.tsv"
@@ -8856,20 +8887,27 @@ leak_heapdump() {  # pid
     _phase=""; [ -z "${LEAK_TRIAL_ID:-}" ] || _phase="_${LEAK_PHASE:-unknown}"
     _f="${LEAK_OUT}/heap${_phase}_$1_$(date -u '+%Y%m%d_%H%M%S').hprof.gz"
     [ ! -e "${_f}" ] && [ ! -e "${_f}.meta.tsv" ] || return 1
+    command -v gzip >/dev/null 2>&1 || { leak_log "gzip がないためダンプを検証できません"; return 1; }
     _tmp="$(mktemp -d "${LEAK_OUT}/.heap-capture-XXXXXX")" || return 1
+    _lock="${LEAK_OUT}/.heap-capture-${_f##*/}.lock"
+    if ! mkdir "${_lock}" 2>/dev/null; then rmdir "${_tmp}"; return 1; fi
     _ticks=""; [ -z "${LEAK_TRIAL_ID:-}" ] || _ticks="$(leak_start_ticks "$1")"
     leak_log "ヒープダンプを取得します: ${_f}"
-    if leak_jcmd "$1" GC.heap_dump -gz=1 "${_tmp}/dump.hprof.gz" >> "${LEAK_OUT}/jcmd.err" 2>&1 &&
-        [ -s "${_tmp}/dump.hprof.gz" ] &&
+    if LC_ALL=C leak_jcmd "$1" GC.heap_dump -gz=1 "${_tmp}/dump.hprof.gz" > "${_tmp}/jcmd.out" 2>&1 &&
+        grep -q '^Heap dump file created' "${_tmp}/jcmd.out" &&
+        gzip -t "${_tmp}/dump.hprof.gz" &&
         leak_write_meta "${_tmp}/meta.tsv" "$1" hprof live "${_ticks}" &&
         { [ ! -f "${_tmp}/meta.tsv" ] || mv "${_tmp}/meta.tsv" "${_f}.meta.tsv"; } &&
-        mv "${_tmp}/dump.hprof.gz" "${_f}"; then
-        rmdir "${_tmp}"
+        ln "${_tmp}/dump.hprof.gz" "${_f}"; then
+        rm -rf "${_tmp}"
+        rmdir "${_lock}"
         leak_log "ヒープダンプを取得しました: ${_f}"; echo "${_f}"
     else
+        cat "${_tmp}/jcmd.out" >> "${LEAK_OUT}/jcmd.err"
         rm -rf "${_tmp}"
         [ -e "${_f}" ] || rm -f "${_f}.meta.tsv"
-        leak_log "ヒープダンプを取得できませんでした (詳細: ${LEAK_OUT}/jcmd.err)"; return 1
+        rmdir "${_lock}"
+        leak_log "ヒープダンプを取得・検証できませんでした (詳細: ${LEAK_OUT}/jcmd.err)"; return 1
     fi
 }
 
