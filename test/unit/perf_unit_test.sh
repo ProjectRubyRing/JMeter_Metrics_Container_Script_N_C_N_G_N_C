@@ -447,9 +447,20 @@ EOF
   # 作業ディレクトリが出力先の下 (.work) になったとき: jboss-cli の FIFO (cli.in) を tar に入れると、
   # Windows の tar.exe (bsdtar) は FIFO を作れずに失敗し、レポートが展開できない
   mkdir -p "$T/cc/perf/.work"; mkfifo "$T/cc/perf/.work/cli.in"; echo x > "$T/cc/perf/.work/cli.out"
+  mkdir -p "$T/cc/perf/leak/.heap-capture-test"
+  for leak_artifact in done.hprof done.hprof.gz done.hprof.meta.tsv done.hprof.gz.meta.tsv pending.hprof.tmp pending.hprof.gz.partial pending.hprof.gz.part pending.hprof.inprogress; do
+    touch "$T/cc/perf/leak/$leak_artifact"
+  done
+  touch "$T/cc/perf/leak/.heap-capture-test/dump.hprof.gz" "$T/cc/perf/leak/histo_before.txt" "$T/cc/perf/leak/histo_before.txt.meta.tsv"
   pack_out="$(PERF_WORK_DIR="$T/no_such_work" PERF_OUTPUT_DIR="$T/cc/perf" timeout 60 sh -c '. "$1"; pm_pack no-jfr-csv' sh "$PM")"
   check "pack: 状態ファイルが無くても PERF_OUTPUT_DIR でアーカイブ作成できる" '[ -f "$pack_out" ]'
   check "pack: 作業ディレクトリ .work (FIFO を含む) を tar に入れず、CSV は入れる" 'tar -tf "$pack_out" > "$T/pack.list" && ! grep -q "\.work" "$T/pack.list" && grep -qx "perf/cpu_env.csv" "$T/pack.list"'
+  check "pack: HPROF とその来歴は既定で除外し、ヒストグラムと来歴は含める" \
+    '! grep -q "hprof\|\.heap-capture-" "$T/pack.list" && grep -qx "perf/leak/histo_before.txt" "$T/pack.list" && grep -qx "perf/leak/histo_before.txt.meta.tsv" "$T/pack.list"'
+  pack_hprof="$(PERF_PACK_HPROF=true PERF_WORK_DIR="$T/no_such_work" PERF_OUTPUT_DIR="$T/cc/perf" timeout 60 sh -c '. "$1"; pm_pack no-jfr-csv' sh "$PM")"
+  check "pack: 明示時だけ完成 HPROF とその来歴を含め、作業途中は除外する" \
+    'tar -tf "$pack_hprof" > "$T/pack.hprof.list" && ! grep -q "pending\|\.heap-capture-" "$T/pack.hprof.list" && grep -qx "perf/leak/done.hprof" "$T/pack.hprof.list" && grep -qx "perf/leak/done.hprof.gz" "$T/pack.hprof.list" && grep -qx "perf/leak/done.hprof.meta.tsv" "$T/pack.hprof.list" && grep -qx "perf/leak/done.hprof.gz.meta.tsv" "$T/pack.hprof.list"'
+
 
   echo "  [9] B7 / I2 / I3 / P3 / A8 / I5 の回帰試験"
   # I3: AWK / sed / pm_mask_args / pm_jcmd_run_masked の 9 語幹・引用符・空白区切り・空値・-p 非マスク

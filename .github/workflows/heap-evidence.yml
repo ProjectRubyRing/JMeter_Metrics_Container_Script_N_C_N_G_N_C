@@ -1,0 +1,44 @@
+name: Heap evidence regressions
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-report:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test report evidence through XLSX
+        run: |
+          $engine = (Get-Command '${{ matrix.shell }}').Source
+          python test/report/test_report_overview.py $engine -k 312
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test/report/test_csv_headers.py $engine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test raw and gzip integrity and graph fallback
+        run: |
+          $env:HPROF_TEST_POWERSHELL = (Get-Command '${{ matrix.shell }}').Source
+          python test/report/test_leak_hprof_integrity.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  collector:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash test/unit/perf_unit_test.sh gawk mawk
+      - run: bash test/unit/perf_hook_test.sh
+      - run: python3 test/report/check_report_script.py

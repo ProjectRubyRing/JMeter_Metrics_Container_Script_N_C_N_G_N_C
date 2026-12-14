@@ -13,7 +13,7 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.2)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.3)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -77,7 +77,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.2 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.3 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)
@@ -131,6 +131,9 @@ aws ecs execute-command --cluster <クラスター> --task <タスク ID> --cont
 | `perf-metrics.sh jfr-csv` | JFR を CSV (`jfr_*.csv`) に変換 (低い優先度で実行。試験の後に実行を推奨) |
 | `perf-metrics.sh stop` | 収集を止める (JFR は JBoss 側で記録を続ける) |
 | `perf-metrics.sh pack` | jfr-csv の後、perf/ を tar 1 ファイルにまとめる (.jfr は `PERF_PACK_JFR=true` のときだけ含める。作業ディレクトリ `.work` は含めない) |
+
+ヒープダンプ（`.hprof` / `.hprof.gz`）はアプリデータや資格情報を含むことがあるため、通常の `pack` から既定で除外します。意図的に回収するときだけ、承認済みの保管先・転送手段を確保し、`PERF_PACK_HPROF=true perf-metrics.sh pack` を使用してください。取得中のダンプは opt-in 時も除外されます。アーカイブやダンプを共有フォルダ・チケット・チャットへ添付しないでください。
+
 
 JBoss を止めると、JFR の記録は `perf/jfr/perf_<pid>_<日時>.jfr` に書き出されます。
 
@@ -255,7 +258,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
 | `-UseRecordedTime` | 時刻を PC のタイムゾーンに換算せず、コンテナで記録した時刻のまま表示する |
-| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.2 のものと一致するときだけ実行) |
+| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.3 のものと一致するときだけ実行) |
 | `-MaxRows` | 1 シートの最大行数 (既定 200000) |
 | `-Title` / `-Open` | タイトル / 作成後に Excel で開く |
 | `-ChartTimeUnit` | グラフ横軸 (時間軸) の目盛り間隔 (`auto` = 既定・自動 / `1h` = 1時間単位 / `3h` = 3時間単位 / `6h` = 6時間単位 / `12h` = 12時間単位。データは元の計測間隔のまま描画。`1h` 指定時は見やすいようグラフの横幅を広げた 1 列レイアウトに調整) |
@@ -337,7 +340,7 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 
 - **サマリー**: 「メモリリークの兆候（このブックのデータ）」で、使われ続けるメモリ (ヒープの GC の後に残る量・RSS・メタスペース・ロード済みのクラス数・スレッド数・ダイレクトバッファ・ファイル記述子) が期間の前半から後半に増えているかを観点ごとに判断します (期間の最初の 10% を除いた残りを 3 等分した最初と最後の部分の最小値を比べる。ヒープの基準は詳細分析の「メモリリークの確認」と同じ)。続く「原因のプログラムを特定するために必要なメトリクス」に、何が (どのクラスが) 増え、どのコードが作り、どこから参照されて離されないのかを特定するために追加で集めるデータ (クラス別ヒストグラムの時系列・JFR の OldObjectSample (GC ルートへの経路付き)・ヒープダンプ・NMT の差分・クラスローダーの内訳・スレッドダンプ・ファイル記述子の一覧) を、兆候から決めた優先度の順に載せます。リークの疑いか要確認のときは「次の一手」にも原因の特定を挙げます。
 - **「メモリリーク調査」シート** (グラフの次): このタスクの値 (クラスター・タスク ID・コンテナ名・出力先・jcmd のパス)、必要なコマンド (1-1 標準運用 = タスク定義で自動で集める設定、1-2 試験環境だけ = ECS Exec で手で取る jcmd のコマンド、1-3 解析 = PC で調べる PowerShell・jfr・Eclipse MAT のコマンド)、perf-metrics.sh で集める実装のサンプル 2 通り、2 つの方法の比較、結果の読み方、注意事項を載せます。コードは等幅のフォントで 1 行 = 1 セル (B 列) に置き、範囲を選んでコピーできます。
-  - **方法 1: いまの perf-metrics.sh に組み込む** — 収集 `leak` を追加する断片 (10 か所)。`PERF_COLLECTORS` に `leak` を足すと、`PERF_LEAK_INTERVAL` 秒 (既定 600) ごとに `GC.class_histogram` を取って `jvm_class_histo.csv`・`leak/histo_<epoch>.txt` に書き、`PERF_LEAK_JFR_EVERY` 回ごとに JFR (記録 perf-metrics) を GC ルートへの経路付きで `leak/` に書き出し、`PERF_LEAK_HEAPDUMP_AT` の時刻にヒープダンプ (`-gz=1`) を取り、`PERF_NMT` が有効なら NMT の差分も保存します。サブコマンド `heapdump`・`jfr-leak-dump` も足し、`pack` はヒープダンプを既定で含めません。
+  - **方法 1: いまの perf-metrics.sh に組み込む** — 収集 `leak` を追加する断片 (10 か所)。`PERF_COLLECTORS` に `leak` を足すと、`PERF_LEAK_INTERVAL` 秒 (既定 600) ごとに `GC.class_histogram` を取って `jvm_class_histo.csv`・`leak/histo_<epoch>.txt` に書き、`PERF_LEAK_JFR_EVERY` 回ごとに JFR (記録 perf-metrics) を GC ルートへの経路付きで `leak/` に書き出し、`PERF_LEAK_HEAPDUMP_AT` の時刻にヒープダンプ (`-gz=1`) を取り、`PERF_NMT` が有効なら NMT の差分も保存します。サブコマンド `heapdump`・`jfr-leak-dump` も足し、`pack` はヒープダンプを既定で含めません。現行の pack に実装済みです。
   - **方法 2: perf-metrics.sh と切り離した別のシェル `perf-leak.sh`** — メモリリークの調査に必要なデータだけを集める単独のスクリプト (全文)。エントリポイントの最後の `exec` の前に 4 行を足し、タスク定義の `PERF_LEAK_ENABLED=true` のときだけ `perf-leak.sh start` で JVM の起動を待ってから定期取得を始めます (出力は JBoss のログと同じ EFS のタスク専用ディレクトリの `leak/`)。`status`・`stop`・`histo`・`heapdump`・`jfr-dump`・`nmt-diff`・`report` (最初と最後のヒストグラムの比較。JVM は不要) を持ちます。
 - どちらも標準運用 (`readonlyRootFilesystem: true` のまま ECS Exec を使わない) で、起動時から自動で集めて EFS に書き出せます。サンプルは、Red Hat build of OpenJDK 21 (21.0.12) の UBI 9 の rootfs で、メモリリークするテスト用の JVM に対して動かし (ヒストグラム・GC ルートへの経路付きの JFR・ヒープダンプ・NMT の差分・JVM の終了で止まること・`pack` がヒープダンプを除くこと)、`dash -n`・ShellCheck で確かめました。シートの 1-2 のコマンドも、書いてあるとおりに 1 つのシェルで順に実行して確かめています。方法 1 の断片は perf-metrics.sh 3.3.1 の写しに当てて確かめました (このリポジトリの perf-metrics.sh は変更していません)。
 - 注意: `GC.class_histogram` は毎回 Full GC (アプリの停止) を伴い、ヒープダンプは JVM が止まり、利用者の個人情報を含み得ます。性能を評価する試験とは分けるか、取得の時刻を JMeter の結果と突き合わせて除いてください。
@@ -345,7 +348,11 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 **メモリリーク分析 (3.12.0、2026-12-14)**: ECS Exec 等で性能テストの実施前後に特定コンテナの `/mnt/logs/<front|back>/logs/<サービス>/mid/<タスクID>/perf/` 配下へ出力した実ファイル (`jcmd <PID> GC.class_histogram` の `.txt` および `jcmd <PID> GC.heap_dump` の `.hprof` / `.hprof.gz`) を読み込み、メモリリークしている疑いのあるプログラム・クラスファイルを自動特定します。出力条件画面の「11. メモリリーク調査の実行」または CLI の `-MemoryLeakAnalysis` で実行有無を制御できます (既定は実行しない)。
 
 - **対象コンテナの自動選別**: すべてのコンテナに出力するのではなく、対象ファイル (`GC.class_histogram` / `GC.heap_dump`) が存在するコンテナのブックにだけ「メモリリーク分析」シート・サマリー要約を追加し、対象ファイルがないコンテナでは自動で省略します。`-MemoryLeakAnalysis` が無効のときは `.hprof` / `.hprof.gz` のアーカイブ展開自体もスキップします。また CSV が無くヒストグラム・ヒープダンプだけが置かれた `perf/` ディレクトリも、`-MemoryLeakAnalysis` 指定時は単独で分析できます。
-- **`before` / `after` の柔軟な自動判定**: ファイル名中の `before` / `after` (`pre` / `post`・`テスト前` / `テスト後` も可) がどの位置にあっても (例: `before_heap_histogram_...txt`・`heap_histogram_..._after.txt`・`heap_before_...hprof`・`heap_..._after.hprof`) 自動認識してテスト前・テスト後をペアリングします。ファイル名に前後語が無い場合は HPROF ヘッダーの生成タイムスタンプ → ファイル名中の日時 (`yyyyMMdd_HHmmss` 等) → 更新日時の順に時系列判定します (前後ラベルと時刻が逆転している場合は警告を表示)。テスト前のみ / テスト後のみの単独ファイルでもスナップショット解析を行います。
+- **前後比較の条件 (3.12.1)**: 既定では取得時の `<ファイル名>.meta.tsv` で同一タスク・コンテナ・JVM起動・試験・取得条件（`live` / `all`）を確認できた場合にだけ比較します。方法2の `perf-leak.sh` をコピーし、`LEAK_OUT=<対象のperf/leak>`、`LEAK_TRIAL_ID=<試験ごとに一意なID>`、`LEAK_PHASE=before` または `after` を付けて `sh perf-leak.sh histo` または `sh perf-leak.sh heapdump` を実行できます。来歴付き取得はコンテナメタデータ v4・curl・jq・対象プロセスの /proc の読み取りを利用します。ファイルとメタデータは組で保管してください。
+  - 来歴未記録の既存ファイルは既定で単一時点のみです。手元で同一 JVM・試験・取得条件を確かめた旧データに限り、CLI の `-MemoryLeakAnalysis -TrustLeakSnapshots` で同種の比較を許可できます。メタデータ不正・不一致や逆転した時刻を上書きするオプションではありません。異種のスコア統合は来歴の一致と前後それぞれ5分以内の取得を確認した場合だけです。
+  - `perf/` と `perf/leak/` はともに調べます。未ラベルの既存ファイルを明示許可で比較する場合、時刻は来歴・HPROFのUTC・ファイル名の日時（記録時オフセット）・mtime の優先順です。信頼できる取得時刻のないファイルを暗黙で前後に当てはめません。
+  - ヒストグラムは末尾 Total と各行の合計を検証します。HPROF もレコード境界・終端・gzipの完全性を検証します。比較できない入力はシートに理由を表示し、定量判断に使用しません。HotSpot 固有の複数メンバー gzip は PowerShell 7 を推奨します。Windows PowerShell 5.1 で処理できない場合は、信頼できる gzip 実装で全メンバーを検証・展開した .hprof を使用してください。
+  - HPROF の浅いサイズ/保持サイズは JVM の配置を仮定した推定。ヒストグラムのバイト数と直接比較しません。ストリーミングモードでは実測していない到達可能量・保持量を空欄/未計測とし、詳細モードとの保持差分は出さないようにしています。Static の共有参照はどちらか一方に保持を帰属させません。
 - **「メモリリーク分析」シートの内容**:
   - **総合判定・分析サマリー / 検出・分析対象ファイル一覧**: 総合判定 (`■ リーク疑い（高）` / `▲ 要確認（増加傾向）` / `○ 顕著な増加なし` / `単一時点分析（前後比較なし）`) とヒープ全体の前後増減・使用ファイル・警告。
   - **メモリリーク疑い候補（プログラム・クラスファイル特定）**: ヒストグラム差分とヒープダンプ解析を統合スコア化し、業務アプリ / ミドルウェア / JDK を分類してソースクラス (`OuterClass`・`.java` 推定) や保持元 Static フィールド・GC ルート参照経路を提示します。

@@ -115,7 +115,7 @@ diff --git a/docker/base/perf-metrics.sh b/docker/base/perf-metrics.sh
 new file mode 100755
 --- /dev/null
 +++ b/docker/base/perf-metrics.sh
-@@ -0,0 +1,3718 @@
+@@ -0,0 +1,3777 @@
 +#!/bin/sh
 +# =============================================================================
 +# perf-metrics.sh
@@ -248,7 +248,10 @@ new file mode 100755
 +#        (validate-on-match、background-validation、background-validation-millis、
 +#        idle-timeout-minutes、use-fast-fail、no-tx-separate-pool)
 +# 3.3.1: CPU の取り分・クォータの精度を保ち、TID 再利用時に別スレッドとの差分を取らない。
-+PERF_METRICS_VERSION="3.3.1"
++# 3.3.2: JFR 変換で時系列・ホットメソッド・競合・I/O・VM 操作・環境の集計を JVM (起動時刻) ごとに分ける
++#        (再起動をまたいでも混ざらない・上書きされない)。対象の CSV には末尾に jvm_start_ms 列が付く
++# 3.3.3: HPROF は通常の pack に含めず、明示指定時のみ権限を絞ったアーカイブに含める
++PERF_METRICS_VERSION="3.3.3"
 +
 +# --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 +: "${PERF_METRICS_ENABLED:=false}"
@@ -2887,6 +2890,19 @@ new file mode 100755
 +            "jfr_io.csv", "jfr_vm_operations.csv", "jfr_env.csv", "jfr_summary.csv"
 +    };
 +
++    // JVM ごとの集計 (時系列・ホットメソッド・競合・I/O・VM 操作・環境)。ファイル単位に貯めてから
++    // mergeAgg で JVM (起動時刻) ごとに統合する。GC の GC_HEAP と同じ考え方で、再起動をまたいでも混ざらない
++    static final class JvmData {
++        final TreeMap<Long, Map<String, Double>> stats = new TreeMap<>();
++        final Map<String, Long> hot = new HashMap<>();
++        long hotTotal = 0;
++        final Map<String, double[]> cont = new HashMap<>();            // count, total ms, max ms
++        final Map<String, double[]> io = new HashMap<>();              // count, total ms, max ms, bytes
++        final Map<String, double[]> vmops = new HashMap<>();           // count, total ms, max ms
++        final LinkedHashMap<String, String> env = new LinkedHashMap<>();
++        Long startMs = null;
++    }
++
 +    static final class FileData {
 +        final Path path;
 +        final int index;
@@ -2896,21 +2912,16 @@ new file mode 100755
 +        Long jvmStartMs = null;
 +        final List<Object[]> gcEvents = new ArrayList<>();
 +        final Map<Long, double[]> gcHeap = new HashMap<>();
++        final JvmData agg = new JvmData();
 +        FileData(Path path, int index, String pid) { this.path = path; this.index = index; this.pid = pid; }
 +    }
 +
 +    static long interval = 10;
 +    static int nextFileIdx = 0;
-+    static final TreeMap<Long, Map<String, Double>> STATS = new TreeMap<>();
 +    static final Map<String, double[]> GC_HEAP = new HashMap<>();        // scope:gcId -> before, after, committed (bytes)
 +    static final List<Object[]> GC_EVENTS = new ArrayList<>();           // start, gcId, name, cause, sum, longest, duration, heapKey, jvmStartMs
-+    static final Map<String, Long> HOT = new HashMap<>();
-+    static long hotTotal = 0;
-+    static final Map<String, double[]> CONT = new HashMap<>();           // count, total ms, max ms
-+    static final Map<String, double[]> IO = new HashMap<>();             // count, total ms, max ms, bytes
-+    static final Map<String, double[]> VMOPS = new HashMap<>();          // count, total ms, max ms
-+    static final Map<String, long[]> TYPES = new TreeMap<>();            // count, first epoch, last epoch
-+    static final LinkedHashMap<String, String> ENV = new LinkedHashMap<>();
++    static final Map<String, JvmData> JVMS = new LinkedHashMap<>();      // scope (mergeGc と同じ) -> JVM ごとの集計
++    static final Map<String, long[]> TYPES = new TreeMap<>();            // count, first epoch, last epoch (全 JVM 合算のまま)
 +    static final List<String[]> FILES = new ArrayList<>();
 +
 +    public static void main(String[] args) {
@@ -3090,6 +3101,7 @@ new file mode 100755
 +        }
 +        if (fd.jvmStartMs == null && fallbackStartMs != null) fd.jvmStartMs = fallbackStartMs;
 +        mergeGc(fd);
++        mergeAgg(fd);
 +        FILES.add(new String[] { f.toString(), String.valueOf(fsize(f)), String.valueOf(fd.events), fd.status });
 +        return fd;
 +    }
@@ -3111,6 +3123,33 @@ new file mode 100755
 +        }
 +    }
 +
++    // ファイル単位に貯めた集計を、JVM (起動時刻。取れなければファイル) ごとに統合する。
++    // 時系列と環境は同じ JVM の中では後から読んだファイルの値で上書きし (チャンクの続き)、
++    // 件数・時間・バイトは加算、最大は大きい方を取る。別の JVM の値とは混ぜない
++    static void mergeAgg(FileData fd) {
++        String scope = fd.jvmStartMs != null ? ("s:" + fd.jvmStartMs) : ("f:" + fd.index);
++        JvmData d = JVMS.computeIfAbsent(scope, k -> new JvmData());
++        if (d.startMs == null) d.startMs = fd.jvmStartMs;
++        for (Map.Entry<Long, Map<String, Double>> en : fd.agg.stats.entrySet()) {
++            Map<String, Double> b = d.stats.computeIfAbsent(en.getKey(), k -> new HashMap<>());
++            b.putAll(en.getValue());
++        }
++        for (Map.Entry<String, Long> en : fd.agg.hot.entrySet()) d.hot.merge(en.getKey(), en.getValue(), Long::sum);
++        d.hotTotal += fd.agg.hotTotal;
++        mergeAggMap(d.cont, fd.agg.cont);
++        mergeAggMap(d.io, fd.agg.io);
++        mergeAggMap(d.vmops, fd.agg.vmops);
++        d.env.putAll(fd.agg.env);
++    }
++
++    static void mergeAggMap(Map<String, double[]> dst, Map<String, double[]> src) {
++        for (Map.Entry<String, double[]> en : src.entrySet()) {
++            double[] a = dst.computeIfAbsent(en.getKey(), k -> new double[] { 0, 0, 0, 0 });
++            double[] s = en.getValue();
++            a[0] += s[0]; a[1] += s[1]; a[2] = Math.max(a[2], s[2]); a[3] += s[3];
++        }
++    }
++
 +    static long fsize(Path f) { try { return Files.size(f); } catch (IOException e) { return -1; } }
 +
 +    static void handle(RecordedEvent e, FileData fd) {
@@ -3120,44 +3159,44 @@ new file mode 100755
 +        t[0]++; t[1] = Math.min(t[1], ep); t[2] = Math.max(t[2], ep);
 +        switch (type) {
 +            case "jdk.CPULoad":
-+                put(ep, "jvm_user_pct", pct(e, "jvmUser")); put(ep, "jvm_system_pct", pct(e, "jvmSystem")); put(ep, "machine_total_pct", pct(e, "machineTotal"));
++                put(fd, ep, "jvm_user_pct", pct(e, "jvmUser")); put(fd, ep, "jvm_system_pct", pct(e, "jvmSystem")); put(fd, ep, "machine_total_pct", pct(e, "machineTotal"));
 +                break;
 +            case "jdk.JavaThreadStatistics":
-+                put(ep, "threads_active", num(e, "activeCount")); put(ep, "threads_daemon", num(e, "daemonCount"));
-+                put(ep, "threads_peak", num(e, "peakCount")); put(ep, "threads_accumulated", num(e, "accumulatedCount"));
++                put(fd, ep, "threads_active", num(e, "activeCount")); put(fd, ep, "threads_daemon", num(e, "daemonCount"));
++                put(fd, ep, "threads_peak", num(e, "peakCount")); put(fd, ep, "threads_accumulated", num(e, "accumulatedCount"));
 +                break;
 +            case "jdk.ClassLoadingStatistics":
-+                put(ep, "classes_loaded", num(e, "loadedClassCount")); put(ep, "classes_unloaded", num(e, "unloadedClassCount"));
++                put(fd, ep, "classes_loaded", num(e, "loadedClassCount")); put(fd, ep, "classes_unloaded", num(e, "unloadedClassCount"));
 +                break;
 +            case "jdk.CompilerStatistics":
-+                put(ep, "compiles", num(e, "compileCount")); put(ep, "osr_compiles", num(e, "osrCompileCount"));
-+                put(ep, "bailouts", num(e, "bailoutCount")); put(ep, "invalidated", num(e, "invalidatedCount"));
-+                put(ep, "compile_time_ms", ms(e, "totalTimeSpent")); put(ep, "nmethod_code_mb", mb(e, "nmethodCodeSize"));
++                put(fd, ep, "compiles", num(e, "compileCount")); put(fd, ep, "osr_compiles", num(e, "osrCompileCount"));
++                put(fd, ep, "bailouts", num(e, "bailoutCount")); put(fd, ep, "invalidated", num(e, "invalidatedCount"));
++                put(fd, ep, "compile_time_ms", ms(e, "totalTimeSpent")); put(fd, ep, "nmethod_code_mb", mb(e, "nmethodCodeSize"));
 +                break;
 +            case "jdk.CodeCacheStatistics": {
 +                // one event per code heap segment; summed per interval when written
 +                String bt = str(e, "codeBlobType");
-+                put(ep, "cc_free." + bt, mb(e, "unallocatedCapacity")); put(ep, "cc_full." + bt, num(e, "fullCount"));
++                put(fd, ep, "cc_free." + bt, mb(e, "unallocatedCapacity")); put(fd, ep, "cc_full." + bt, num(e, "fullCount"));
 +                break;
 +            }
 +            case "jdk.ExceptionStatistics":
-+                put(ep, "throwables", num(e, "throwables"));
++                put(fd, ep, "throwables", num(e, "throwables"));
 +                break;
 +            case "jdk.ThreadContextSwitchRate":
-+                put(ep, "ctx_switch_per_sec", num(e, "switchRate"));
++                put(fd, ep, "ctx_switch_per_sec", num(e, "switchRate"));
 +                break;
 +            case "jdk.ResidentSetSize":
-+                put(ep, "rss_mb", mb(e, "size")); put(ep, "rss_peak_mb", mb(e, "peak"));
++                put(fd, ep, "rss_mb", mb(e, "size")); put(fd, ep, "rss_peak_mb", mb(e, "peak"));
 +                break;
 +            case "jdk.DirectBufferStatistics":
-+                put(ep, "direct_buffer_count", num(e, "count")); put(ep, "direct_buffer_used_mb", mb(e, "memoryUsed"));
++                put(fd, ep, "direct_buffer_count", num(e, "count")); put(fd, ep, "direct_buffer_used_mb", mb(e, "memoryUsed"));
 +                break;
 +            case "jdk.NativeMemoryUsageTotal":
-+                put(ep, "nmt_reserved_mb", mb(e, "reserved")); put(ep, "nmt_committed_mb", mb(e, "committed"));
++                put(fd, ep, "nmt_reserved_mb", mb(e, "reserved")); put(fd, ep, "nmt_committed_mb", mb(e, "committed"));
 +                break;
 +            case "jdk.ContainerCPUThrottling":
-+                put(ep, "throttled_slices", num(e, "cpuThrottledSlices")); put(ep, "elapsed_slices", num(e, "cpuElapsedSlices"));
-+                put(ep, "throttled_ms", ms(e, "cpuThrottledTime"));
++                put(fd, ep, "throttled_slices", num(e, "cpuThrottledSlices")); put(fd, ep, "elapsed_slices", num(e, "cpuElapsedSlices"));
++                put(fd, ep, "throttled_ms", ms(e, "cpuThrottledTime"));
 +                break;
 +            case "jdk.GarbageCollection":
 +                fd.gcEvents.add(new Object[] { e.getStartTime(), num(e, "gcId"), str(e, "name"), str(e, "cause"),
@@ -3178,51 +3217,51 @@ new file mode 100755
 +                RecordedStackTrace st = e.getStackTrace();
 +                if (st == null || st.getFrames().isEmpty()) break;
 +                String m = method(st.getFrames().get(0));
-+                HOT.merge(m, 1L, Long::sum);
-+                hotTotal++;
++                fd.agg.hot.merge(m, 1L, Long::sum);
++                fd.agg.hotTotal++;
 +                break;
 +            }
-+            case "jdk.JavaMonitorEnter": agg(CONT, "monitor-enter\t" + cls(e, "monitorClass") + "\t" + site(e), e, -1); break;
++            case "jdk.JavaMonitorEnter": agg(fd.agg.cont, "monitor-enter\t" + cls(e, "monitorClass") + "\t" + site(e), e, -1); break;
 +            case "jdk.ThreadPark": {
 +                // idle pool threads waiting for work and periodic timers are not contention
 +                String s = site(e);
-+                if (!idle(e, s)) agg(CONT, "thread-park\t" + cls(e, "parkedClass") + "\t" + s, e, -1);
++                if (!idle(e, s)) agg(fd.agg.cont, "thread-park\t" + cls(e, "parkedClass") + "\t" + s, e, -1);
 +                break;
 +            }
-+            case "jdk.SocketRead": agg(IO, "socket-read\t" + hostPort(e), e, numOr(e, "bytesRead")); break;
-+            case "jdk.SocketWrite": agg(IO, "socket-write\t" + hostPort(e), e, numOr(e, "bytesWritten")); break;
-+            case "jdk.FileRead": agg(IO, "file-read\t" + str(e, "path"), e, numOr(e, "bytesRead")); break;
-+            case "jdk.FileWrite": agg(IO, "file-write\t" + str(e, "path"), e, numOr(e, "bytesWritten")); break;
-+            case "jdk.ExecuteVMOperation": agg(VMOPS, "vm-operation\t" + str(e, "operation") + (bool(e, "safepoint") ? " (safepoint)" : ""), e, -1); break;
-+            case "jdk.SafepointBegin": agg(VMOPS, "safepoint\tsafepoint", e, -1); break;
++            case "jdk.SocketRead": agg(fd.agg.io, "socket-read\t" + hostPort(e), e, numOr(e, "bytesRead")); break;
++            case "jdk.SocketWrite": agg(fd.agg.io, "socket-write\t" + hostPort(e), e, numOr(e, "bytesWritten")); break;
++            case "jdk.FileRead": agg(fd.agg.io, "file-read\t" + str(e, "path"), e, numOr(e, "bytesRead")); break;
++            case "jdk.FileWrite": agg(fd.agg.io, "file-write\t" + str(e, "path"), e, numOr(e, "bytesWritten")); break;
++            case "jdk.ExecuteVMOperation": agg(fd.agg.vmops, "vm-operation\t" + str(e, "operation") + (bool(e, "safepoint") ? " (safepoint)" : ""), e, -1); break;
++            case "jdk.SafepointBegin": agg(fd.agg.vmops, "safepoint\tsafepoint", e, -1); break;
 +            case "jdk.ContainerConfiguration":
 +                for (String k : new String[] { "containerType", "cpuSlicePeriod", "cpuQuota", "cpuShares", "effectiveCpuCount",
 +                        "memorySoftLimit", "memoryLimit", "swapMemoryLimit", "hostTotalMemory", "hostTotalSwapMemory" })
-+                    env("container", k, e, k);
++                    env(fd, "container", k, e, k);
 +                break;
 +            case "jdk.CPUInformation":
-+                env("cpu", "cpu", e, "cpu"); env("cpu", "sockets", e, "sockets"); env("cpu", "cores", e, "cores"); env("cpu", "hwThreads", e, "hwThreads");
++                env(fd, "cpu", "cpu", e, "cpu"); env(fd, "cpu", "sockets", e, "sockets"); env(fd, "cpu", "cores", e, "cores"); env(fd, "cpu", "hwThreads", e, "hwThreads");
 +                break;
 +            case "jdk.GCConfiguration":
 +                for (String k : new String[] { "youngCollector", "oldCollector", "parallelGCThreads", "concurrentGCThreads", "usesDynamicGCThreads", "pauseTarget", "gcTimeRatio" })
-+                    env("gc", k, e, k);
++                    env(fd, "gc", k, e, k);
 +                break;
 +            case "jdk.GCHeapConfiguration":
-+                for (String k : new String[] { "minSize", "maxSize", "initialSize", "usesCompressedOops", "heapAddressBits", "objectAlignment" }) env("heap", k, e, k);
++                for (String k : new String[] { "minSize", "maxSize", "initialSize", "usesCompressedOops", "heapAddressBits", "objectAlignment" }) env(fd, "heap", k, e, k);
 +                break;
 +            case "jdk.CompilerConfiguration":
-+                env("compiler", "threadCount", e, "threadCount"); env("compiler", "tieredCompilation", e, "tieredCompilation");
++                env(fd, "compiler", "threadCount", e, "threadCount"); env(fd, "compiler", "tieredCompilation", e, "tieredCompilation");
 +                break;
 +            case "jdk.JVMInformation": {
 +                Long sm = extractJvmStartMs(e);
 +                if (sm != null && fd.jvmStartMs == null) fd.jvmStartMs = sm;
-+                env("jvm", "jvmName", e, "jvmName"); env("jvm", "jvmVersion", e, "jvmVersion"); env("jvm", "pid", e, "pid");
-+                env("jvm", "jvmStartTime", e, "jvmStartTime"); env("jvm", "jvmFlags", e, "jvmFlags"); env("jvm", "jvmArguments", e, "jvmArguments");
++                env(fd, "jvm", "jvmName", e, "jvmName"); env(fd, "jvm", "jvmVersion", e, "jvmVersion"); env(fd, "jvm", "pid", e, "pid");
++                env(fd, "jvm", "jvmStartTime", e, "jvmStartTime"); env(fd, "jvm", "jvmFlags", e, "jvmFlags"); env(fd, "jvm", "jvmArguments", e, "jvmArguments");
 +                break;
 +            }
-+            case "jdk.OSInformation": env("os", "osVersion", e, "osVersion"); break;
-+            case "jdk.VirtualizationInformation": env("os", "virtualization", e, "name"); break;
-+            case "jdk.PhysicalMemory": env("os", "totalSize", e, "totalSize"); break;
++            case "jdk.OSInformation": env(fd, "os", "osVersion", e, "osVersion"); break;
++            case "jdk.VirtualizationInformation": env(fd, "os", "virtualization", e, "name"); break;
++            case "jdk.PhysicalMemory": env(fd, "os", "totalSize", e, "totalSize"); break;
 +            default: break;
 +        }
 +    }
@@ -3290,9 +3329,9 @@ new file mode 100755
 +        if (st != null) for (RecordedFrame fr : st.getFrames()) { String m = method(fr); for (String p : IDLE_FRAMES) if (m.startsWith(p)) return true; }
 +        return false;
 +    }
-+    static void put(long ep, String k, Double v) {
++    static void put(FileData fd, long ep, String k, Double v) {
 +        if (v == null || v.isNaN()) return;
-+        STATS.computeIfAbsent(ep - Math.floorMod(ep, interval), x -> new HashMap<>()).put(k, v);
++        fd.agg.stats.computeIfAbsent(ep - Math.floorMod(ep, interval), x -> new HashMap<>()).put(k, v);
 +    }
 +    static void agg(Map<String, double[]> m, String key, RecordedEvent e, double bytes) {
 +        double d = e.getDuration().toNanos() / 1e6;
@@ -3310,14 +3349,14 @@ new file mode 100755
 +        m.appendTail(sb);
 +        return sb.toString();
 +    }
-+    static void env(String cat, String key, RecordedEvent e, String f) {
++    static void env(FileData fd, String cat, String key, RecordedEvent e, String f) {
 +        Object v = val(e, f);
 +        if (v == null) return;
 +        if (v instanceof Number && (((Number) v).longValue() == Long.MIN_VALUE || ((Number) v).longValue() == Long.MAX_VALUE)) return;
 +        String s = String.valueOf(v);
 +        if (f.equals("jvmStartTime")) { try { s = ts(e.getInstant(f).getEpochSecond()); } catch (RuntimeException ex) { /* keep the raw value */ } }
 +        if (f.equals("jvmArguments") || f.equals("jvmFlags")) s = maskSecrets(s);
-+        ENV.put(cat + "\t" + key, s);
++        fd.agg.env.put(cat + "\t" + key, s);
 +    }
 +
 +    // ---- output
@@ -3390,36 +3429,39 @@ new file mode 100755
 +                "classes_loaded", "classes_unloaded", "compiles", "osr_compiles", "bailouts", "invalidated", "compile_time_ms", "nmethod_code_mb",
 +                "code_cache_free_mb", "code_cache_full_count", "throwables", "ctx_switch_per_sec", "rss_mb", "rss_peak_mb",
 +                "direct_buffer_count", "direct_buffer_used_mb", "nmt_reserved_mb", "nmt_committed_mb", "throttled_slices", "elapsed_slices", "throttled_ms" };
-+        Set<String> allCcFree = new HashSet<>(), allCcFull = new HashSet<>();
-+        for (Map<String, Double> v : STATS.values()) {
-+            for (String k : v.keySet()) {
-+                if (k.startsWith("cc_free.")) allCcFree.add(k);
-+                else if (k.startsWith("cc_full.")) allCcFull.add(k);
-+            }
-+        }
-+        Map<String, Double> lastCcFree = new HashMap<>(), lastCcFull = new HashMap<>();
 +        try (BufferedWriter w = open(dir, "jfr_stats.csv")) {
-+            line(w, "timestamp,epoch," + String.join(",", sc));
-+            for (Map.Entry<Long, Map<String, Double>> en : STATS.entrySet()) {
-+                Map<String, Double> v = en.getValue();
-+                boolean hasFree = false, hasFull = false;
-+                for (Map.Entry<String, Double> x : v.entrySet()) {
-+                    if (x.getKey().startsWith("cc_free.")) { lastCcFree.put(x.getKey(), x.getValue()); hasFree = true; }
-+                    else if (x.getKey().startsWith("cc_full.")) { lastCcFull.put(x.getKey(), x.getValue()); hasFull = true; }
++            line(w, "timestamp,epoch," + String.join(",", sc) + ",jvm_start_ms");
++            for (JvmData jd : JVMS.values()) {
++                Set<String> allCcFree = new HashSet<>(), allCcFull = new HashSet<>();
++                for (Map<String, Double> v : jd.stats.values()) {
++                    for (String k : v.keySet()) {
++                        if (k.startsWith("cc_free.")) allCcFree.add(k);
++                        else if (k.startsWith("cc_full.")) allCcFull.add(k);
++                    }
 +                }
-+                if (hasFree && lastCcFree.size() == allCcFree.size()) {
-+                    double free = 0;
-+                    for (double d : lastCcFree.values()) free += d;
-+                    v.put("code_cache_free_mb", free);
++                Map<String, Double> lastCcFree = new HashMap<>(), lastCcFull = new HashMap<>();
++                for (Map.Entry<Long, Map<String, Double>> en : jd.stats.entrySet()) {
++                    Map<String, Double> v = en.getValue();
++                    boolean hasFree = false, hasFull = false;
++                    for (Map.Entry<String, Double> x : v.entrySet()) {
++                        if (x.getKey().startsWith("cc_free.")) { lastCcFree.put(x.getKey(), x.getValue()); hasFree = true; }
++                        else if (x.getKey().startsWith("cc_full.")) { lastCcFull.put(x.getKey(), x.getValue()); hasFull = true; }
++                    }
++                    if (hasFree && lastCcFree.size() == allCcFree.size()) {
++                        double free = 0;
++                        for (double d : lastCcFree.values()) free += d;
++                        v.put("code_cache_free_mb", free);
++                    }
++                    if (hasFull && lastCcFull.size() == allCcFull.size()) {
++                        double full = 0;
++                        for (double d : lastCcFull.values()) full += d;
++                        v.put("code_cache_full_count", full);
++                    }
++                    StringBuilder b = new StringBuilder(ts(en.getKey())).append(",").append(en.getKey());
++                    for (String k : sc) b.append(",").append(n(v.get(k)));
++                    b.append(",").append(jd.startMs == null ? "" : String.valueOf(jd.startMs));
++                    line(w, b.toString());
 +                }
-+                if (hasFull && lastCcFull.size() == allCcFull.size()) {
-+                    double full = 0;
-+                    for (double d : lastCcFull.values()) full += d;
-+                    v.put("code_cache_full_count", full);
-+                }
-+                StringBuilder b = new StringBuilder(ts(en.getKey())).append(",").append(en.getKey());
-+                for (String k : sc) b.append(",").append(n(v.get(k)));
-+                line(w, b.toString());
 +            }
 +            w.flush();
 +        }
@@ -3440,24 +3482,29 @@ new file mode 100755
 +            w.flush();
 +        }
 +        try (BufferedWriter w = open(dir, "jfr_hot_methods.csv")) {
-+            line(w, "rank,method,samples,pct");
-+            List<Map.Entry<String, Long>> l = new ArrayList<>(HOT.entrySet());
-+            l.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
-+            int r = 0;
-+            for (Map.Entry<String, Long> en : l) {
-+                if (++r > 50) break;
-+                line(w, r + "," + q(en.getKey()) + "," + en.getValue() + "," + n(hotTotal == 0 ? null : 100.0 * en.getValue() / hotTotal));
++            line(w, "rank,method,samples,pct,jvm_start_ms");
++            for (JvmData jd : JVMS.values()) {
++                List<Map.Entry<String, Long>> l = new ArrayList<>(jd.hot.entrySet());
++                l.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
++                int r = 0;
++                for (Map.Entry<String, Long> en : l) {
++                    if (++r > 50) break;
++                    line(w, r + "," + q(en.getKey()) + "," + en.getValue() + "," + n(jd.hotTotal == 0 ? null : 100.0 * en.getValue() / jd.hotTotal)
++                            + "," + (jd.startMs == null ? "" : String.valueOf(jd.startMs)));
++                }
 +            }
 +            w.flush();
 +        }
-+        writeAgg(dir, "jfr_contention.csv", "rank,kind,class,site,count,total_ms,max_ms", CONT, 3, false);
-+        writeAgg(dir, "jfr_io.csv", "rank,kind,target,count,total_ms,max_ms,bytes", IO, 2, true);
-+        writeAgg(dir, "jfr_vm_operations.csv", "rank,kind,operation,count,total_ms,max_ms", VMOPS, 2, false);
++        writeAgg(dir, "jfr_contention.csv", "rank,kind,class,site,count,total_ms,max_ms", 3, false, 0);
++        writeAgg(dir, "jfr_io.csv", "rank,kind,target,count,total_ms,max_ms,bytes", 2, true, 1);
++        writeAgg(dir, "jfr_vm_operations.csv", "rank,kind,operation,count,total_ms,max_ms", 2, false, 2);
 +        try (BufferedWriter w = open(dir, "jfr_env.csv")) {
-+            line(w, "category,key,value");
-+            for (Map.Entry<String, String> en : ENV.entrySet()) {
-+                String[] k = en.getKey().split("\t", 2);
-+                line(w, q(k[0]) + "," + q(k[1]) + "," + q(en.getValue()));
++            line(w, "category,key,value,jvm_start_ms");
++            for (JvmData jd : JVMS.values()) {
++                for (Map.Entry<String, String> en : jd.env.entrySet()) {
++                    String[] k = en.getKey().split("\t", 2);
++                    line(w, q(k[0]) + "," + q(k[1]) + "," + q(en.getValue()) + "," + (jd.startMs == null ? "" : String.valueOf(jd.startMs)));
++                }
 +            }
 +            w.flush();
 +        }
@@ -3470,21 +3517,26 @@ new file mode 100755
 +        }
 +    }
 +
-+    static void writeAgg(Path dir, String name, String header, Map<String, double[]> m, int keyCols, boolean withBytes) throws IOException {
++    // which: 0 = 競合 (cont)、1 = I/O (io)、2 = VM 操作 (vmops)。順位は JVM ごとに付け直す
++    static void writeAgg(Path dir, String name, String header, int keyCols, boolean withBytes, int which) throws IOException {
 +        try (BufferedWriter w = open(dir, name)) {
-+            line(w, header);
-+            List<Map.Entry<String, double[]>> l = new ArrayList<>(m.entrySet());
-+            l.sort((a, b) -> Double.compare(b.getValue()[1], a.getValue()[1]));
-+            int r = 0;
-+            for (Map.Entry<String, double[]> en : l) {
-+                if (++r > 100) break;
-+                String[] k = en.getKey().split("\t", -1);
-+                StringBuilder b = new StringBuilder().append(r);
-+                for (int i = 0; i < keyCols; i++) b.append(",").append(q(i < k.length ? k[i] : ""));
-+                double[] a = en.getValue();
-+                b.append(",").append(n(a[0])).append(",").append(n(a[1])).append(",").append(n(a[2]));
-+                if (withBytes) b.append(",").append(a[3] > 0 ? n(a[3]) : "");
-+                line(w, b.toString());
++            line(w, header + ",jvm_start_ms");
++            for (JvmData jd : JVMS.values()) {
++                Map<String, double[]> m = which == 0 ? jd.cont : which == 1 ? jd.io : jd.vmops;
++                List<Map.Entry<String, double[]>> l = new ArrayList<>(m.entrySet());
++                l.sort((a, b) -> Double.compare(b.getValue()[1], a.getValue()[1]));
++                int r = 0;
++                for (Map.Entry<String, double[]> en : l) {
++                    if (++r > 100) break;
++                    String[] k = en.getKey().split("\t", -1);
++                    StringBuilder b = new StringBuilder().append(r);
++                    for (int i = 0; i < keyCols; i++) b.append(",").append(q(i < k.length ? k[i] : ""));
++                    double[] a = en.getValue();
++                    b.append(",").append(n(a[0])).append(",").append(n(a[1])).append(",").append(n(a[2]));
++                    if (withBytes) b.append(",").append(a[3] > 0 ? n(a[3]) : "");
++                    b.append(",").append(jd.startMs == null ? "" : String.valueOf(jd.startMs));
++                    line(w, b.toString());
++                }
 +            }
 +            w.flush();
 +        }
@@ -3735,7 +3787,7 @@ new file mode 100755
 +        _pm_cand="${_pm_par}/perf_${_pm_pbase}_$(date '+%Y%m%d_%H%M%S')_$$_$(pm_rand8)${_pm_ext}"
 +        [ -e "${_pm_cand}" ] && continue
 +        _pm_pt="${_pm_cand}.partial.$$"
-+        if ( set -C; : > "${_pm_pt}" ) 2>/dev/null; then
++        if ( set -C; if [ "${PERF_PACK_HPROF:-false}" = true ]; then umask 077; fi; : > "${_pm_pt}" ) 2>/dev/null; then
 +            _pm_final="${_pm_cand}"
 +            _pm_partial="${_pm_pt}"
 +            break
@@ -3748,16 +3800,23 @@ new file mode 100755
 +    # 作業ディレクトリ .work と .perf-metrics.work ポインタは含めない。
 +    # jboss-cli の FIFO (cli.in) が入ると、Windows の tar.exe (bsdtar) は FIFO を作れずに失敗し、
 +    # レポートがその tar を展開できない
-+    _pm_ex="--exclude=.work --exclude=.perf-metrics.work"
-+    # .jfr (大きい) は PERF_PACK_JFR=true のときだけ含める (CSV に変換済みのため)
-+    [ "${PERF_PACK_JFR:-false}" = true ] || _pm_ex="${_pm_ex} --exclude=*.jfr"
++    set -- '--exclude=.work' '--exclude=.perf-metrics.work'
++    # .jfr は CSV に変換済みのため、既定では除外。
++    [ "${PERF_PACK_JFR:-false}" = true ] || set -- "$@" '--exclude=*.jfr'
++    # 取得中に作るディレクトリや未完了ファイルは、明示指定時もパックに含めない。
++    _pm_dump_glob='*.[hH][pP][rR][oO][fF]'
++    set -- "$@" '--exclude=.heap-capture-*'
++    for _pm_suffix in tmp partial part inprogress; do
++        set -- "$@" "--exclude=${_pm_dump_glob}.${_pm_suffix}" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}"             "--exclude=${_pm_dump_glob}.${_pm_suffix}.*" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}.*"
++    done
++    if [ "${PERF_PACK_HPROF:-false}" != true ]; then
++        set -- "$@" "--exclude=${_pm_dump_glob}" "--exclude=${_pm_dump_glob}.*"
++    fi
 +    _pm_tar_ok=0
 +    if [ "${_pm_use_gz}" = 1 ]; then
-+        # shellcheck disable=SC2086
-+        tar -C "${_pm_par}" ${_pm_ex} -czf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
++        tar -C "${_pm_par}" "$@" -czf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
 +    else
-+        # shellcheck disable=SC2086
-+        tar -C "${_pm_par}" ${_pm_ex} -cf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
++        tar -C "${_pm_par}" "$@" -cf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
 +    fi
 +    if [ "${_pm_tar_ok}" != 1 ]; then
 +        rm -f "${_pm_partial}" 2>/dev/null

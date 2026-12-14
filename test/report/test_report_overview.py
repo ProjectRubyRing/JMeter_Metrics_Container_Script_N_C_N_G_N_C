@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import tarfile
+from datetime import datetime, timezone
 import subprocess
 import sys
 import tempfile
@@ -2413,6 +2415,7 @@ class ReportOverview(unittest.TestCase):
             add_rec(0x02, struct.pack(">IQIQ", ser, cid, 0, name_sid))
         heap_blob = b"".join(heap_parts)
         add_rec(0x1C, heap_blob)
+        add_rec(0x2C, b"")
 
         if gzip_out:
             with gzip.open(path, "wb") as f:
@@ -2436,6 +2439,24 @@ class ReportOverview(unittest.TestCase):
             lines.append(f"{idx:4d}: {inst:13d} {nbytes:14d}  {cname}{suffix}")
         lines.append(f"Total {total_inst:13d} {total_bytes:14d}")
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _snapshot_meta(path, phase, second, *, start="1284", trial="load-A", mode="live"):
+        kind = "histogram" if path.name.endswith(".txt") else "hprof"
+        captured = datetime.fromtimestamp(1797242400 + second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fields = dict(schema="1", task_id="task-test", container_id="container-test",
+                      boot_id="boot-test", pid="721", jvm_start_ticks=start,
+                      trial_id=trial, phase=phase, kind=kind, mode=mode, capture_utc=captured)
+        path.with_name(path.name + ".meta.tsv").write_text(
+            "".join(f"{key}\t{val}\n" for key, val in fields.items()), encoding="utf-8")
+
+    def _mark_phases(self, folder):
+        for path in folder.rglob("*"):
+            if not path.is_file() or not path.name.endswith((".txt", ".hprof", ".hprof.gz")):
+                continue
+            for phase, sec in (("before", 0), ("after", 300)):
+                if phase in path.name:
+                    self._snapshot_meta(path, phase, sec)
 
     def test_3120_memory_leak_analysis_end_to_end_and_selective_containers(self):
         """3.12.0: -MemoryLeakAnalysis analyzes histogram + HPROF (.hprof / .hprof.gz) with flexible before/after
@@ -2478,6 +2499,8 @@ class ReportOverview(unittest.TestCase):
         self._build_hprof(p_leak / "before_heap_20261214_100000.hprof", ts_ms=1797242400000, payload_count=50)
         self._build_hprof(p_leak / "heap_20261214_100500_after.hprof.gz", ts_ms=1797242700000, payload_count=650,
                           extra_duplicate_loader=True, gzip_out=True)
+
+        self._mark_phases(p_leak)
 
         # Pack into a zip to also verify zip extraction skips/includes .hprof based on -MemoryLeakAnalysis
         zip_in = root / "perf_bundle.zip"
@@ -2594,7 +2617,7 @@ class ReportOverview(unittest.TestCase):
         self._build_hprof(p_a / "z_snap.hprof", ts_ms=1797242400000, payload_count=20)
         self._build_hprof(p_a / "a_snap.hprof", ts_ms=1797242700000, payload_count=520)
         out_a = root / "out_a"
-        run_report("-InputPath", root / "case_a", "-OutputPath", out_a, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
+        run_report("-InputPath", root / "case_a", "-OutputPath", out_a, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis", "-TrustLeakSnapshots")
         s_a = read_sheets(next(out_a.rglob("perf_report_*.xlsx")))["メモリリーク分析"]
         txt_a = "\n".join(s_a.values())
         self.assertIn("z_snap.hprof", txt_a)
@@ -2614,6 +2637,7 @@ class ReportOverview(unittest.TestCase):
         run_report("-InputPath", root / "case_b", "-OutputPath", out_b, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
         txt_b = "\n".join(read_sheets(next(out_b.rglob("perf_report_*.xlsx")))["メモリリーク分析"].values())
         self.assertIn("より新しいため", txt_b)
+        self.assertNotIn("■ リーク疑い（高）", txt_b)
 
         # C. Single-side snapshot only (after only)
         p_c = mk_base("case_c", "edgeC")
@@ -2635,6 +2659,7 @@ class ReportOverview(unittest.TestCase):
         ])
         (p_d / "heap_histogram_before_20261214_100000.txt").write_text(same_h, encoding="utf-8")
         (p_d / "heap_histogram_after_20261214_100500.txt").write_text(same_h, encoding="utf-8")
+        self._mark_phases(p_d)
         out_d = root / "out_d"
         run_report("-InputPath", root / "case_d", "-OutputPath", out_d, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
         s_d = read_sheets(next(out_d.rglob("perf_report_*.xlsx")))
@@ -2767,6 +2792,7 @@ class ReportOverview(unittest.TestCase):
         (p_g / "after_histo_20261214_100500.txt").write_text(self._histo_text([
             (3000, 12500000, "com.example.order.HistoOnlyLeak", ""),
         ]), encoding="utf-8")
+        self._mark_phases(p_g)
         out_g = root / "out_g"
         stdout_g = run_report("-InputPath", root / "case_g", "-OutputPath", out_g, "-UseRecordedTime", "-NoPremise", "-MemoryLeakAnalysis")
         self.assertNotIn("説明の無い項目", stdout_g)
@@ -2797,6 +2823,7 @@ class ReportOverview(unittest.TestCase):
         ]), encoding="utf-8")
         self._build_hprof(p_h1 / "leak" / "before_heap_20261214_100000.hprof", ts_ms=1797242400000, payload_count=50)
         self._build_hprof(p_h1 / "leak" / "after_heap_20261214_100500.hprof", ts_ms=1797242700000, payload_count=650)
+        self._mark_phases(p_h1)
         out_h1 = root / "out_h1"
         run_report("-InputPath", root / "case_h1", "-OutputPath", out_h1, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
         reports_h1 = list(out_h1.rglob("perf_report_*.xlsx"))
@@ -2806,7 +2833,8 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("before_histo_20261214_100000.txt", leak_h1_txt)
         self.assertIn("leak/before_heap_20261214_100000.hprof", leak_h1_txt)
         self.assertIn("leak/after_heap_20261214_100500.hprof", leak_h1_txt)
-        self.assertNotIn("decoy_histo_20261214_101000.txt", leak_h1_txt)
+        self.assertIn("参考（比較対象外）", leak_h1_txt)
+        self.assertIn("leak/decoy_histo_20261214_101000.txt", leak_h1_txt)
         self.assertNotIn("DecoyShouldNotLoad", leak_h1_txt)
         self.assertIn("メモリリーク分析結果（ヒストグラム・ヒープダンプ）", "\n".join(s_h1["サマリー"].values()))
 
@@ -2821,6 +2849,7 @@ class ReportOverview(unittest.TestCase):
         (p_h2 / "leak" / "after_histo_20261214_100500.txt").write_text(self._histo_text([
             (650, 20800, "com.example.order.OrderPayload", ""),
         ]), encoding="utf-8")
+        self._mark_phases(p_h2)
         out_h2 = root / "out_h2"
         run_report("-InputPath", root / "case_h2", "-OutputPath", out_h2, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
         reports_h2 = list(out_h2.rglob("perf_report_*.xlsx"))
@@ -2830,6 +2859,125 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("leak/before_histo_20261214_100000.txt", leak_h2_txt)
         self.assertIn("leak/after_histo_20261214_100500.txt", leak_h2_txt)
         self.assertIn("■ リーク疑い（高）", leak_h2_txt)
+
+
+    def test_3121_leak_comparison_contract(self):
+        root = self.out.parent / "contract"
+        bad_total = self._histo_text([(1, 16, "com.example.Tiny", "")]).replace("16\n", "17\n")
+        hi = self._histo_text([(1500, 16 * 1048576, "com.example.Payload", "")])
+        lo = self._histo_text([(1, 16, "com.example.Tiny", "")])
+        cases = {
+            "broken": (lo.rsplit("Total", 1)[0], hi, {}),
+            "total": (bad_total, hi, {}),
+            "restart": (lo, hi, {"start": "12345"}),
+            "allmode": (lo, hi, {"mode": "all"}),
+            "trialmix": (lo, hi, {"trial": "other"}),
+            "verified": (lo, hi, {}),
+            "reference": (hi, hi, {}),
+        }
+        for tid, (before, after, after_meta) in cases.items():
+            p = root / "front/logs/intra-web/mid" / tid / "perf"
+            p.mkdir(parents=True)
+            b = p / "before.txt"
+            a = p / "after.txt"
+            if tid == "verified":
+                (p / "leak").mkdir()
+                a = p / "leak" / "after.txt"
+            b.write_text("721:\n" + before, encoding="utf-8")
+            a.write_text(after, encoding="utf-8")
+            self._snapshot_meta(b, "before", 0)
+            self._snapshot_meta(a, "after", 300, **after_meta)
+            if tid == "reference":
+                old = p / "before.hprof"
+                self._build_hprof(old, ts_ms=1797242400000, payload_count=3000)
+                self._snapshot_meta(old, "before", 0)
+        p = root / "front/logs/intra-web/mid/legacy/perf"
+        p.mkdir(parents=True)
+        (p / "before_20261214_120000.txt").write_text(lo, encoding="utf-8")
+        (p / "taken_20261214_100000.txt").write_text(hi, encoding="utf-8")
+        target = root.parent / "contract-out"
+        run_report("-InputPath", root, "-OutputPath", target, "-MemoryLeakAnalysis", "-NoItemGuide", "-NoPremise")
+        books = {k: next(target.rglob(f"perf_report_*_{k}.xlsx")) for k in (*cases, "legacy")}
+        for tid, msg in [
+            ("broken", "Total 行が見つかりません"),
+            ("total", "Total 行がクラス行の合計と一致しません"),
+            ("restart", "取得元・JVM起動"),
+            ("allmode", "採取条件"),
+            ("trialmix", "試験ID"),
+            ("legacy", "より新しいため"),
+        ]:
+            cells = read_sheets(books[tid])["メモリリーク分析"].values()
+            txt = "\n".join(cells)
+            self.assertIn(msg, txt, tid)
+            self.assertNotIn("■ リーク疑い（高）", txt, tid)
+        verified = "\n".join(read_sheets(books["verified"])["メモリリーク分析"].values())
+        self.assertIn("leak/after.txt", verified)
+        self.assertIn("■ リーク疑い（高）", verified)
+        reference = "\n".join(read_sheets(books["reference"])["メモリリーク分析"].values())
+        self.assertIn("参考資料として分離", reference)
+        self.assertIn("○ 顕著な増加なし", reference)
+        section = reference.split("■ メモリリーク疑い候補", 1)[1].split("\n■ ", 1)[0]
+        self.assertNotIn("OrderCache.CACHE", section)
+        # Explicit trust cannot override a reversed, known chronology.
+        legacy_target = root.parent / "contract-legacy"
+        run_report("-InputPath", p, "-OutputPath", legacy_target, "-MemoryLeakAnalysis",
+                   "-TrustLeakSnapshots", "-NoItemGuide", "-NoPremise")
+        legacy = "\n".join(read_sheets(next(legacy_target.rglob("perf_report_*.xlsx")))["メモリリーク分析"].values())
+        self.assertNotIn("■ リーク疑い（高）", legacy)
+        self.assertIn("より新しいため", legacy)
+
+    def test_3121_leak_mixed_graph_does_not_invent_retained_delta(self):
+        root = self.out.parent / "mode-transition"
+        p = root / "front/logs/intra-web/mid/task-mode/perf"
+        p.mkdir(parents=True)
+        a = p / "after.hprof"
+        self._build_hprof(a, ts_ms=1797242700000, payload_count=3000)
+        raw = bytearray(a.read_bytes()[:-9])   # insert segment before HEAP_DUMP_END
+        struct.pack_into(">Q", raw, 23, 1797242400000)
+        b = p / "before.hprof"
+        extra = 2500001
+        with b.open("wb") as f:
+            f.write(raw)
+            f.write(struct.pack(">BII", 0x1C, 0, 18 * extra))
+            buffer_len = 4096
+            buf = bytearray(18 * buffer_len)
+            for base in range(0, extra, buffer_len):
+                n = min(buffer_len, extra - base)
+                for j in range(n):
+                    struct.pack_into(">BQ I I B", buf, j * 18, 0x23, 0x100000 + (base + j) * 8, 0, 0, 8)
+                f.write(memoryview(buf)[:18 * n])
+            f.write(struct.pack(">BII", 0x2C, 0, 0))
+        self._snapshot_meta(b, "before", 0)
+        self._snapshot_meta(a, "after", 300)
+        out = root.parent / "mode-out"
+        run_report("-InputPath", root, "-OutputPath", out, "-MemoryLeakAnalysis", "-NoItemGuide", "-NoPremise")
+        leak = "\n".join(read_sheets(next(out.rglob("perf_report_*.xlsx")))["メモリリーク分析"].values())
+        self.assertIn("コレクション増分は未計測", leak)
+        self.assertNotIn("■ リーク疑い（高）", leak)
+        self.assertNotIn("0 → 3,000 件", leak)
+
+    @unittest.skipUnless(shutil.which("tar") or os.name == "nt", "requires a local tar implementation")
+    def test_3121_leak_sibling_pack_keeps_archive_only_evidence(self):
+        root = self.out.parent / "sibling"
+        p = root / "front/logs/intra-web/mid/task-tar/perf"
+        p.mkdir(parents=True)
+        meta = [("perf", "utc_offset", "+0900"), ("container", "log_id", "task-tar")]
+        write_csv(p / "perf_meta.csv", "category,key,value", meta)
+        staged = root.parent / "staged-perf"
+        staged.mkdir()
+        write_csv(staged / "perf_meta.csv", "category,key,value", meta)
+        (staged / "after.txt").write_text(self._histo_text([(101, 10000, "com.example.ArchivedOnly", "")]), encoding="utf-8")
+        with tarfile.open(p.parent / "perf_task-tar_20261214_123456.tar.gz", "w:gz") as f:
+            f.add(staged, arcname="perf")
+        out = root.parent / "sibling-out"
+        run_report("-InputPath", root, "-OutputPath", out, "-MemoryLeakAnalysis", "-NoItemGuide", "-NoPremise")
+        with_leak = [read_sheets(f) for f in out.rglob("perf_report_*.xlsx")]
+        self.assertTrue(any("com.example.ArchivedOnly" in "\n".join(d.get("メモリリーク分析", {}).values()) for d in with_leak))
+        # Exact diagnostic duplicates are still skipped, avoiding duplicate reports.
+        shutil.copy2(staged / "after.txt", p / "after.txt")
+        out2 = root.parent / "sibling-dup"
+        run_report("-InputPath", root, "-OutputPath", out2, "-MemoryLeakAnalysis", "-NoItemGuide", "-NoPremise")
+        self.assertEqual(1, len(list(out2.rglob("perf_report_*.xlsx"))))
 
 
 if __name__ == "__main__":
