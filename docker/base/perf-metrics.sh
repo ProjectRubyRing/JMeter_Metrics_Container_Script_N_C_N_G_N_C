@@ -132,7 +132,8 @@
 # 3.3.1: CPU の取り分・クォータの精度を保ち、TID 再利用時に別スレッドとの差分を取らない。
 # 3.3.2: JFR 変換で時系列・ホットメソッド・競合・I/O・VM 操作・環境の集計を JVM (起動時刻) ごとに分ける
 #        (再起動をまたいでも混ざらない・上書きされない)。対象の CSV には末尾に jvm_start_ms 列が付く
-PERF_METRICS_VERSION="3.3.2"
+# 3.3.3: HPROF は通常の pack に含めず、明示指定時のみ権限を絞ったアーカイブに含める
+PERF_METRICS_VERSION="3.3.3"
 
 # --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 : "${PERF_METRICS_ENABLED:=false}"
@@ -3668,7 +3669,7 @@ pm_pack() {
         _pm_cand="${_pm_par}/perf_${_pm_pbase}_$(date '+%Y%m%d_%H%M%S')_$$_$(pm_rand8)${_pm_ext}"
         [ -e "${_pm_cand}" ] && continue
         _pm_pt="${_pm_cand}.partial.$$"
-        if ( set -C; : > "${_pm_pt}" ) 2>/dev/null; then
+        if ( set -C; if [ "${PERF_PACK_HPROF:-false}" = true ]; then umask 077; fi; : > "${_pm_pt}" ) 2>/dev/null; then
             _pm_final="${_pm_cand}"
             _pm_partial="${_pm_pt}"
             break
@@ -3681,16 +3682,23 @@ pm_pack() {
     # 作業ディレクトリ .work と .perf-metrics.work ポインタは含めない。
     # jboss-cli の FIFO (cli.in) が入ると、Windows の tar.exe (bsdtar) は FIFO を作れずに失敗し、
     # レポートがその tar を展開できない
-    _pm_ex="--exclude=.work --exclude=.perf-metrics.work"
-    # .jfr (大きい) は PERF_PACK_JFR=true のときだけ含める (CSV に変換済みのため)
-    [ "${PERF_PACK_JFR:-false}" = true ] || _pm_ex="${_pm_ex} --exclude=*.jfr"
+    set -- '--exclude=.work' '--exclude=.perf-metrics.work'
+    # .jfr は CSV に変換済みのため、既定では除外。
+    [ "${PERF_PACK_JFR:-false}" = true ] || set -- "$@" '--exclude=*.jfr'
+    # 取得中に作るディレクトリや未完了ファイルは、明示指定時もパックに含めない。
+    _pm_dump_glob='*.[hH][pP][rR][oO][fF]'
+    set -- "$@" '--exclude=.heap-capture-*'
+    for _pm_suffix in tmp partial part inprogress; do
+        set -- "$@" "--exclude=${_pm_dump_glob}.${_pm_suffix}" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}"             "--exclude=${_pm_dump_glob}.${_pm_suffix}.*" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}.*"
+    done
+    if [ "${PERF_PACK_HPROF:-false}" != true ]; then
+        set -- "$@" "--exclude=${_pm_dump_glob}" "--exclude=${_pm_dump_glob}.*"
+    fi
     _pm_tar_ok=0
     if [ "${_pm_use_gz}" = 1 ]; then
-        # shellcheck disable=SC2086
-        tar -C "${_pm_par}" ${_pm_ex} -czf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
+        tar -C "${_pm_par}" "$@" -czf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
     else
-        # shellcheck disable=SC2086
-        tar -C "${_pm_par}" ${_pm_ex} -cf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
+        tar -C "${_pm_par}" "$@" -cf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
     fi
     if [ "${_pm_tar_ok}" != 1 ]; then
         rm -f "${_pm_partial}" 2>/dev/null
