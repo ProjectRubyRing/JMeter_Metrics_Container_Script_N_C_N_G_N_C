@@ -2242,9 +2242,10 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("コンテナの memory を 1,536 MiB 以上に引き上げ", full_txt)
 
     @staticmethod
-    def _build_hprof(path, ts_ms, payload_count, extra_duplicate_loader=False, gzip_out=False):
+    def _build_hprof(path, ts_ms, payload_count, extra_duplicate_loader=False, gzip_out=False, non_static_col_size=0):
         """Build a valid HPROF 1.0.2 binary (optionally gzipped) with static HashMap leak,
-        ThreadLocalMap$Entry strong value leak, WeakReference exclusion, and optional duplicate ClassLoader."""
+        ThreadLocalMap$Entry strong value leak, WeakReference exclusion, optional duplicate ClassLoader,
+        and optional non-static oversized HashMap owned by SessionLeak."""
         strings = {}
         next_sid = [1]
         def sid(text):
@@ -2307,6 +2308,9 @@ class ReportOverview(unittest.TestCase):
         # Session leak retained via ThreadLocalMap$Entry.value (strong ref, 64KB)
         sess_id = oid()
         sess_bytes_id = oid()
+        sess_col_id = oid() if non_static_col_size > 0 else 0
+        sess_col_arr_id = oid() if non_static_col_size > 0 else 0
+        sess_col_bytes_id = oid() if non_static_col_size > 0 else 0
 
         heap_parts = []
         def add_root_sticky(cid):
@@ -2356,7 +2360,10 @@ class ReportOverview(unittest.TestCase):
             ("WEAK_HOLD", 2, struct.pack(">Q", wref_id)),
         ], [])
         add_class_dump(c_payload, c_obj, loader1, 8, [], [("data", 2)])
-        add_class_dump(c_session, c_obj, loader1, 8, [], [("buf", 2)])
+        if non_static_col_size > 0:
+            add_class_dump(c_session, c_obj, loader1, 16, [], [("buf", 2), ("items", 2)])
+        else:
+            add_class_dump(c_session, c_obj, loader1, 8, [], [("buf", 2)])
         add_class_dump(c_weak_blob, c_obj, loader1, 8, [], [("raw", 2)])
         if c_payload_dup is not None:
             add_class_dump(c_payload_dup, c_obj, loader2, 8, [], [("data", 2)])
@@ -2383,7 +2390,13 @@ class ReportOverview(unittest.TestCase):
         add_obj_array(tl_arr_id, c_entry_arr, [tl_entry_id])
         # Own field (value) first, then superclass Reference field (referent)
         add_instance(tl_entry_id, c_tl_entry, struct.pack(">QQ", sess_id, 0))
-        add_instance(sess_id, c_session, struct.pack(">Q", sess_bytes_id))
+        if non_static_col_size > 0:
+            add_instance(sess_id, c_session, struct.pack(">QQ", sess_bytes_id, sess_col_id))
+            add_instance(sess_col_id, c_hashmap, struct.pack(">QI", sess_col_arr_id, non_static_col_size))
+            add_obj_array(sess_col_arr_id, c_obj_arr, [sess_col_bytes_id])
+            add_byte_array(sess_col_bytes_id, 600000)
+        else:
+            add_instance(sess_id, c_session, struct.pack(">Q", sess_bytes_id))
         add_byte_array(sess_bytes_id, 65536)
 
         # Assemble HPROF stream
@@ -2642,6 +2655,181 @@ class ReportOverview(unittest.TestCase):
         s_e = read_sheets(next(out_e.rglob("perf_report_*.xlsx")))
         self.assertIn("メモリリーク分析", s_e)
         self.assertIn("com.example.sf.SyncBuffer", "\n".join(s_e["メモリリーク分析"].values()))
+
+    def test_3121_memory_leak_single_source_and_before_only_and_split_dirs(self):
+        """Verify before-only single HPROF analysis completeness, dynamic single-source wording
+        (histogram-only / hprof-only) with item guide parity, and split perf/ + perf/leak/ placement."""
+        root = self.out.parent / "leak3121_edges"
+        t0 = 1792800000
+        mb = 1048576
+
+        def mk_base(sub, tid):
+            p = root / sub / "front/logs/intra-web/mid" / tid / "perf"
+            p.mkdir(parents=True)
+            write_csv(p / "cpu_sched.csv", "epoch,jboss_cpu_cores", [(t0, 0.1), (t0 + 10, 0.1)])
+            write_csv(p / "cli_jvm.csv", "epoch,cli_ok,heap_used,heap_committed,heap_max",
+                      [(t0, 1, 100 * mb, 512 * mb, 512 * mb), (t0 + 10, 1, 100 * mb, 512 * mb, 512 * mb)])
+            write_csv(p / "perf_meta.csv", "category,key,value", [
+                ("perf", "utc_offset", "+0900"),
+                ("container", "log_id", tid),
+            ])
+            return p
+
+        def row_map(sheet_cells):
+            rows = {}
+            for ref, val in sheet_cells.items():
+                i = 0
+                while i < len(ref) and ref[i].isalpha():
+                    i += 1
+                col = ref[:i]
+                rnum = int(ref[i:])
+                rows.setdefault(rnum, {})[col] = val
+            return rows
+
+        # F. Before-only single HPROF (no after, no histogram) with duplicate ClassLoader & non-static ThreadLocal HashMap
+        p_f = mk_base("case_f", "edgeF")
+        self._build_hprof(
+            p_f / "before_heap_20261214_100000.hprof",
+            ts_ms=1797242400000,
+            payload_count=650,
+            extra_duplicate_loader=True,
+            non_static_col_size=1200,
+        )
+        out_f = root / "out_f"
+        stdout_f = run_report("-InputPath", root / "case_f", "-OutputPath", out_f, "-UseRecordedTime", "-NoPremise", "-MemoryLeakAnalysis")
+        self.assertNotIn("説明の無い項目", stdout_f)
+        s_f = read_sheets(next(out_f.rglob("perf_report_*.xlsx")))
+        leak_f = s_f["メモリリーク分析"]
+        sum_f = s_f["サマリー"]
+        leak_f_txt = "\n".join(leak_f.values())
+        sum_f_txt = "\n".join(sum_f.values())
+        # Dynamic wording for hprof-only single snapshot
+        self.assertIn("メモリリーク分析結果（ヒープダンプ）", sum_f_txt)
+        self.assertNotIn("メモリリーク分析結果（ヒストグラム・ヒープダンプ）", sum_f_txt)
+        self.assertIn("ヒープダンプ分析（単一時点）で", sum_f_txt)
+        self.assertIn("メモリリーク分析（ヒープダンプ単一時点）", leak_f_txt)
+        self.assertIn("テスト前のヒープダンプから Leak Suspects レポート", leak_f_txt)
+        # Suspect table (Section 3) includes before-only ThreadLocal collection, ClassLoader duplicate, and class retained size
+        sec3_start = leak_f_txt.index("■ メモリリーク疑い候補（プログラム・クラスファイル特定）")
+        sec3_end = leak_f_txt.index("■ プログラム（ソースクラス）・パッケージ別 増加集計", sec3_start)
+        sec3_txt = leak_f_txt[sec3_start:sec3_end]
+        self.assertIn("ThreadLocal 保持", sec3_txt)
+        self.assertIn("com.example.order.SessionLeak.items", sec3_txt)
+        self.assertIn("ClassLoader 重複", sec3_txt)
+        self.assertIn("コレクション要素数: 650 件", sec3_txt)
+        # Section 5 retains '[保持サイズ: ... MB]' annotation for before-only HPROF
+        sec5_start = leak_f_txt.index("■ クラス別ヒストグラム 前後比較（アプリ・業務 / ミドルウェア上位）")
+        sec5_end = leak_f_txt.index("■ クラス別ヒストグラム 前後比較（全クラス 増加量上位）", sec5_start)
+        self.assertIn("[保持サイズ:", leak_f_txt[sec5_start:sec5_end])
+        # Section 7 places before-only Retained Size in Before column (E) with occupancy rate (H) populated and After (F) empty
+        rows_f = row_map(leak_f)
+        sec7_header_r = next(r for r, cols in rows_f.items() if cols.get("A") == "順位" and cols.get("D") == "保持元オブジェクト / Static フィールド")
+        found_static_row = False
+        found_dom_row = False
+        for r in range(sec7_header_r + 1, sec7_header_r + 25):
+            cols = rows_f.get(r, {})
+            if not cols or str(cols.get("A", "")).startswith("■"):
+                break
+            name = cols.get("D", "")
+            if "[Static] com.example.order.OrderCache.CACHE" in name:
+                found_static_row = True
+                self.assertTrue(cols.get("E", "") != "", "before-only static retainer should populate Before column E")
+                self.assertEqual(cols.get("F", ""), "", "before-only static retainer should leave After column F empty")
+                self.assertTrue(cols.get("H", "") != "", "before-only static retainer should populate occupancy rate column H")
+            elif "SessionLeak" in name:
+                found_dom_row = True
+                self.assertTrue(cols.get("E", "") != "", "before-only dominator should populate Before column E")
+                self.assertEqual(cols.get("F", ""), "", "before-only dominator should leave After column F empty")
+                self.assertTrue(cols.get("H", "") != "", "before-only dominator should populate occupancy rate column H")
+        self.assertTrue(found_static_row)
+        self.assertTrue(found_dom_row)
+        # Section 9b places before-only ClassLoader count in Before column (E), leaving After (F) empty
+        sec9b_header_r = next(r for r, cols in rows_f.items() if cols.get("A") == "順位" and cols.get("D") == "ClassLoader / 重複クラス名")
+        found_cl_row = False
+        for r in range(sec9b_header_r + 1, sec9b_header_r + 20):
+            cols = rows_f.get(r, {})
+            if not cols or str(cols.get("A", "")).startswith("■"):
+                break
+            if cols.get("B") == "ClassLoader" and "AppClassLoader" in cols.get("D", ""):
+                found_cl_row = True
+                self.assertTrue(cols.get("E", "") != "", "before-only ClassLoader should populate Before column E")
+                self.assertEqual(cols.get("F", ""), "", "before-only ClassLoader should leave After column F empty")
+        self.assertTrue(found_cl_row)
+        # Item guide matches dynamic summary title without missing descriptions
+        gd_f_txt = "\n".join(v for sh in read_sheets(next(out_f.rglob("perf_item_guide_*.xlsx"))).values() for v in sh.values())
+        self.assertNotIn("説明はまだありません", gd_f_txt)
+
+        # G. Histogram-only before/after pair with high suspect: wording excludes HPROF-only phrasing
+        p_g = mk_base("case_g", "edgeG")
+        (p_g / "before_histo_20261214_100000.txt").write_text(self._histo_text([
+            (50, 50000, "com.example.order.HistoOnlyLeak", ""),
+        ]), encoding="utf-8")
+        (p_g / "after_histo_20261214_100500.txt").write_text(self._histo_text([
+            (3000, 12500000, "com.example.order.HistoOnlyLeak", ""),
+        ]), encoding="utf-8")
+        out_g = root / "out_g"
+        stdout_g = run_report("-InputPath", root / "case_g", "-OutputPath", out_g, "-UseRecordedTime", "-NoPremise", "-MemoryLeakAnalysis")
+        self.assertNotIn("説明の無い項目", stdout_g)
+        s_g = read_sheets(next(out_g.rglob("perf_report_*.xlsx")))
+        sum_g_txt = "\n".join(s_g["サマリー"].values())
+        leak_g_txt = "\n".join(s_g["メモリリーク分析"].values())
+        self.assertIn("メモリリーク分析結果（ヒストグラム）", sum_g_txt)
+        self.assertNotIn("メモリリーク分析結果（ヒストグラム・ヒープダンプ）", sum_g_txt)
+        self.assertIn("ヒストグラム分析でメモリリーク疑い（高）を検出しました", sum_g_txt)
+        self.assertNotIn("保持元参照経路 (GC ルート経路) と解放漏れ", sum_g_txt)
+        self.assertIn("GC.heap_dump を取得", sum_g_txt)
+        self.assertIn("メモリリーク分析（ヒストグラム前後比較）", leak_g_txt)
+        self.assertNotIn("■ ヒープダンプ解析:", leak_g_txt)
+        gd_g_txt = "\n".join(v for sh in read_sheets(next(out_g.rglob("perf_item_guide_*.xlsx"))).values() for v in sh.values())
+        self.assertNotIn("説明はまだありません", gd_g_txt)
+
+        # H1. Split placement with CSVs: .txt directly in perf/ and .hprof in perf/leak/ (+ decoy .txt in perf/leak/ ignored)
+        p_h1 = mk_base("case_h1", "edgeH1")
+        (p_h1 / "leak").mkdir()
+        (p_h1 / "before_histo_20261214_100000.txt").write_text(self._histo_text([
+            (50, 1600, "com.example.order.OrderPayload", ""),
+        ]), encoding="utf-8")
+        (p_h1 / "after_histo_20261214_100500.txt").write_text(self._histo_text([
+            (650, 20800, "com.example.order.OrderPayload", ""),
+        ]), encoding="utf-8")
+        (p_h1 / "leak" / "decoy_histo_20261214_101000.txt").write_text(self._histo_text([
+            (9999, 9999999, "com.example.order.DecoyShouldNotLoad", ""),
+        ]), encoding="utf-8")
+        self._build_hprof(p_h1 / "leak" / "before_heap_20261214_100000.hprof", ts_ms=1797242400000, payload_count=50)
+        self._build_hprof(p_h1 / "leak" / "after_heap_20261214_100500.hprof", ts_ms=1797242700000, payload_count=650)
+        out_h1 = root / "out_h1"
+        run_report("-InputPath", root / "case_h1", "-OutputPath", out_h1, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
+        reports_h1 = list(out_h1.rglob("perf_report_*.xlsx"))
+        self.assertEqual(len(reports_h1), 1)
+        s_h1 = read_sheets(reports_h1[0])
+        leak_h1_txt = "\n".join(s_h1["メモリリーク分析"].values())
+        self.assertIn("before_histo_20261214_100000.txt", leak_h1_txt)
+        self.assertIn("leak/before_heap_20261214_100000.hprof", leak_h1_txt)
+        self.assertIn("leak/after_heap_20261214_100500.hprof", leak_h1_txt)
+        self.assertNotIn("decoy_histo_20261214_101000.txt", leak_h1_txt)
+        self.assertNotIn("DecoyShouldNotLoad", leak_h1_txt)
+        self.assertIn("メモリリーク分析結果（ヒストグラム・ヒープダンプ）", "\n".join(s_h1["サマリー"].values()))
+
+        # H2. CSV-less standalone perf/ with split placement: .hprof directly in perf/ and .txt in perf/leak/ -> single report
+        p_h2 = root / "case_h2/back/logs/sf-api/mid/edgeH2/perf"
+        (p_h2 / "leak").mkdir(parents=True)
+        self._build_hprof(p_h2 / "before_heap_20261214_100000.hprof", ts_ms=1797242400000, payload_count=50)
+        self._build_hprof(p_h2 / "after_heap_20261214_100500.hprof", ts_ms=1797242700000, payload_count=650)
+        (p_h2 / "leak" / "before_histo_20261214_100000.txt").write_text(self._histo_text([
+            (50, 1600, "com.example.order.OrderPayload", ""),
+        ]), encoding="utf-8")
+        (p_h2 / "leak" / "after_histo_20261214_100500.txt").write_text(self._histo_text([
+            (650, 20800, "com.example.order.OrderPayload", ""),
+        ]), encoding="utf-8")
+        out_h2 = root / "out_h2"
+        run_report("-InputPath", root / "case_h2", "-OutputPath", out_h2, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
+        reports_h2 = list(out_h2.rglob("perf_report_*.xlsx"))
+        self.assertEqual(len(reports_h2), 1, f"expected single merged report, got {reports_h2}")
+        leak_h2_txt = "\n".join(read_sheets(reports_h2[0])["メモリリーク分析"].values())
+        self.assertIn("before_heap_20261214_100000.hprof", leak_h2_txt)
+        self.assertIn("leak/before_histo_20261214_100000.txt", leak_h2_txt)
+        self.assertIn("leak/after_histo_20261214_100500.txt", leak_h2_txt)
+        self.assertIn("■ リーク疑い（高）", leak_h2_txt)
 
 
 if __name__ == "__main__":

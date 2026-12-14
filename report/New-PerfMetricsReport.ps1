@@ -2360,7 +2360,7 @@ function Find-PerfDirs([string]$root, [string]$label, [bool]$extracted, [int]$de
             }
         }
     }
-    foreach ($ld in $leakOnlyDirs) {
+    foreach ($ld in ($leakOnlyDirs | Sort-Object)) {
         if ($dirs.Contains($ld)) { continue }
         # すでに認識された perf/ の直下の leak/ サブフォルダは別タスクとして扱わない
         $pLd = [IO.Path]::GetDirectoryName($ld)
@@ -7296,12 +7296,21 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
 
     # ---- サマリー ----
     if ($null -ne $leakAna) {
+        $lkLbl = $leakAna.SourceLabel
         if ($leakAna.OverallLevel -ge 3) {
-            AddF 3 'メモリリーク' ('ヒストグラム・ヒープダンプ分析でメモリリーク疑い（高）を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。最有力候補: ' + $leakAna.DigestInfo.TopSuspect + '。詳細は「メモリリーク分析」シートを確認してください。')
+            AddF 3 'メモリリーク' ($lkLbl + '分析でメモリリーク疑い（高）を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。最有力候補: ' + $leakAna.DigestInfo.TopSuspect + '。詳細は「メモリリーク分析」シートを確認してください。')
         } elseif ($leakAna.OverallLevel -eq 2) {
-            AddF 2 'メモリリーク' ('ヒストグラム・ヒープダンプ分析で要確認（中）の増加を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。候補: ' + $leakAna.DigestInfo.TopSuspect + '。詳細は「メモリリーク分析」シートを確認してください。')
+            if ($leakAna.HasPair) {
+                AddF 2 'メモリリーク' ($lkLbl + '分析で要確認（中）の増加を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。候補: ' + $leakAna.DigestInfo.TopSuspect + '。詳細は「メモリリーク分析」シートを確認してください。')
+            } else {
+                AddF 2 'メモリリーク' ($lkLbl + '分析（単一時点）で要確認（中）の占有・保持候補を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。候補: ' + $leakAna.DigestInfo.TopSuspect + '。詳細は「メモリリーク分析」シートを確認してください。')
+            }
         } elseif ($leakAna.OverallLevel -eq 1) {
-            AddF 1 'メモリリーク' ('ヒストグラム・ヒープダンプ分析で軽微な増加を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。詳細は「メモリリーク分析」シートを確認してください。')
+            if ($leakAna.HasPair) {
+                AddF 1 'メモリリーク' ($lkLbl + '分析で軽微な増加を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。詳細は「メモリリーク分析」シートを確認してください。')
+            } else {
+                AddF 1 'メモリリーク' ($lkLbl + '分析（単一時点）で注目すべき占有・保持候補を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。詳細は「メモリリーク分析」シートを確認してください。')
+            }
         }
     }
     $secSum = New-Object System.Collections.Generic.List[object]
@@ -7564,25 +7573,38 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     # ---- メモリリーク分析結果（実ファイル: GC.class_histogram / GC.heap_dump、-MemoryLeakAnalysis） ----
     if ($null -ne $leakAna) {
-        $sec = New-Sec 'メモリリーク分析結果（ヒストグラム・ヒープダンプ）' 'perf フォルダ内の GC.class_histogram (.txt) と GC.heap_dump (.hprof / .hprof.gz) を分析した結果の要約です。クラス別前後比較・プログラム別集計・保持サイズ (Retained Size)・GC ルート参照経路の詳細は「メモリリーク分析」シートにあります。' @('項目', '判定 / 値', '詳細・リーク疑い候補') @('key', 'sevl+1', 'wrap+')
+        $sumLeakNote = if ($leakAna.HasHprof) {
+            'perf フォルダ内の ' + $leakAna.SourceFilesText + ' を分析した結果の要約です。クラス別前後比較・プログラム別集計・保持サイズ (Retained Size)・GC ルート参照経路の詳細は「メモリリーク分析」シートにあります。'
+        } else {
+            'perf フォルダ内の ' + $leakAna.SourceFilesText + ' を分析した結果の要約です。クラス別前後比較・プログラム別集計の詳細は「メモリリーク分析」シートにあります（保持サイズ・GC ルート参照経路の確認には GC.heap_dump (.hprof) が必要です）。'
+        }
+        $sec = New-Sec ('メモリリーク分析結果（' + $leakAna.SourceLabel + '）') $sumLeakNote @('項目', '判定 / 値', '詳細・リーク疑い候補') @('key', 'sevl+1', 'wrap+')
         Sec-Add $sec @('総合判定', (V2 $leakAna.OverallLabel $leakAna.OverallFmt), $leakAna.JudgeDetail)
         if ($leakAna.HasHisto) { Sec-Add $sec @('ヒープ全体（ヒストグラム）', (V2 $leakAna.HistoTotalText 'bold'), ('使用ファイル: ' + ((@($leakAna.UsedFileNames | Where-Object { $_ -match '(?i)\.txt$' })) -join ' / '))) }
         if ($leakAna.HasHprof) { Sec-Add $sec @('ヒープ全体（ヒープダンプ）', (V2 $leakAna.HprofTotalText 'bold'), ('使用ファイル: ' + ((@($leakAna.UsedFileNames | Where-Object { $_ -match '(?i)\.hprof' })) -join ' / '))) }
         $topList = @($leakAna.Suspects | Select-Object -First 5)
         if ($topList.Count -gt 0) {
             $ri = 0
+            $pSign = $(if ($leakAna.HasPair) { '+' } else { '' })
             foreach ($sp in $topList) {
                 $ri++
                 $badge = switch ($sp.Lv) { 3 { V2 '■ 高' 'sevh' } 2 { V2 '▲ 中' 'sevm' } default { V2 '● 低' 'sevl' } }
                 $szBits = @()
-                if ($null -ne $sp.RetDeltaMB) { $szBits += ('保持 ' + $(if ($sp.RetDeltaMB -ge 0) { '+' } else { '' }) + (N2 $sp.RetDeltaMB) + ' MB') }
-                if ($null -ne $sp.ShDeltaMB) { $szBits += ('浅 ' + $(if ($sp.ShDeltaMB -ge 0) { '+' } else { '' }) + (N2 $sp.ShDeltaMB) + ' MB') }
-                if ($null -ne $sp.InstDelta -and $sp.InstDelta -gt 0) { $szBits += ('+' + (N0 $sp.InstDelta) + ' 個') }
+                if ($null -ne $sp.RetDeltaMB) { $szBits += ('保持 ' + $(if ($sp.RetDeltaMB -ge 0) { $pSign } else { '' }) + (N2 $sp.RetDeltaMB) + ' MB') }
+                if ($null -ne $sp.ShDeltaMB) { $szBits += ('浅 ' + $(if ($sp.ShDeltaMB -ge 0) { $pSign } else { '' }) + (N2 $sp.ShDeltaMB) + ' MB') }
+                if ($null -ne $sp.InstDelta -and $sp.InstDelta -gt 0) { $szBits += ($pSign + (N0 $sp.InstDelta) + ' 個') }
                 $firstLine = ($sp.Detail -split "`n")[0]
                 Sec-Add $sec @(('疑い候補 ' + $ri + ' (' + $sp.Kind + ')'), $badge, ($sp.Name + $(if ($szBits.Count -gt 0) { '（' + ($szBits -join '、') + '）' } else { '' }) + "`n" + $firstLine))
             }
         } else {
-            Sec-Add $sec @('疑い候補', (V2 '○ なし' 'sevl'), 'テスト前後でアプリケーションクラス・Static 保持元・コレクションに顕著な増加は検出されませんでした。')
+            $noSuspMsg = if (-not $leakAna.HasPair) {
+                '単一時点のスナップショットでは顕著なリーク疑い候補は検出されませんでした。'
+            } elseif ($leakAna.HasHprof) {
+                'テスト前後でアプリケーションクラス・Static 保持元・コレクションに顕著な増加は検出されませんでした。'
+            } else {
+                'テスト前後でアプリケーションクラスに顕著な増加は検出されませんでした。'
+            }
+            Sec-Add $sec @('疑い候補', (V2 '○ なし' 'sevl'), $noSuspMsg)
         }
         $secSum.Add($sec)
     }
@@ -7975,7 +7997,14 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($needOn -and $hiNeed.Count -gt 0) { ActAdd 0.9 ('「追加を推奨するメトリクス」の優先度「高」の項目を集める (' + (@($hiNeed | Select-Object -First 3 | ForEach-Object { ([string]$_.Item -split '（')[0] }) -join '、') + ')') }
         if ($preDiffItems.Count -gt 0) { ActAdd 1.7 ('構成の前提と違う値 (' + (@($preDiffItems | Select-Object -First 3 | ForEach-Object { ([string]$_ -split ' \(')[0] }) -join '・') + ') を確認する (試験環境のタスク定義・JVM オプションが前提どおりか。前提が古い場合は出力条件画面で前提を直す)') }
         if ($null -ne $leakEval -and $leakEval.Lv -ge 2) { ActAdd $(if ($leakEval.Lv -ge 3) { 2.8 } else { 1.8 }) ('メモリリークの原因を特定する: 「メモリリーク調査」シートの方法 1 (PERF_COLLECTORS に leak) か方法 2 (perf-leak.sh) で、クラス別ヒストグラムの時系列と GC ルートへの経路付きの JFR を集める (増えている: ' + (@($leakEval.Up) -join '・') + ')') }
-        if ($null -ne $leakAna -and $leakAna.OverallLevel -ge 2) { ActAdd $(if ($leakAna.OverallLevel -ge 3) { 3.5 } else { 2.3 }) ('メモリリーク疑い候補のプログラムを調査する: 「メモリリーク分析」シートで ' + $leakAna.DigestInfo.TopSuspect + ' の保持元参照経路 (GC ルート経路) と解放漏れ (static コレクション・キャッシュ・ThreadLocal・セッション等) を確認') }
+        if ($null -ne $leakAna -and $leakAna.OverallLevel -ge 2) {
+            $lkActDesc = if ($leakAna.HasHprof) {
+                'メモリリーク疑い候補のプログラムを調査する: 「メモリリーク分析」シートで ' + $leakAna.DigestInfo.TopSuspect + ' の保持元参照経路 (GC ルート経路) と解放漏れ (static コレクション・キャッシュ・ThreadLocal・セッション等) を確認'
+            } else {
+                'メモリリーク疑い候補のプログラムを調査する: 「メモリリーク分析」シートで ' + $leakAna.DigestInfo.TopSuspect + ' の' + $(if ($leakAna.HasPair) { '増加状況' } else { '占有状況' }) + 'と該当ソースの解放漏れ (static コレクション・キャッシュ・ThreadLocal・セッション等) を確認（保持元の特定が必要な場合は GC.heap_dump を取得）'
+            }
+            ActAdd $(if ($leakAna.OverallLevel -ge 3) { 3.5 } else { 2.3 }) $lkActDesc
+        }
         if ($act0.Count -eq 0) { ActAdd 0.5 '試験時の応答時間とエラー率を JMeter の結果で確認し、同じ時間帯の資源の推移と照合' }
         $acts = @($act0 | Sort-Object -Property @{ Expression = { $_.P }; Descending = $true }, @{ Expression = { $_.Seq } } | Select-Object -First 5)
         $nx = @(); for ($i = 0; $i -lt $acts.Count; $i++) { $nx += ([string]($i + 1) + '. ' + $acts[$i].T) }
@@ -8020,7 +8049,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
 
     # ==================== ブックの書き出し ====================
     # 期間の長さは「時:分:秒」(24 時間以上も時間を通算する。hh だと日の部分が落ちて 26 時間が 02:00:00 になる)
-    $range = $(if ($null -ne $script:TMin -and $null -ne $script:TMax) { (SerialText $script:TMin) + ' ～ ' + (SerialText $script:TMax) + '（' + (Dur-Text $durSec) + '）' } else { '時系列 CSV なし（ヒストグラム・ヒープダンプ分析）' })
+    $range = $(if ($null -ne $script:TMin -and $null -ne $script:TMax) { (SerialText $script:TMin) + ' ～ ' + (SerialText $script:TMax) + '（' + (Dur-Text $durSec) + '）' } else { '時系列 CSV なし（' + $(if ($null -ne $leakAna) { $leakAna.SourceLabel } else { 'ヒストグラム・ヒープダンプ' }) + '分析）' })
     # -UseRecordedTime: perf_meta.csv の utc_offset (+0900 など) を表示する (以前は未定義の変数を参照して「(UTC)」だけになっていた)
     $uo = M 'perf.utc_offset'
     $uoTxt = $(if ($uo -match '^([+-])([0-9]{2})([0-9]{2})$') { 'UTC' + $Matches[1] + $Matches[2] + ':' + $Matches[3] } elseif ($uo -ne '') { 'UTC' + $uo } else { 'UTC。perf_meta.csv に utc_offset が無いため UTC として扱っています' })
@@ -8041,7 +8070,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     if ($ap.Count -gt 0) { $sumParts += '詳細分析 (' + ($ap -join '・') + ' の評価と改善案)' }
     if ($AnaNeed.Count -gt 0) { $sumParts += '追加を推奨するメトリクス' }
     if ($MemoryLeakGuide) { $sumParts += 'メモリリークの兆候・原因のプログラムを特定するために必要なメトリクス' }
-    if ($null -ne $leakAna) { $sumParts += 'メモリリーク分析結果 (ヒストグラム・ヒープダンプ)' }
+    if ($null -ne $leakAna) { $sumParts += ('メモリリーク分析結果 (' + $leakAna.SourceLabel + ')') }
     $sumParts += '主要指標 (最大・95% 値・平均・最小)'
     if ($dsSum.Count -gt 0) { $sumParts += 'データソース別の表' }
     if ($act.Count -gt 0) { $sumParts += 'リスナー別の表' }
@@ -8211,7 +8240,15 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             'jfrrec' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の記録' '② JFR の記録ファイル・JVM の情報・イベントの件数。.jfr は JDK Mission Control で開けます。' @(14, 40, 12, 19, 19, 80) $secJfrRec $T2 'landscape' $false) }
             'cpujudge' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name '④ -XX:ActiveProcessorCount の要否' '④ Fargate は CPU を上限 (クォータ) ではなく CPU シェア (取り分の比率) で配分するため、JVM は cgroup から CPU の上限を読めず、タスクの VM の CPU 数をそのまま使います (JDK 19 以降と、17.0.5・11.0.17 以降の更新版は CPU シェアを CPU 数の計算に使いません: JDK-8281181。元に戻すオプション UseContainerCpuShares も JDK 21 では削除済み)。JVM が CPU を多く見積もると、GC・JIT・Undertow のスレッドが取り分に対して多すぎて CPU を奪い合います。perf-metrics.sh はタスク定義 (ECS タスクメタデータ v4) から取り分を求め、JVM が認識した CPU 数と比べて判定しています。' @(42, 18, 12, 12, 12, 12, 70) $secCpu $T4 'landscape' $false) }
             'leak' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'メモリリーク調査（原因のプログラムを特定するデータの集め方）' ('このブックのデータ (perf-metrics.sh の既定の収集) で分かるのは「メモリが増え続けているか」までで (サマリーの「メモリリークの兆候」)、「何が (どのクラスが) 増え、どのコードが作り、どこから参照されて離されないのか」は分かりません。このシートは、それを特定するために追加で集めるデータのコマンドと、perf-metrics.sh で集める実装のサンプルを 2 通り示します: 方法 1 = いまの perf-metrics.sh に収集 leak を組み込む (2-1〜2-3)、方法 2 = perf-metrics.sh と切り離した別のシェル perf-leak.sh で、メモリリークの調査に必要なデータだけを集める (3-1〜3-3)。どちらも標準運用 (readonlyRootFilesystem: true のまま、ECS Exec を使わない) で、起動時から自動で集めて EFS に書き出します。コードは B 列の範囲を選んでコピーし、テキストエディターに貼り付けてください (1 行 = 1 セル。長い行は折り返して表示しますが、コピーすると 1 行です)。') @(14, 100, 60) $secLeak $T0 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId)) }
-            'leakanalysis' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'メモリリーク分析（ヒストグラム・ヒープダンプ前後比較）' ('perf フォルダ内のクラス別ヒストグラム (jcmd GC.class_histogram) とヒープダンプ (jcmd GC.heap_dump) をテスト前後で比較・解析した結果です。アプリ固有クラス・Static フィールド保持元・肥大化コレクション・GC ルートからの参照経路から、メモリリークの疑いがあるプログラム・クラスファイルを特定できます。保持サイズ (Retained Size) は WeakReference / SoftReference を除いた強参照のみで算出しています。') @(6, 13, 16, 40, 13, 13, 13, 12, 12, 12, 12, 44) $leakAna.Sections $T2 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId)) }
+            'leakanalysis' {
+                $laSheetTitle = 'メモリリーク分析（' + $leakAna.SourceLabel + $(if ($leakAna.HasPair) { '前後比較' } else { '単一時点' }) + '）'
+                $laSheetDesc = if ($leakAna.HasHprof) {
+                    'perf フォルダ内の ' + $leakAna.SourceFilesText + ' を' + $(if ($leakAna.HasPair) { 'テスト前後で比較・' } else { '単一時点で' }) + '解析した結果です。アプリ固有クラス・Static フィールド保持元・肥大化コレクション・GC ルートからの参照経路から、メモリリークの疑いがあるプログラム・クラスファイルを特定できます。保持サイズ (Retained Size) は WeakReference / SoftReference を除いた強参照のみで算出しています。'
+                } else {
+                    'perf フォルダ内の ' + $leakAna.SourceFilesText + ' を' + $(if ($leakAna.HasPair) { 'テスト前後で比較・' } else { '単一時点で' }) + '解析した結果です。アプリ固有クラスやパッケージ別の' + $(if ($leakAna.HasPair) { '増加' } else { '占有状況' }) + 'から、メモリリークの疑いがあるプログラム・クラスファイルを特定できます（保持サイズ・GC ルート参照経路の解析には GC.heap_dump (.hprof) を併せて配置してください）。'
+                }
+                Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name $laSheetTitle $laSheetDesc @(6, 13, 16, 40, 13, 13, 13, 12, 12, 12, 12, 44) $leakAna.Sections $T2 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId))
+            }
             'meta' { Add-TextEntry $zip $ent (Write-MetaSheet $idx $meta $dir $b.Hidden $metaOk $jvmInfoOk $metaRaw) }
             'legend' { Add-TextEntry $zip $ent (Write-LegendSheet $idx $Book $usedNote) }
         }
@@ -11229,11 +11266,15 @@ function Find-LeakAnalysisFiles([string]$dir) {
     $leakSub = Join-Path $dir 'leak'
     if (Test-Path -LiteralPath $leakSub -PathType Container) { $searchDirs.Add($leakSub) }
 
+    $foundHistoAtRoot = $false
+    $foundHprofAtRoot = $false
     foreach ($sd in $searchDirs) {
         $isSub = ($sd -ne $dir)
         foreach ($fi in @(Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
             $cand = Test-LeakFileNameCandidate $fi.Name
             if ($cand -eq '') { continue }
+            if ($isSub -and $cand -eq 'txt' -and $foundHistoAtRoot) { continue }
+            if ($isSub -and $cand -eq 'hprof' -and $foundHprofAtRoot) { continue }
             $dispName = $(if ($isSub) { 'leak/' + $fi.Name } else { $fi.Name })
             if ($cand -eq 'txt') {
                 if (-not [PerfLeakAnalyzer]::IsHistogramFile($fi.FullName)) { continue }
@@ -11255,8 +11296,12 @@ function Find-LeakAnalysisFiles([string]$dir) {
                 })
             }
         }
-        # perf/ 直下で 1 件以上見つかった場合は、perf/leak/ を二重参照しない
-        if (-not $isSub -and ($histos.Count -gt 0 -or $hprofs.Count -gt 0)) { break }
+        # perf/ 直下で見つかった種別は perf/leak/ から二重参照しない（未検出の種別のみ perf/leak/ で補完）
+        if (-not $isSub) {
+            $foundHistoAtRoot = ($histos.Count -gt 0)
+            $foundHprofAtRoot = ($hprofs.Count -gt 0)
+            if ($foundHistoAtRoot -and $foundHprofAtRoot) { break }
+        }
     }
 
     $histoPair = Select-LeakBeforeAfterPair $histos 'クラス別ヒストグラム'
@@ -11527,6 +11572,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     # ---- 5. Duplicate Loaded Classes & ClassLoader Anomalies ----
     $dupRows = New-Object System.Collections.Generic.List[object]
     $dupSeen = @{}
+    $hasClassBefore = $(if ($hasHistoAny) { $hasHistoBefore } else { $hasHprofBefore })
+    $hasClassAfter = $(if ($hasHistoAny) { $hasHistoAfter } else { $hasHprofAfter })
     foreach ($x in $histoDiffAll) {
         if ($x.DupAfter -gt 1 -or $x.DupBefore -gt 1) {
             $dupSeen[$x.ClassName] = 1
@@ -11534,6 +11581,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
             $dupRows.Add([pscustomobject]@{
                 Kind = '重複ロードクラス'; Name = $x.ClassName; Origin = $x.Origin
                 Before = $x.DupBefore; After = $x.DupAfter; Delta = $dGrow
+                HasBefore = $hasClassBefore; HasAfter = $hasClassAfter
                 Note = '同名クラスが複数の ClassLoader にロードされています。再デプロイ時の旧 ClassLoader 残留や動的クラス生成を確認してください。'
             })
         }
@@ -11553,6 +11601,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
                 $dupRows.Add([pscustomobject]@{
                     Kind = '重複ロードクラス (HPROF)'; Name = $dk; Origin = $org
                     Before = $vb; After = $va; Delta = $(if ($hasHprofPair) { $va - $vb } else { 0 })
+                    HasBefore = $hasHprofBefore; HasAfter = $hasHprofAfter
                     Note = 'ヒープダンプ内で同名クラス定義が複数存在します。ClassLoader リークの可能性があります。'
                 })
             }
@@ -11642,7 +11691,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
             elseif ($isAppOrMw -and $retMB -ge 2.0) { $lv = 1 }
         }
         if ($lv -gt 0) {
-            $colTx = $(if ($sr.ColAfter -gt 0) { '（コレクション要素数: ' + $(if ($hasHprofPair) { (N0 $sr.ColBefore) + ' → ' + (N0 $sr.ColAfter) } else { N0 $sr.ColAfter }) + ' 件）' } else { '' })
+            $singleCol = $(if ($hasHprofAfter) { $sr.ColAfter } else { $sr.ColBefore })
+            $colTx = $(if ($hasHprofPair -and ($sr.ColAfter -gt 0 -or $sr.ColBefore -gt 0)) { '（コレクション要素数: ' + (N0 $sr.ColBefore) + ' → ' + (N0 $sr.ColAfter) + ' 件）' } elseif (-not $hasHprofPair -and $singleCol -gt 0) { '（コレクション要素数: ' + (N0 $singleCol) + ' 件）' } else { '' })
             $det = '【保持元】' + $sr.PathToRoot + $colTx + "`n【確認】static フィールドに参照が蓄積しています。キャッシュの上限・TTL 設定や不要エントリの削除漏れを確認してください。"
             $cDelta = $(if ($hasHprofPair -and $sr.ColAfter -gt $sr.ColBefore) { [long]($sr.ColAfter - $sr.ColBefore) } else { $null })
             Add-LeakSuspect ('static|' + $sr.Key) $lv 'Static 保持元' $sr.DisplayName $sr.ProgramName $null ([Math]::Round($retMB, 2)) $cDelta $det
@@ -11656,7 +11706,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         $shMB = $(if ($hasClassPair) { [Math]::Round([double]$c.DeltaBytes / $mb, 2) } else { [Math]::Round([double]$c.SortBytes / $mb, 2) })
         $retB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
         $retA = $(if ($retAfterByCls.ContainsKey($c.ClassName)) { [long]$retAfterByCls[$c.ClassName] } else { 0L })
-        $retMB = $(if ($hasHprofPair) { [Math]::Round(([double]($retA - $retB)) / $mb, 2) } elseif ($hasHprofAfter -and $retA -gt 0) { [Math]::Round([double]$retA / $mb, 2) } else { $null })
+        $retMB = $(if ($hasHprofPair) { [Math]::Round(([double]($retA - $retB)) / $mb, 2) } elseif ($hasHprofAfter -and $retA -gt 0) { [Math]::Round([double]$retA / $mb, 2) } elseif ($hasHprofBefore -and $retB -gt 0) { [Math]::Round([double]$retB / $mb, 2) } else { $null })
         $pathTx = ''
         if ($bestRefByCls.ContainsKey($c.ClassName)) {
             $rf = $bestRefByCls[$c.ClassName]
@@ -11670,8 +11720,9 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
 
     # (c) Suspects from Oversized Collections (especially ThreadLocal / non-static owners!)
     foreach ($co in $colDiff) {
-        $ed = $(if ($hasHprofPair) { [int]$co.ElemDelta } else { [int]$co.ElemAfter })
-        $rdMB = $(if ($hasHprofPair -and $null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } else { 0.0 })
+        $singleElem = $(if ($hasHprofAfter) { [int]$co.ElemAfter } else { [int]$co.ElemBefore })
+        $ed = $(if ($hasHprofPair) { [int]$co.ElemDelta } else { $singleElem })
+        $rdMB = $(if ($hasHprofPair -and $null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } elseif ($hasHprofBefore -and $null -ne $co.RetBefore) { [double]$co.RetBefore / $mb } else { 0.0 })
         if ($co.OwnerLabel.StartsWith('[Static] ', [StringComparison]::Ordinal)) { continue } # already covered by Static Retainers
         $isTl = ($co.OwnerLabel -match 'ThreadLocal' -or $co.PathToRoot -match 'ThreadLocal')
         $isAppOrMw = ($co.OwnerOrigin -ne 'JDK / 配列' -or $isTl)
@@ -11687,16 +11738,17 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         }
         if ($lv -gt 0) {
             $kindLbl = $(if ($isTl) { 'ThreadLocal 保持' } else { '肥大化コレクション' })
-            $det = '【保持元】' + $co.PathToRoot + '（要素数: ' + $(if ($hasHprofPair) { (N0 $co.ElemBefore) + ' → ' + (N0 $co.ElemAfter) } else { N0 $co.ElemAfter }) + ' 件）' + "`n【確認】" + $(if ($isTl) { 'ThreadLocal に紐づくコレクションが肥大化しています。処理終了時の finally ブロックで ThreadLocal.remove() が呼ばれているか確認してください。' } else { 'コレクションの要素数が大幅に増加しています。上限設定・解放漏れを確認してください。' })
+            $det = '【保持元】' + $co.PathToRoot + '（要素数: ' + $(if ($hasHprofPair) { (N0 $co.ElemBefore) + ' → ' + (N0 $co.ElemAfter) } else { N0 $singleElem }) + ' 件）' + "`n【確認】" + $(if ($isTl) { 'ThreadLocal に紐づくコレクションが肥大化しています。処理終了時の finally ブロックで ThreadLocal.remove() が呼ばれているか確認してください。' } else { 'コレクションの要素数が大幅に増加しています。上限設定・解放漏れを確認してください。' })
             Add-LeakSuspect ('col|' + $co.Key) $lv $kindLbl ($co.OwnerLabel + ' (' + $co.CollectionType + ')') $co.OwnerProgram $null $(if ($rdMB -gt 0) { [Math]::Round($rdMB, 2) } else { $null }) ([long]$ed) $det
         }
     }
 
     # (d) Suspects from Duplicate ClassLoaders (app classes)
     foreach ($dr in $dupRows) {
-        if ($dr.Origin -eq 'アプリ / 業務候補' -and $dr.After -gt 1) {
+        $dupActive = $(if ($dr.HasAfter) { [int]$dr.After } else { [int]$dr.Before })
+        if ($dr.Origin -eq 'アプリ / 業務候補' -and $dupActive -gt 1) {
             $lv = $(if ($dr.Delta -gt 0) { 3 } else { 2 })
-            Add-LeakSuspect ('dup|' + $dr.Name) $lv 'ClassLoader 重複' $dr.Name ([PerfLeakAnalyzer]::ExtractProgramName($dr.Name)) $null $null ([long]$dr.After) ('【確認】' + $dr.Note)
+            Add-LeakSuspect ('dup|' + $dr.Name) $lv 'ClassLoader 重複' $dr.Name ([PerfLeakAnalyzer]::ExtractProgramName($dr.Name)) $null $null ([long]$dupActive) ('【確認】' + $dr.Note)
         }
     }
 
@@ -11748,20 +11800,35 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         Sort-Object -Property @{ Expression = { $(if ($hasClassPair) { $_.DeltaBytes } elseif ($hasHistoAfter -or $hasHprofAfter) { $_.AfterBytes } else { $_.BeforeBytes }) }; Descending = $true }, @{ Expression = { $_.DeltaInst }; Descending = $true } | Select-Object -First 40)
 
     # ---- 8. Build Sections for 「メモリリーク分析」 Sheet (12-column grid A..L) ----
+    $sourceLabel = if ($hasHistoAny -and $hasHprofAny) { 'ヒストグラム・ヒープダンプ' }
+        elseif ($hasHistoAny) { 'ヒストグラム' }
+        elseif ($hasHprofAny) { 'ヒープダンプ' }
+        elseif ($found.Histos.Count -gt 0 -and $found.Hprofs.Count -gt 0) { 'ヒストグラム・ヒープダンプ' }
+        elseif ($found.Histos.Count -gt 0) { 'ヒストグラム' }
+        else { 'ヒープダンプ' }
+    $sourceFilesText = if ($hasHistoAny -and $hasHprofAny) { 'GC.class_histogram (.txt) と GC.heap_dump (.hprof / .hprof.gz)' }
+        elseif ($hasHistoAny) { 'GC.class_histogram (.txt)' }
+        elseif ($hasHprofAny) { 'GC.heap_dump (.hprof / .hprof.gz)' }
+        else { 'GC.class_histogram (.txt) / GC.heap_dump (.hprof / .hprof.gz)' }
     $secs = New-Object System.Collections.Generic.List[object]
 
     # Section 1: 総合判定・分析サマリー
-    $s1 = New-Sec '総合判定・分析サマリー' 'テスト前後のクラス別ヒストグラム (GC.class_histogram) とヒープダンプ (GC.heap_dump) を分析した結果の要約です。アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ClassLoader 重複からリーク疑いのあるプログラム・クラスファイルを特定します。' @('観点', '結果', '詳細・所見') @('key+2', 'bold+1', 'wrap+')
+    $s1Note = if ($hasHprofAny) {
+        'テスト前後の ' + $sourceFilesText + ' を分析した結果の要約です。アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ClassLoader 重複からリーク疑いのあるプログラム・クラスファイルを特定します。'
+    } else {
+        'テスト前後の ' + $sourceFilesText + ' を分析した結果の要約です。アプリ固有クラス・パッケージ別の増加や ClassLoader 重複からリーク疑いのあるプログラム・クラスファイルを特定します（保持サイズ・GC ルート参照経路の解析には GC.heap_dump (.hprof) が必要です）。'
+    }
+    $s1 = New-Sec '総合判定・分析サマリー' $s1Note @('観点', '結果', '詳細・所見') @('key+2', 'bold+1', 'wrap+')
     $topNames = @($suspects | Select-Object -First 3 | ForEach-Object { $_.Name })
     $topSummary = $(if ($topNames.Count -gt 0) { $topNames -join ' / ' } else { 'リーク疑い候補は検出されませんでした' })
     $judgeDetail = if (-not $hasClassPair -and -not $hasHprofPair) {
         '片側のスナップショットのみのため、単一時点の占有・保持上位を表示しています。テスト前後の両方を取得すると差分比較が可能です。'
     } else {
         switch ($maxLv) {
-            3 { 'テスト前後でアプリケーションクラスまたは保持元の大幅な増加を検出しました。下の「メモリリーク疑い候補」および参照元経路から該当ソースファイルの解放漏れを確認してください。' }
-            2 { 'テスト前後で増加が見られるクラスまたはコレクションがあります。キャッシュのウォームアップかリークかを、より長時間の試験または保持元コードで確認してください。' }
+            3 { if ($hasHprofAny) { 'テスト前後でアプリケーションクラスまたは保持元の大幅な増加を検出しました。下の「メモリリーク疑い候補」および参照元経路から該当ソースファイルの解放漏れを確認してください。' } else { 'テスト前後でアプリケーションクラスの大幅な増加を検出しました。下の「メモリリーク疑い候補」およびクラス別前後比較から該当ソースファイルの解放漏れを確認してください。' } }
+            2 { if ($hasHprofAny) { 'テスト前後で増加が見られるクラスまたはコレクションがあります。キャッシュのウォームアップかリークかを、より長時間の試験または保持元コードで確認してください。' } else { 'テスト前後で増加が見られるクラスがあります。キャッシュのウォームアップかリークかを、より長時間の試験または該当ソースコードで確認してください。' } }
             1 { '軽微な増加が見られますが、強いリーク兆候ではありません。長時間の負荷試験で頭打ちになるか確認してください。' }
-            default { 'テスト前後でリークを強く疑うクラス・保持元の増加は検出されませんでした。' }
+            default { if ($hasHprofAny) { 'テスト前後でリークを強く疑うクラス・保持元の増加は検出されませんでした。' } else { 'テスト前後でリークを強く疑うクラスの増加は検出されませんでした。' } }
         }
     }
     Sec-Add $s1 @('総合判定', (V2 $overallLabel $overallFmt), $judgeDetail)
@@ -11820,7 +11887,12 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     $secs.Add($s2)
 
     # Section 3: メモリリーク疑い候補（プログラム・クラスファイル特定）
-    $s3 = New-Sec 'メモリリーク疑い候補（プログラム・クラスファイル特定）' 'アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ミドルウェア資源クラスを横断評価し、メモリリークの疑い度が高い順に並べた一覧です。「浅い増加 (MB)」はそのクラス単体のサイズ、「保持増加 (MB)」はそのオブジェクト/フィールド経由で解放できなくなっている全データ（byte[]・String 等を含む）の合計サイズです。' @('順位', '疑い度', '種別', 'プログラム / クラス名', '浅い増加 (MB)', '保持増加 (MB)', '増加個数', '保持元経路・確認ポイント') @('int', 'sevl', 'textc', 'wrap', 'dec2', 'dec2', 'int', 'wrap+')
+    $s3Note = if ($hasHprofAny) {
+        'アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ミドルウェア資源クラスを横断評価し、メモリリークの疑い度が高い順に並べた一覧です。「浅い増加 (MB)」はそのクラス単体のサイズ、「保持増加 (MB)」はそのオブジェクト/フィールド経由で解放できなくなっている全データ（byte[]・String 等を含む）の合計サイズです。'
+    } else {
+        'アプリ固有クラス・ミドルウェア資源クラスを評価し、メモリリークの疑い度が高い順に並べた一覧です。「浅い増加 (MB)」はそのクラス単体のサイズです（GC.heap_dump 未取得のため「保持増加 (MB)」および GC ルート参照経路は空欄になります）。'
+    }
+    $s3 = New-Sec 'メモリリーク疑い候補（プログラム・クラスファイル特定）' $s3Note @('順位', '疑い度', '種別', 'プログラム / クラス名', '浅い増加 (MB)', '保持増加 (MB)', '増加個数', '保持元経路・確認ポイント') @('int', 'sevl', 'textc', 'wrap', 'dec2', 'dec2', 'int', 'wrap+')
     if ($suspects.Count -gt 0) {
         $rk = 0
         foreach ($sp in @($suspects | Select-Object -First 30)) {
@@ -11829,7 +11901,14 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
             Sec-Add $s3 @($rk, $badge, $sp.Kind, $sp.Name, $sp.ShDeltaMB, $sp.RetDeltaMB, $sp.InstDelta, $sp.Detail)
         }
     } else {
-        Sec-Add $s3 @(1, (V2 '○ なし' 'sevl'), '－', '（リーク疑い候補は検出されませんでした）', $null, $null, $null, 'テスト前後でアプリケーションクラス・Static 保持元・コレクションに顕著な増加は見られませんでした。')
+        $s3EmptyNote = if (-not $hasClassPair -and -not $hasHprofPair) {
+            '単一時点のスナップショットでは顕著なリーク疑い候補は検出されませんでした。'
+        } elseif ($hasHprofAny) {
+            'テスト前後でアプリケーションクラス・Static 保持元・コレクションに顕著な増加は見られませんでした。'
+        } else {
+            'テスト前後でアプリケーションクラスに顕著な増加は見られませんでした。'
+        }
+        Sec-Add $s3 @(1, (V2 '○ なし' 'sevl'), '－', '（リーク疑い候補は検出されませんでした）', $null, $null, $null, $s3EmptyNote)
     }
     $secs.Add($s3)
 
@@ -11866,10 +11945,14 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
             $dMB = $(if ($null -ne $c.DeltaBytes) { [Math]::Round([double]$c.DeltaBytes / $mb, 3) } else { $null })
             $pctTx = $(if ($hasClassPair) { Format-LeakGrowthPct $c.BeforeBytes $c.AfterBytes } else { '－' })
             $noteTx = Test-LeakCheckHint $c.ClassName $c.Origin
-            if ($retAfterByCls.ContainsKey($c.ClassName) -and [long]$retAfterByCls[$c.ClassName] -gt 0) {
-                $rA = [long]$retAfterByCls[$c.ClassName]
-                $rB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
-                $noteTx = '[保持サイズ: ' + $(if ($hasHprofPair) { (N2 ($rB / $mb)) + '→' + (N2 ($rA / $mb)) + ' MB (' + $(if ($rA -ge $rB) { '+' } else { '' }) + (N2 (($rA - $rB) / $mb)) + ' MB)' } else { (N2 ($rA / $mb)) + ' MB' }) + '] ' + $noteTx
+            $rA = $(if ($retAfterByCls.ContainsKey($c.ClassName)) { [long]$retAfterByCls[$c.ClassName] } else { 0L })
+            $rB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
+            if ($hasHprofPair -and ($rA -gt 0 -or $rB -gt 0)) {
+                $noteTx = '[保持サイズ: ' + (N2 ($rB / $mb)) + '→' + (N2 ($rA / $mb)) + ' MB (' + $(if ($rA -ge $rB) { '+' } else { '' }) + (N2 (($rA - $rB) / $mb)) + ' MB)] ' + $noteTx
+            } elseif ($hasHprofAfter -and $rA -gt 0) {
+                $noteTx = '[保持サイズ: ' + (N2 ($rA / $mb)) + ' MB] ' + $noteTx
+            } elseif ($hasHprofBefore -and $rB -gt 0) {
+                $noteTx = '[保持サイズ: ' + (N2 ($rB / $mb)) + ' MB] ' + $noteTx
             }
             Sec-Add $s5 @($rk, $badge, $c.Origin, $c.ClassName, $c.BeforeInst, $c.AfterInst, $c.DeltaInst, $bMB, $aMB, $dMB, $pctTx, $noteTx)
         }
@@ -11919,7 +12002,9 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
                 $seenDom[$dm.DisplayName] = 1; if ($dm.PathToRoot -ne '') { $seenDomPath[$dm.PathToRoot] = 1 }
                 $retRows.Add([pscustomobject]@{
                     Origin = $dm.Origin; DisplayName = $dm.DisplayName
-                    RetBefore = $null; RetAfter = $dm.RetainedBytes; RetDelta = $null
+                    RetBefore = $(if ($hasHprofAfter) { $null } else { $dm.RetainedBytes })
+                    RetAfter = $(if ($hasHprofAfter) { $dm.RetainedBytes } else { $null })
+                    RetDelta = $null
                     PathToRoot = $dm.PathToRoot; SortKey = $dm.RetainedBytes
                 })
             }
@@ -11935,7 +12020,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
                 $rb = $(if ($null -ne $rr.RetBefore) { [Math]::Round([double]$rr.RetBefore / $mb, 2) } else { $null })
                 $ra = $(if ($null -ne $rr.RetAfter) { [Math]::Round([double]$rr.RetAfter / $mb, 2) } else { $null })
                 $rd = $(if ($null -ne $rr.RetDelta) { [Math]::Round([double]$rr.RetDelta / $mb, 2) } else { $null })
-                $occ = $(if ($totReach -gt 0 -and $null -ne $rr.RetAfter) { [Math]::Round([double]$rr.RetAfter / $totReach, 4) } else { $null })
+                $occBytes = $(if ($hasHprofAfter) { $rr.RetAfter } else { $rr.RetBefore })
+                $occ = $(if ($totReach -gt 0 -and $null -ne $occBytes) { [Math]::Round([double]$occBytes / $totReach, 4) } else { $null })
                 Sec-Add $s7 @($rk, $rr.Origin, $rr.DisplayName, $rb, $ra, $rd, $occ, $rr.PathToRoot)
             }
             $secs.Add($s7)
@@ -11958,7 +12044,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         }
 
         # Section 9a: 肥大化コレクション検出
-        $bigCols = @($colDiff | Where-Object { ($null -ne $_.ElemAfter -and $_.ElemAfter -ge 200) -or ($null -ne $_.ElemBefore -and $_.ElemBefore -ge 200) -or ($null -ne $_.RetAfter -and $_.RetAfter -ge 524288) } | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true } | Select-Object -First 25)
+        $bigCols = @($colDiff | Where-Object { ($null -ne $_.ElemAfter -and $_.ElemAfter -ge 200) -or ($null -ne $_.ElemBefore -and $_.ElemBefore -ge 200) -or ($null -ne $_.RetAfter -and $_.RetAfter -ge 524288) -or ($null -ne $_.RetBefore -and $_.RetBefore -ge 524288) } | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true } | Select-Object -First 25)
         if ($bigCols.Count -gt 0) {
             $s9a = New-Sec '肥大化コレクション検出' 'ヒープダンプ内で要素数が多い（200 件以上）、またはテスト前後で大きく増加した Map / List / Queue 等のコレクション一覧です。上限のないキャッシュや解放されないリストの特定に有効です。' @('順位', 'コレクション型', '所有者（Static / 保持クラス.フィールド）', '要素数（前）', '要素数（後）', '要素増加数', '保持 (MB)', 'GC ルート経路・備考') @('int', 'textc+1', 'wrap', 'int', 'int', 'intb', 'dec2b', 'wrap+')
             $rk = 0
@@ -11976,15 +12062,20 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     if ($hasClSection) {
         $s9b = New-Sec 'ClassLoader・重複ロードクラス検出' '複数の ClassLoader による同名クラスの重複ロードや、多数のクラスを保持する ClassLoader の一覧です。再デプロイ残留・動的クラス生成による Metaspace / ClassLoader リークの確認に使います。' @('順位', '検出種別', 'ClassLoader / 重複クラス名', '前', '後', '増加数', '代表アプリクラス・確認ポイント') @('int', 'textc+1', 'wrap', 'int', 'int', 'intb', 'wrap+')
         $rk = 0
-        foreach ($dr in @($dupRows | Sort-Object -Property @{ Expression = { $(if ($_.Origin -eq 'アプリ / 業務候補') { 0 } else { 1 }) } }, @{ Expression = { $_.Delta }; Descending = $true }, @{ Expression = { $_.After }; Descending = $true } | Select-Object -First 20)) {
+        foreach ($dr in @($dupRows | Sort-Object -Property @{ Expression = { $(if ($_.Origin -eq 'アプリ / 業務候補') { 0 } else { 1 }) } }, @{ Expression = { $_.Delta }; Descending = $true }, @{ Expression = { $(if ($_.HasAfter) { $_.After } else { $_.Before }) }; Descending = $true } | Select-Object -First 20)) {
             $rk++
-            Sec-Add $s9b @($rk, $dr.Kind, $dr.Name, $dr.Before, $dr.After, $dr.Delta, $dr.Note)
+            $drB = $(if ($dr.HasBefore) { $dr.Before } else { $null })
+            $drA = $(if ($dr.HasAfter) { $dr.After } else { $null })
+            $drD = $(if ($dr.HasBefore -and $dr.HasAfter) { $dr.Delta } else { $null })
+            Sec-Add $s9b @($rk, $dr.Kind, $dr.Name, $drB, $drA, $drD, $dr.Note)
         }
         if ($null -ne $primaryHprof) {
             foreach ($cl in @($primaryHprof.ClassLoaders | Select-Object -First 15)) {
                 $rk++
                 $clNote = $(if ($cl.RetainedBytes -gt 0) { '保持サイズ ' + (N2 ($cl.RetainedBytes / $mb)) + ' MB / ' } else { '' }) + $(if ($cl.SampleAppClasses -ne '') { '代表アプリクラス: ' + $cl.SampleAppClasses } else { 'ロード済みクラス数上位の ClassLoader' })
-                Sec-Add $s9b @($rk, 'ClassLoader', $cl.LoaderClass, $null, $cl.LoadedClasses, $null, $clNote)
+                $clB = $(if (-not $hasHprofAfter -and $hasHprofBefore) { $cl.LoadedClasses } else { $null })
+                $clA = $(if ($hasHprofAfter) { $cl.LoadedClasses } else { $null })
+                Sec-Add $s9b @($rk, 'ClassLoader', $cl.LoaderClass, $clB, $clA, $null, $clNote)
             }
         }
         $secs.Add($s9b)
@@ -11995,7 +12086,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         $s10 = New-Sec 'Eclipse MAT での詳細確認コマンド（参考）' 'さらに詳細なオブジェクトの中身（String の値や個別インスタンス）まで確認したい場合は、以下のコマンドで Eclipse Memory Analyzer (MAT) を実行してください（B 列をコピー）。' @('No.', 'コマンド（B 列をコピー）', '目的・注意') @('int', 'code+5', 'wrap+')
         $no = 0
         $afName = $(if ($null -ne $found.HprofPair.After) { $found.HprofPair.After.Name } elseif ($null -ne $found.HprofPair.Before) { $found.HprofPair.Before.Name } else { 'heap_after.hprof' })
-        $no++; Sec-Add $s10 @($no, ('ParseHeapDump.bat "' + $afName + '" org.eclipse.mat.api:suspects'), 'テスト後のヒープダンプから Leak Suspects レポート (HTML zip) を自動生成します。MemoryAnalyzer.ini の -Xmx はダンプサイズ以上に設定してください。')
+        $matSnapLbl = $(if ($null -ne $found.HprofPair.After) { 'テスト後のヒープダンプ' } elseif ($null -ne $found.HprofPair.Before) { 'テスト前のヒープダンプ' } else { 'ヒープダンプ' })
+        $no++; Sec-Add $s10 @($no, ('ParseHeapDump.bat "' + $afName + '" org.eclipse.mat.api:suspects'), ($matSnapLbl + 'から Leak Suspects レポート (HTML zip) を自動生成します。MemoryAnalyzer.ini の -Xmx はダンプサイズ以上に設定してください。'))
         if ($hasHprofPair) {
             $bfName = $found.HprofPair.Before.Name
             $no++; Sec-Add $s10 @($no, ('# MAT GUI で "' + $afName + '" と "' + $bfName + '" を開き、Histogram → Compare Basket で前後比較'), '2 つのヒープダンプ間のクラス別・Dominator Tree の詳細差分を対話的に確認できます。')
@@ -12005,6 +12097,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
 
     # Build digest info for comparison summary (perf_summary_*.xlsx)
     $topSp = $(if ($suspects.Count -gt 0) { $suspects[0] } else { $null })
+    $dSign = $(if ($hasClassPair -or $hasHprofPair) { '+' } else { '' })
     $digestInfo = [pscustomobject]@{
         Level = $maxLv
         Label = $overallLabel
@@ -12014,7 +12107,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         HeapGrowth = $(if ($hasHistoPair) { $histoTotalTx } elseif ($hasHprofPair) { $hprofTotalTx } else { $(if ($hasHistoAny) { $histoTotalTx } else { $hprofTotalTx }) })
         SuspectCount = $suspects.Count
         TopSuspect = $(if ($null -ne $topSp) { $topSp.Name } else { 'なし' })
-        TopSuspectDetail = $(if ($null -ne $topSp) { ($topSp.Kind + $(if ($null -ne $topSp.RetDeltaMB) { ' / 保持 +' + (N2 $topSp.RetDeltaMB) + ' MB' } elseif ($null -ne $topSp.ShDeltaMB) { ' / 浅 +' + (N2 $topSp.ShDeltaMB) + ' MB' } else { '' })) } else { '' })
+        TopSuspectDetail = $(if ($null -ne $topSp) { ($topSp.Kind + $(if ($null -ne $topSp.RetDeltaMB) { ' / 保持 ' + $(if ($topSp.RetDeltaMB -ge 0) { $dSign } else { '' }) + (N2 $topSp.RetDeltaMB) + ' MB' } elseif ($null -ne $topSp.ShDeltaMB) { ' / 浅 ' + $(if ($topSp.ShDeltaMB -ge 0) { $dSign } else { '' }) + (N2 $topSp.ShDeltaMB) + ' MB' } else { '' })) } else { '' })
     }
 
     return [pscustomobject]@{
@@ -12025,6 +12118,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         JudgeDetail = $judgeDetail
         HistoTotalText = $histoTotalTx
         HprofTotalText = $hprofTotalTx
+        SourceLabel = $sourceLabel
+        SourceFilesText = $sourceFilesText
         Suspects = $suspects
         UsedFileNames = $found.UsedFileNames
         Warnings = $warns
