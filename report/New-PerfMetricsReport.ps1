@@ -42,7 +42,8 @@
       -Service (複数選択可)・-MaxRows (既定 200000 から増やすか)・-NoItemGuide (既定: 作成しない)・
       -NoRecommendedMetrics (既定: 出力しない)・-From / -To・-ChartTimeUnit (既定: 自動、1h/3h/6h/12h)・
       -NoTxSeparatePool (既定: CSV の設定を使用)・構成の前提 (ECS・JVM・ALB・DB の構成。既定値を表示し、変更可)・
-      -MemoryLeakGuide (メモリリーク調査の追記。既定: 追記しない) をダイアログで指定できます。
+      -MemoryLeakGuide (メモリリーク調査の追記。既定: 追記しない)・
+      -MemoryLeakAnalysis (実ファイルのヒストグラム・ヒープダンプ分析による「メモリリーク分析」シート出力。既定: 実行しない) をダイアログで指定できます。
       再出力では、レポートがあるフォルダーを選び、比較サマリーに含めるレポートを画面で選びます (既定はすべて選択)。
     ・-OutputPath を省略した場合、既定でこのスクリプトと同階層の output ディレクトリにレポートを出力します。
 
@@ -133,6 +134,14 @@
     perf-metrics.sh に収集 leak を組み込む / 方法 2 = perf-metrics.sh と切り離した別のシェル perf-leak.sh) を追加します。
     省略時は出力しません (対話モードでは、レポートの出力条件画面の「10. メモリリーク調査の追記」で指定します。既定は「追記しない」)。
 
+.PARAMETER MemoryLeakAnalysis
+    perf/ フォルダ配下に配置された性能テスト前後のクラス別ヒストグラム (jcmd GC.class_histogram の .txt) および
+    ヒープダンプ (jcmd GC.heap_dump の .hprof / .hprof.gz) を自動取得・分析し、メモリリークの疑いがある
+    プログラム・クラスファイルを特定するための「メモリリーク分析」シートとサマリー要約を出力します。
+    ファイル名内の before / after の位置が異なっていても自動認識し、表記が無い場合は日時順で前後を判定します。
+    対象ファイルが存在するコンテナのブックにのみシートを出力します。省略時は実行しません
+    (対話モードでは、レポートの出力条件画面の「11. メモリリーク調査の実行」で選択します。既定は「実行しない」)。
+
 .PARAMETER ChartTimeUnit
     グラフの横軸 (時間軸) の目盛り間隔を指定します (データは元の計測間隔のまま描画します)。
     指定できる値: auto (既定・期間に応じて自動設定) / 1h (1時間単位) / 3h (3時間単位) / 6h (6時間単位) / 12h (12時間単位)。
@@ -222,7 +231,8 @@ param(
     [switch]$Open,
     [ValidateSet('auto', 'true', 'false')][string]$NoTxSeparatePool = 'auto',
     [switch]$NoPremise,
-    [switch]$MemoryLeakGuide
+    [switch]$MemoryLeakGuide,
+    [switch]$MemoryLeakAnalysis
 )
 
 #------------------------------------------------------------------------------
@@ -269,13 +279,14 @@ param(
     [switch]$Open,
     [ValidateSet('auto', 'true', 'false')][string]$NoTxSeparatePool = 'auto',
     [switch]$NoPremise,
-    [switch]$MemoryLeakGuide
+    [switch]$MemoryLeakGuide,
+    [switch]$MemoryLeakAnalysis
 )
 # 比較サマリーのタイトル (-Title を指定したときは、その後ろに「比較サマリー」を付ける)
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.11.2'
+$Version = '3.12.0'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -2119,8 +2130,21 @@ $COLN = [PerfRpt]::ExcelColumnNames()
 $TempDirs = New-Object System.Collections.Generic.List[string]
 $ArchiveRe = [regex]'(?i)\.(zip|tar|tgz|tar\.gz)$'
 $MaxArchiveDepth = 5
+function Test-LeakDirFiles([string]$d) {
+    if (-not $MemoryLeakAnalysis) { return $false }
+    foreach ($fi in @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)) {
+        $nl = $fi.Name.ToLowerInvariant()
+        if ($nl.EndsWith('.hprof') -or $nl.EndsWith('.hprof.gz')) { return $true }
+        if ($nl.EndsWith('.txt') -and $nl -ne 'jvm_info.txt') {
+            Initialize-LeakAnalyzer
+            if ([PerfLeakAnalyzer]::IsHistogramFile($fi.FullName)) { return $true }
+        }
+    }
+    return $false
+}
 function Test-PerfDir([string]$d) {
     foreach ($f in $DataFiles) { if (Test-Path -LiteralPath (Join-Path $d $f)) { return $true } }
+    if (Test-LeakDirFiles $d) { return $true }
     return $false
 }
 function New-TempDir() {
@@ -2133,13 +2157,51 @@ function New-TempDir() {
 function Expand-PerfArchive([string]$file) {
     $tmp = New-TempDir
     if ([IO.Path]::GetFileName($file).ToLowerInvariant().EndsWith('.zip')) {
-        [IO.Compression.ZipFile]::ExtractToDirectory($file, $tmp)
+        if ($MemoryLeakAnalysis) {
+            [IO.Compression.ZipFile]::ExtractToDirectory($file, $tmp)
+        } else {
+            # メモリリーク分析を実行しない場合は大容量の .hprof / .hprof.gz の一時展開を省く
+            $za = [IO.Compression.ZipFile]::OpenRead($file)
+            try {
+                $hasHprof = $false
+                foreach ($e in $za.Entries) {
+                    $el = $e.Name.ToLowerInvariant()
+                    if ($el.EndsWith('.hprof') -or $el.EndsWith('.hprof.gz')) { $hasHprof = $true; break }
+                }
+                if (-not $hasHprof) {
+                    $za.Dispose(); $za = $null
+                    [IO.Compression.ZipFile]::ExtractToDirectory($file, $tmp)
+                } else {
+                    $baseFull = ([IO.Path]::GetFullPath($tmp)).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+                    foreach ($e in $za.Entries) {
+                        $el = $e.Name.ToLowerInvariant()
+                        if ($el.EndsWith('.hprof') -or $el.EndsWith('.hprof.gz')) { continue }
+                        $rel = $e.FullName.Replace('/', [IO.Path]::DirectorySeparatorChar).TrimStart([IO.Path]::DirectorySeparatorChar)
+                        if ($rel -eq '') { continue }
+                        $dest = [IO.Path]::GetFullPath((Join-Path $tmp $rel))
+                        if (-not $dest.StartsWith($baseFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                        if ([string]::IsNullOrEmpty($e.Name)) {
+                            [void][IO.Directory]::CreateDirectory($dest)
+                        } else {
+                            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+                            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+                        }
+                    }
+                }
+            } finally {
+                if ($null -ne $za) { $za.Dispose() }
+            }
+        }
     } else {
         $tarExe = 'tar'
         if ($env:SystemRoot -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\tar.exe'))) { $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe' }
         # 作業ディレクトリ .work は展開しない (perf-metrics.sh 3.1.0 までの pack は、/tmp に書けないときの .work と
         # jboss-cli の FIFO (cli.in) も入れていた。Windows の tar.exe は FIFO を作れずに失敗するため)
-        & $tarExe -xf $file -C $tmp --exclude .work
+        if ($MemoryLeakAnalysis) {
+            & $tarExe -xf $file -C $tmp --exclude .work
+        } else {
+            & $tarExe -xf $file -C $tmp --exclude .work --exclude '*.hprof' --exclude '*.hprof.gz'
+        }
         if ($LASTEXITCODE -ne 0) { throw "展開に失敗しました: $file" }
     }
     return $tmp
@@ -2283,10 +2345,27 @@ function Test-SiblingPackArchive([string]$arcPath, [string]$arcName, [string]$pa
 function Find-PerfDirs([string]$root, [string]$label, [bool]$extracted, [int]$depth, [System.Collections.Generic.List[object]]$found) {
     if (Test-PerfDir $root) { $found.Add([pscustomobject]@{ Dir = $root; Label = $label; Extracted = $extracted }); return }
     $dirs = New-Object System.Collections.Generic.List[string]
+    $leakOnlyDirs = New-Object System.Collections.Generic.List[string]
     $arcs = New-Object System.Collections.Generic.List[object]
     foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue)) {
         if ($DataFiles -contains $f.Name) { if (-not $dirs.Contains($f.DirectoryName)) { $dirs.Add($f.DirectoryName) } }
         elseif ($ArchiveRe.IsMatch($f.Name)) { $arcs.Add($f) }
+        elseif ($MemoryLeakAnalysis) {
+            $fl = $f.Name.ToLowerInvariant()
+            if ($fl.EndsWith('.hprof') -or $fl.EndsWith('.hprof.gz')) {
+                if (-not $leakOnlyDirs.Contains($f.DirectoryName)) { $leakOnlyDirs.Add($f.DirectoryName) }
+            } elseif ($fl.EndsWith('.txt') -and $fl -ne 'jvm_info.txt' -and -not $dirs.Contains($f.DirectoryName) -and -not $leakOnlyDirs.Contains($f.DirectoryName)) {
+                Initialize-LeakAnalyzer
+                if ([PerfLeakAnalyzer]::IsHistogramFile($f.FullName)) { $leakOnlyDirs.Add($f.DirectoryName) }
+            }
+        }
+    }
+    foreach ($ld in $leakOnlyDirs) {
+        if ($dirs.Contains($ld)) { continue }
+        # すでに認識された perf/ の直下の leak/ サブフォルダは別タスクとして扱わない
+        $pLd = [IO.Path]::GetDirectoryName($ld)
+        if ((Split-Path -Leaf $ld).ToLowerInvariant() -eq 'leak' -and $dirs.Contains($pLd)) { continue }
+        $dirs.Add($ld)
     }
     $parents = @{}
     foreach ($d in ($dirs | Sort-Object)) {
@@ -3764,7 +3843,17 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $logLines = @()
     $lp = Join-Path $dir 'collector.log'
     if (Test-Path -LiteralPath $lp) { $logLines = [IO.File]::ReadAllLines($lp, $Utf8) }
-    if ($TB.Count -eq 0) { Write-Warning "この期間のデータがありません: $dir"; return }
+    $leakAna = $null
+    if ($MemoryLeakAnalysis) {
+        $leakAna = Invoke-LeakAnalysis $dir $who
+        if ($null -ne $leakAna) {
+            $script:LeakAnalyzedTasks++
+            Write-Info ('メモリリーク調査: ' + $leakAna.OverallLabel + '（対象ファイル ' + $leakAna.UsedFileNames.Count + ' 件、候補 ' + $leakAna.Suspects.Count + ' 件）')
+        } else {
+            Write-Info 'メモリリーク調査: 対象ファイル (GC.class_histogram / GC.heap_dump) なしのため「メモリリーク分析」シートを省略します'
+        }
+    }
+    if ($TB.Count -eq 0 -and $null -eq $leakAna) { Write-Warning "この期間のデータがありません: $dir"; return }
     Update-TaskSubProgress 0.25 ("CSV 読み込み完了 ({0} ファイル)・集計分析中" -f ($TB.Count + $AT.Count)) $true
     $hasJfrFiles = (Test-Path -LiteralPath (Join-Path $dir 'jfr')) -and (@(Get-ChildItem -LiteralPath (Join-Path $dir 'jfr') -Recurse -File -Filter '*.jfr' -ErrorAction SilentlyContinue).Count -gt 0)
 
@@ -7206,6 +7295,15 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
 
     # ---- サマリー ----
+    if ($null -ne $leakAna) {
+        if ($leakAna.OverallLevel -ge 3) {
+            AddF 3 'メモリリーク' ('ヒストグラム・ヒープダンプ分析でメモリリーク疑い（高）を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。最有力候補: ' + $leakAna.DigestInfo.TopSuspect + '。詳細は「メモリリーク分析」シートを確認してください。')
+        } elseif ($leakAna.OverallLevel -eq 2) {
+            AddF 2 'メモリリーク' ('ヒストグラム・ヒープダンプ分析で要確認（中）の増加を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。候補: ' + $leakAna.DigestInfo.TopSuspect + '。詳細は「メモリリーク分析」シートを確認してください。')
+        } elseif ($leakAna.OverallLevel -eq 1) {
+            AddF 1 'メモリリーク' ('ヒストグラム・ヒープダンプ分析で軽微な増加を検出しました（' + $leakAna.DigestInfo.HeapGrowth + '）。詳細は「メモリリーク分析」シートを確認してください。')
+        }
+    }
     $secSum = New-Object System.Collections.Generic.List[object]
     $sec = New-Sec '所見' '' @('重要度', '分類', '内容') @('sevl', 'bold', 'wrap+')
     # 重要度の高い順。同じ重要度は追加した順 (Sort-Object は安定ソートではないため 2 番目のキーに追加順を使う)。
@@ -7463,6 +7561,30 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         $secSum.Add($sec)
         $leakEval = [pscustomobject]@{ Lv = $lkMax; Up = $lkUp; Slight = $lkSlight }
+    }
+    # ---- メモリリーク分析結果（実ファイル: GC.class_histogram / GC.heap_dump、-MemoryLeakAnalysis） ----
+    if ($null -ne $leakAna) {
+        $sec = New-Sec 'メモリリーク分析結果（ヒストグラム・ヒープダンプ）' 'perf フォルダ内の GC.class_histogram (.txt) と GC.heap_dump (.hprof / .hprof.gz) を分析した結果の要約です。クラス別前後比較・プログラム別集計・保持サイズ (Retained Size)・GC ルート参照経路の詳細は「メモリリーク分析」シートにあります。' @('項目', '判定 / 値', '詳細・リーク疑い候補') @('key', 'sevl+1', 'wrap+')
+        Sec-Add $sec @('総合判定', (V2 $leakAna.OverallLabel $leakAna.OverallFmt), $leakAna.JudgeDetail)
+        if ($leakAna.HasHisto) { Sec-Add $sec @('ヒープ全体（ヒストグラム）', (V2 $leakAna.HistoTotalText 'bold'), ('使用ファイル: ' + ((@($leakAna.UsedFileNames | Where-Object { $_ -match '(?i)\.txt$' })) -join ' / '))) }
+        if ($leakAna.HasHprof) { Sec-Add $sec @('ヒープ全体（ヒープダンプ）', (V2 $leakAna.HprofTotalText 'bold'), ('使用ファイル: ' + ((@($leakAna.UsedFileNames | Where-Object { $_ -match '(?i)\.hprof' })) -join ' / '))) }
+        $topList = @($leakAna.Suspects | Select-Object -First 5)
+        if ($topList.Count -gt 0) {
+            $ri = 0
+            foreach ($sp in $topList) {
+                $ri++
+                $badge = switch ($sp.Lv) { 3 { V2 '■ 高' 'sevh' } 2 { V2 '▲ 中' 'sevm' } default { V2 '● 低' 'sevl' } }
+                $szBits = @()
+                if ($null -ne $sp.RetDeltaMB) { $szBits += ('保持 ' + $(if ($sp.RetDeltaMB -ge 0) { '+' } else { '' }) + (N2 $sp.RetDeltaMB) + ' MB') }
+                if ($null -ne $sp.ShDeltaMB) { $szBits += ('浅 ' + $(if ($sp.ShDeltaMB -ge 0) { '+' } else { '' }) + (N2 $sp.ShDeltaMB) + ' MB') }
+                if ($null -ne $sp.InstDelta -and $sp.InstDelta -gt 0) { $szBits += ('+' + (N0 $sp.InstDelta) + ' 個') }
+                $firstLine = ($sp.Detail -split "`n")[0]
+                Sec-Add $sec @(('疑い候補 ' + $ri + ' (' + $sp.Kind + ')'), $badge, ($sp.Name + $(if ($szBits.Count -gt 0) { '（' + ($szBits -join '、') + '）' } else { '' }) + "`n" + $firstLine))
+            }
+        } else {
+            Sec-Add $sec @('疑い候補', (V2 '○ なし' 'sevl'), 'テスト前後でアプリケーションクラス・Static 保持元・コレクションに顕著な増加は検出されませんでした。')
+        }
+        $secSum.Add($sec)
     }
     $sec = New-Sec '主要指標' '最大・95% 値・平均・最小は、期間中の取得値 (区間の値) から求めています。値が 1 つの行は期間全体の値です。' @('分類', '指標', '最大', '95% 値', '平均', '最小', '単位', '備考') @('key', 'wrap', 'dec1', 'dec1', 'dec1', 'dec1', 'textc', 'wrap')
     $BF = @{ int = 'intb'; dec1 = 'dec1b'; dec2 = 'dec2b'; pct = 'pctb' }
@@ -7853,6 +7975,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($needOn -and $hiNeed.Count -gt 0) { ActAdd 0.9 ('「追加を推奨するメトリクス」の優先度「高」の項目を集める (' + (@($hiNeed | Select-Object -First 3 | ForEach-Object { ([string]$_.Item -split '（')[0] }) -join '、') + ')') }
         if ($preDiffItems.Count -gt 0) { ActAdd 1.7 ('構成の前提と違う値 (' + (@($preDiffItems | Select-Object -First 3 | ForEach-Object { ([string]$_ -split ' \(')[0] }) -join '・') + ') を確認する (試験環境のタスク定義・JVM オプションが前提どおりか。前提が古い場合は出力条件画面で前提を直す)') }
         if ($null -ne $leakEval -and $leakEval.Lv -ge 2) { ActAdd $(if ($leakEval.Lv -ge 3) { 2.8 } else { 1.8 }) ('メモリリークの原因を特定する: 「メモリリーク調査」シートの方法 1 (PERF_COLLECTORS に leak) か方法 2 (perf-leak.sh) で、クラス別ヒストグラムの時系列と GC ルートへの経路付きの JFR を集める (増えている: ' + (@($leakEval.Up) -join '・') + ')') }
+        if ($null -ne $leakAna -and $leakAna.OverallLevel -ge 2) { ActAdd $(if ($leakAna.OverallLevel -ge 3) { 3.5 } else { 2.3 }) ('メモリリーク疑い候補のプログラムを調査する: 「メモリリーク分析」シートで ' + $leakAna.DigestInfo.TopSuspect + ' の保持元参照経路 (GC ルート経路) と解放漏れ (static コレクション・キャッシュ・ThreadLocal・セッション等) を確認') }
         if ($act0.Count -eq 0) { ActAdd 0.5 '試験時の応答時間とエラー率を JMeter の結果で確認し、同じ時間帯の資源の推移と照合' }
         $acts = @($act0 | Sort-Object -Property @{ Expression = { $_.P }; Descending = $true }, @{ Expression = { $_.Seq } } | Select-Object -First 5)
         $nx = @(); for ($i = 0; $i -lt $acts.Count; $i++) { $nx += ([string]($i + 1) + '. ' + $acts[$i].T) }
@@ -7897,7 +8020,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
 
     # ==================== ブックの書き出し ====================
     # 期間の長さは「時:分:秒」(24 時間以上も時間を通算する。hh だと日の部分が落ちて 26 時間が 02:00:00 になる)
-    $range = (SerialText $script:TMin) + ' ～ ' + (SerialText $script:TMax) + '（' + (Dur-Text $durSec) + '）'
+    $range = $(if ($null -ne $script:TMin -and $null -ne $script:TMax) { (SerialText $script:TMin) + ' ～ ' + (SerialText $script:TMax) + '（' + (Dur-Text $durSec) + '）' } else { '時系列 CSV なし（ヒストグラム・ヒープダンプ分析）' })
     # -UseRecordedTime: perf_meta.csv の utc_offset (+0900 など) を表示する (以前は未定義の変数を参照して「(UTC)」だけになっていた)
     $uo = M 'perf.utc_offset'
     $uoTxt = $(if ($uo -match '^([+-])([0-9]{2})([0-9]{2})$') { 'UTC' + $Matches[1] + $Matches[2] + ':' + $Matches[3] } elseif ($uo -ne '') { 'UTC' + $uo } else { 'UTC。perf_meta.csv に utc_offset が無いため UTC として扱っています' })
@@ -7908,6 +8031,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     function BookAdd([string]$name, [string]$kind, $obj, [string]$desc = '', [string[]]$src = @(), [bool]$hidden = $false) { $Book.Add([pscustomobject]@{ Name = $name; Kind = $kind; Obj = $obj; Desc = $desc; Src = $src; Hidden = $hidden }) }
     function TblAdd($s) { $dsc = $SheetDesc[$s.Name]; if ($null -eq $dsc) { $dsc = $s.Title }; BookAdd $s.Name 'table' $s $dsc @($s.Src) }
     $usedFiles = UsedOf (@('perf_meta.csv') + @($TsNames | ForEach-Object { $_ + '.csv' }) + @($AllNames | ForEach-Object { $_ + '.csv' }) + @('collector.log', 'jvm_info.txt'))
+    if ($null -ne $leakAna -and $leakAna.UsedFileNames.Count -gt 0) {
+        foreach ($lf in $leakAna.UsedFileNames) { if ($usedFiles -notcontains $lf) { $usedFiles += $lf } }
+    }
     $sumParts = @('概要（要旨）・雑感 (要旨・雑感・総合評価・試験の概要・ボトルネックの推定・データの確からしさ・次の一手)')
     $sumParts += '所見 (要対応・注意・参考)'
     if ($res -ne '') { $sumParts += '④ -XX:ActiveProcessorCount の判定' + $(if ($resFromLog) { ' (collector.log から)' } else { '' }) }
@@ -7915,6 +8041,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     if ($ap.Count -gt 0) { $sumParts += '詳細分析 (' + ($ap -join '・') + ' の評価と改善案)' }
     if ($AnaNeed.Count -gt 0) { $sumParts += '追加を推奨するメトリクス' }
     if ($MemoryLeakGuide) { $sumParts += 'メモリリークの兆候・原因のプログラムを特定するために必要なメトリクス' }
+    if ($null -ne $leakAna) { $sumParts += 'メモリリーク分析結果 (ヒストグラム・ヒープダンプ)' }
     $sumParts += '主要指標 (最大・95% 値・平均・最小)'
     if ($dsSum.Count -gt 0) { $sumParts += 'データソース別の表' }
     if ($act.Count -gt 0) { $sumParts += 'リスナー別の表' }
@@ -7925,7 +8052,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     if ($AT.ContainsKey('jfr_hot_methods')) { $srcBy['②JFR上位'] = (UsedOf @('jfr_hot_methods.csv')) }
     if ($secCpu.Count -gt 0) { $srcBy['④CPU判定'] = (UsedOf @('cpu_env.csv')) }
     foreach ($cs in $chSecs) { foreach ($ch in $cs.Charts) { $nCh++; foreach ($se in $ch.Series) { if ($null -ne $se.S -and $srcBy.ContainsKey($se.S)) { foreach ($f in $srcBy[$se.S]) { if ($chSrc -notcontains $f) { $chSrc += $f } } } } } }
-    BookAdd 'グラフ' 'charts' $null $(if ($nCh -gt 0) { (@($chSecs | ForEach-Object { $_.Title }) -join '・') + ' のグラフ ' + $nCh + ' 個 (時系列の時間軸は共通、JFR 上位・CPU 判定は棒グラフ) と、各グラフの下の概況 (グラフから読み取れる状況)' } else { '時系列グラフ (この期間はデータがありません)' }) $chSrc
+    if ($TB.Count -gt 0 -or $nCh -gt 0) {
+        BookAdd 'グラフ' 'charts' $null $(if ($nCh -gt 0) { (@($chSecs | ForEach-Object { $_.Title }) -join '・') + ' のグラフ ' + $nCh + ' 個 (時系列の時間軸は共通、JFR 上位・CPU 判定は棒グラフ) と、各グラフの下の概況 (グラフから読み取れる状況)' } else { '時系列グラフ (この期間はデータがありません)' }) $chSrc
+    }
     # メモリリーク調査 (-MemoryLeakGuide): 必要なコマンドと、perf-metrics.sh で集める実装のサンプル 2 通り
     $secLeak = New-Object System.Collections.Generic.List[object]
     if ($MemoryLeakGuide) {
@@ -7938,6 +8067,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             Lv = $(if ($null -ne $leakEval) { [int]$leakEval.Lv } else { -1 }) }
         $secLeak = New-LeakGuideSecs $lgCtx
         BookAdd 'メモリリーク調査' 'leak' $null $SheetDesc['メモリリーク調査'] (UsedOf @('perf_meta.csv'))
+    }
+    # メモリリーク分析 (-MemoryLeakAnalysis): perf/ 配下の実ファイル (GC.class_histogram / GC.heap_dump) の前後比較・保持元分析
+    if ($null -ne $leakAna) {
+        BookAdd 'メモリリーク分析' 'leakanalysis' $null $SheetDesc['メモリリーク分析'] $leakAna.UsedFileNames
     }
     foreach ($s in $Sheets) { if ($s.Name.StartsWith('①')) { TblAdd $s } }
     foreach ($s in $Sheets) { if ($s.Name.StartsWith('②')) { TblAdd $s } }
@@ -8055,7 +8188,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
     }
 
-    $dgObj = [pscustomobject]@{ Who = $who; File = [IO.Path]::GetFileName($outPath); Path = $outPath; TMin = $script:TMin; TMax = $script:TMax; V = $dg; T = $dgT; Find = $dgF; Ana = $dgAna; UseRecorded = [bool]$UseRecordedTime; Premise = $script:Premise }
+    $dgObj = [pscustomobject]@{ Who = $who; File = [IO.Path]::GetFileName($outPath); Path = $outPath; TMin = $script:TMin; TMax = $script:TMax; V = $dg; T = $dgT; Find = $dgF; Ana = $dgAna; UseRecorded = [bool]$UseRecordedTime; Premise = $script:Premise; LeakAna = $(if ($null -ne $leakAna) { $leakAna.DigestInfo } else { $null }) }
     $repTitle = $Title + $(if ($who.Label -ne '') { '　' + $who.Label } else { '' })
     Update-TaskSubProgress 0.50 ("集計分析完了・Excel ブック書き出し中 ({0} シート)" -f $Book.Count) $true
     $nChart = Write-Book $outPath $Book {
@@ -8078,6 +8211,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             'jfrrec' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の記録' '② JFR の記録ファイル・JVM の情報・イベントの件数。.jfr は JDK Mission Control で開けます。' @(14, 40, 12, 19, 19, 80) $secJfrRec $T2 'landscape' $false) }
             'cpujudge' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name '④ -XX:ActiveProcessorCount の要否' '④ Fargate は CPU を上限 (クォータ) ではなく CPU シェア (取り分の比率) で配分するため、JVM は cgroup から CPU の上限を読めず、タスクの VM の CPU 数をそのまま使います (JDK 19 以降と、17.0.5・11.0.17 以降の更新版は CPU シェアを CPU 数の計算に使いません: JDK-8281181。元に戻すオプション UseContainerCpuShares も JDK 21 では削除済み)。JVM が CPU を多く見積もると、GC・JIT・Undertow のスレッドが取り分に対して多すぎて CPU を奪い合います。perf-metrics.sh はタスク定義 (ECS タスクメタデータ v4) から取り分を求め、JVM が認識した CPU 数と比べて判定しています。' @(42, 18, 12, 12, 12, 12, 70) $secCpu $T4 'landscape' $false) }
             'leak' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'メモリリーク調査（原因のプログラムを特定するデータの集め方）' ('このブックのデータ (perf-metrics.sh の既定の収集) で分かるのは「メモリが増え続けているか」までで (サマリーの「メモリリークの兆候」)、「何が (どのクラスが) 増え、どのコードが作り、どこから参照されて離されないのか」は分かりません。このシートは、それを特定するために追加で集めるデータのコマンドと、perf-metrics.sh で集める実装のサンプルを 2 通り示します: 方法 1 = いまの perf-metrics.sh に収集 leak を組み込む (2-1〜2-3)、方法 2 = perf-metrics.sh と切り離した別のシェル perf-leak.sh で、メモリリークの調査に必要なデータだけを集める (3-1〜3-3)。どちらも標準運用 (readonlyRootFilesystem: true のまま、ECS Exec を使わない) で、起動時から自動で集めて EFS に書き出します。コードは B 列の範囲を選んでコピーし、テキストエディターに貼り付けてください (1 行 = 1 セル。長い行は折り返して表示しますが、コピーすると 1 行です)。') @(14, 100, 60) $secLeak $T0 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId)) }
+            'leakanalysis' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'メモリリーク分析（ヒストグラム・ヒープダンプ前後比較）' ('perf フォルダ内のクラス別ヒストグラム (jcmd GC.class_histogram) とヒープダンプ (jcmd GC.heap_dump) をテスト前後で比較・解析した結果です。アプリ固有クラス・Static フィールド保持元・肥大化コレクション・GC ルートからの参照経路から、メモリリークの疑いがあるプログラム・クラスファイルを特定できます。保持サイズ (Retained Size) は WeakReference / SoftReference を除いた強参照のみで算出しています。') @(6, 13, 16, 40, 13, 13, 13, 12, 12, 12, 12, 44) $leakAna.Sections $T2 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId)) }
             'meta' { Add-TextEntry $zip $ent (Write-MetaSheet $idx $meta $dir $b.Hidden $metaOk $jvmInfoOk $metaRaw) }
             'legend' { Add-TextEntry $zip $ent (Write-LegendSheet $idx $Book $usedNote) }
         }
@@ -8091,6 +8225,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $gAux = @(@('②JFR上位', $secJfrTop), @('②JFR記録', $secJfrRec), @('④CPU判定', $secCpu))
             if (-not $metaHidden) { $gAux += ,@('収集情報', $metaRaw) }
             if ($secLeak.Count -gt 0) { $gAux += ,@('メモリリーク調査', $secLeak) }
+            if ($null -ne $leakAna -and $leakAna.Sections.Count -gt 0) { $gAux += ,@('メモリリーク分析', $leakAna.Sections) }
             $gMetaKeys = $(if ($metaOk -or $metaHidden) { @($meta.Keys) } else { @() })
             $script:GuideMans.Add((Get-GuideManifest $Book $secSum $KP $gAux $gMetaKeys $jvmInfoOk $CE $CEN ([IO.Path]::GetFileName($outPath))))
         } catch { Write-Warning ('項目説明書に載せる項目を集められませんでした: ' + $_.Exception.Message) }
@@ -8201,6 +8336,7 @@ PNOT|③top概要|・収集用の jboss-cli・jstat・jcmd・/proc の読み取�
 P|・-Dwildfly.datasources / undertow / transactions.statistics-enabled=true (統計の有効化) と JFR (既定の設定で 1～2% 程度) のわずかな負荷があります。PERF_NMT=summary は 5～10% 程度の負荷とメモリの増加があります。
 P|・jstat・jcmd は /tmp が書き込めないと JVM を見つけられません (readonlyRootFilesystem=true のときは /tmp にボリュームが必要。コンテナごとに別のボリュームにしてください)。
 PIF|メモリリーク調査|・「メモリリーク調査」シートのコードはサンプルです。クラス別ヒストグラム (Full GC を伴う)・ヒープダンプ (JVM が止まり、個人情報を含み得る) は性能試験の結果とアプリに影響するため、導入する前に試験環境で動きを確かめてください。
+PIF|メモリリーク分析|・「メモリリーク分析」シートは perf/ 配下の GC.class_histogram (.txt) と GC.heap_dump (.hprof / .hprof.gz) を自動分析した結果です。保持サイズ (Retained Size) と GC ルート経路は強参照のみ (Weak / SoftReference を除外) で算出しています。ヒープダンプは大規模 (250 万オブジェクト超) の場合、省メモリなストリーミング解析に自動切替します。
 PIF|②JFR上位,②JFR記録|・「②JFR上位」「②JFR記録」は JFR の記録全体の集計で、-From / -To は反映されません。詳しい分析は .jfr を JDK Mission Control で開いてください。
 P|・グラフはモノトーンのため、線の種類 (実線・破線・点線・長破線・一点鎖線) で系列を区別しています。
 '@
@@ -8231,6 +8367,7 @@ $SheetDesc = @{
     '③CPUスケジューリング' = 'JBoss の CPU 使用量と取り分・実行待ち・steal・PSI・スロットリング'
     '④CPU判定' = '-XX:ActiveProcessorCount の要否と根拠'
     'メモリリーク調査' = 'メモリリークを起こしているプログラムを特定するためのコマンドと、perf-metrics.sh で集める実装のサンプル (方法 1: perf-metrics.sh に組み込む / 方法 2: 別のシェル perf-leak.sh)'
+    'メモリリーク分析' = 'テスト前後のクラス別ヒストグラム (GC.class_histogram) とヒープダンプ (GC.heap_dump) の差分・保持元・参照経路の分析結果'
     '収集ログ' = 'perf-metrics.sh の動作ログ (WARN・ERROR・④ の判定結果)'
     '収集情報' = '収集の条件・環境・JVM の起動引数'
 }
@@ -8906,6 +9043,2996 @@ function New-LeakGuideSecs($lg) {
     Sec-Add $s @('サンプルの扱い', ('このシートのコードはサンプルです。導入する前に試験環境で動き (出力・負荷) を確かめてください。動作は Red Hat build of OpenJDK 21 の jcmd と perf-metrics.sh ' + $LeakPerfMetricsVersion + ' で確かめています。perf-metrics.sh の版が違うときは、「2-2」の場所を探して合わせます。'))
     $secs.Add($s)
     return , $secs
+}
+
+#------------------------------------------------------------------------------
+# メモリリーク実ファイル分析 (-MemoryLeakAnalysis・出力条件画面の「11. メモリリーク調査の実行」)
+#   perf/ 配下の GC.class_histogram (.txt) と GC.heap_dump (.hprof / .hprof.gz) を
+#   テスト前後で比較・解析し、リーク疑いのあるプログラム・クラスファイルを特定する。
+#------------------------------------------------------------------------------
+$PerfLeakSource = @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Text.RegularExpressions;
+
+public class PerfLeakHistoEntry {
+    public string ClassName;
+    public string RawName;
+    public string Module;
+    public string Origin;
+    public string ProgramName;
+    public string PackageName;
+    public long Instances;
+    public long Bytes;
+    public int DuplicateCount;
+    public int BestRank;
+}
+
+public class PerfLeakHistoResult {
+    public string Path;
+    public bool Valid;
+    public string Warning;
+    public long TotalInstances;
+    public long TotalBytes;
+    public int RowCount;
+    public int UniqueClassCount;
+    public Dictionary<string, PerfLeakHistoEntry> ByClass;
+    public List<PerfLeakHistoEntry> DuplicateClasses;
+}
+
+public class PerfLeakHprofHeader {
+    public bool Valid;
+    public string Version;
+    public int IdSize;
+    public long TimestampMs;
+    public bool IsGzip;
+    public string Error;
+}
+
+public class PerfLeakClassStat {
+    public string ClassName;
+    public string Origin;
+    public string ProgramName;
+    public string PackageName;
+    public long Instances;
+    public long ShallowBytes;
+    public long RetainedBytes;
+    public int DuplicateLoaders;
+}
+
+public class PerfLeakRetainer {
+    public string Key;
+    public string Kind;
+    public string Origin;
+    public string DisplayName;
+    public string TargetClass;
+    public string ProgramName;
+    public long ShallowBytes;
+    public long RetainedBytes;
+    public int CollectionSize;
+    public string PathToRoot;
+}
+
+public class PerfLeakReferrer {
+    public string TargetClass;
+    public string HolderClass;
+    public string FieldName;
+    public string HolderOrigin;
+    public string HolderProgram;
+    public long RefCount;
+    public long TargetBytes;
+    public string SamplePath;
+}
+
+public class PerfLeakCollection {
+    public string Key;
+    public string CollectionType;
+    public string OwnerLabel;
+    public string OwnerOrigin;
+    public string OwnerProgram;
+    public int ElementCount;
+    public long RetainedBytes;
+    public string PathToRoot;
+}
+
+public class PerfLeakClassLoader {
+    public string LoaderClass;
+    public ulong LoaderId;
+    public int LoadedClasses;
+    public long RetainedBytes;
+    public string SampleAppClasses;
+}
+
+public class PerfLeakHprofResult {
+    public string Path;
+    public bool Valid;
+    public string Warning;
+    public string Mode;
+    public bool IsDetailedGraph;
+    public int IdSize;
+    public long TimestampMs;
+    public long FileBytes;
+    public long TotalObjects;
+    public long TotalInstances;
+    public long TotalArrays;
+    public long TotalClasses;
+    public long TotalShallowBytes;
+    public long ReachableObjects;
+    public long ReachableBytes;
+    public Dictionary<string, PerfLeakClassStat> ByClass;
+    public List<PerfLeakRetainer> StaticRetainers;
+    public List<PerfLeakRetainer> TopDominators;
+    public List<PerfLeakReferrer> Referrers;
+    public List<PerfLeakCollection> LargeCollections;
+    public List<PerfLeakClassLoader> ClassLoaders;
+    public Dictionary<string, int> DuplicateLoadedClasses;
+}
+
+public static class PerfLeakAnalyzer {
+    static readonly Regex HistoHeaderRe = new Regex(@"^\s*num\s+#instances\s+#bytes\b", RegexOptions.Compiled);
+    static readonly Regex HistoRowRe = new Regex(@"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+\(([^)]+)\))?\s*$", RegexOptions.Compiled);
+    static readonly Regex HistoTotalRe = new Regex(@"^\s*Total\s+(\d+)\s+(\d+)\s*$", RegexOptions.Compiled);
+
+    static readonly string[] JdkPrefixes = new string[] {
+        "java.", "javax.", "jdk.", "sun.", "com.sun.", "org.ietf.", "org.omg.", "org.w3c.", "org.xml."
+    };
+
+    static readonly string[] MiddlewarePrefixes = new string[] {
+        "org.jboss.", "org.wildfly.", "io.undertow.", "org.xnio.", "org.hibernate.",
+        "jakarta.", "org.apache.", "com.fasterxml.", "org.springframework.",
+        "com.mysql.", "org.mariadb.", "org.postgresql.", "oracle.jdbc.", "oracle.",
+        "io.netty.", "org.slf4j.", "ch.qos.logback.", "com.google.",
+        "software.amazon.", "com.amazonaws.", "org.infinispan.", "com.arjuna.",
+        "org.picketbox.", "org.eclipse.", "net.bytebuddy.", "javassist.",
+        "org.yaml.", "com.zaxxer.", "io.smallrye.", "org.jgroups.",
+        "org.antlr.", "org.dom4j.", "org.codehaus.", "org.objectweb.",
+        "org.bouncycastle.", "io.micrometer.", "io.opentelemetry.",
+        "org.junit.", "com.redhat.", "io.vertx.", "org.keycloak.",
+        "org.quartz.", "org.glassfish.", "org.json.", "org.reactivestreams.",
+        "reactor.", "kotlin.", "scala.", "groovy.", "com.ibm.", "org.jdom.",
+        "org.jaxen.", "org.joda.", "org.mapstruct.", "org.mybatis.", "org.ehcache.",
+        "net.sf.", "org.h2.", "org.hsqldb.", "com.microsoft.sqlserver.", "com.mchange.",
+        "org.codehaus.", "io.grpc.", "io.swagger.", "io.github.", "org.snakeyaml."
+    };
+
+    public static string DecodeClassName(string raw) {
+        if (string.IsNullOrEmpty(raw)) return "(unknown)";
+        int dims = 0;
+        while (dims < raw.Length && raw[dims] == '[') dims++;
+        string body = raw.Substring(dims);
+        if (dims > 0) {
+            if (body.Length == 1) {
+                switch (body[0]) {
+                    case 'B': body = "byte"; break;
+                    case 'C': body = "char"; break;
+                    case 'D': body = "double"; break;
+                    case 'F': body = "float"; break;
+                    case 'I': body = "int"; break;
+                    case 'J': body = "long"; break;
+                    case 'S': body = "short"; break;
+                    case 'Z': body = "boolean"; break;
+                }
+            } else if (body.Length > 2 && body[0] == 'L' && body[body.Length - 1] == ';') {
+                body = body.Substring(1, body.Length - 2);
+            }
+        }
+        int lamIdx = body.IndexOf("$$Lambda/", StringComparison.Ordinal);
+        if (lamIdx < 0) lamIdx = body.IndexOf("/0x", StringComparison.Ordinal);
+        if (lamIdx > 0) {
+            body = body.Substring(0, lamIdx).Replace('/', '.') + body.Substring(lamIdx);
+        } else {
+            body = body.Replace('/', '.');
+        }
+        if (dims == 0) return body;
+        StringBuilder sb = new StringBuilder(body.Length + dims * 2);
+        sb.Append(body);
+        for (int i = 0; i < dims; i++) sb.Append("[]");
+        return sb.ToString();
+    }
+
+    static string StripArrays(string decoded) {
+        if (string.IsNullOrEmpty(decoded)) return "";
+        int end = decoded.Length;
+        while (end >= 2 && decoded[end - 2] == '[' && decoded[end - 1] == ']') end -= 2;
+        return decoded.Substring(0, end);
+    }
+
+    static bool IsPrimitiveName(string baseName) {
+        return baseName == "byte" || baseName == "char" || baseName == "double" || baseName == "float"
+            || baseName == "int" || baseName == "long" || baseName == "short" || baseName == "boolean";
+    }
+
+    public static string ExtractProgramName(string decoded) {
+        string b = StripArrays(decoded);
+        if (string.IsNullOrEmpty(b)) return "(unknown)";
+        if (IsPrimitiveName(b)) return b + "[]";
+        int lamIdx = b.IndexOf("$$", StringComparison.Ordinal);
+        if (lamIdx > 0) b = b.Substring(0, lamIdx);
+        int innerIdx = b.IndexOf('$');
+        if (innerIdx > 0) b = b.Substring(0, innerIdx);
+        return b;
+    }
+
+    public static string ExtractPackageName(string decoded) {
+        string prog = ExtractProgramName(decoded);
+        if (prog.EndsWith("[]", StringComparison.Ordinal)) return "(primitive)";
+        int dot = prog.LastIndexOf('.');
+        if (dot <= 0) return "(default)";
+        return prog.Substring(0, dot);
+    }
+
+    public static string ClassifyOrigin(string decoded, string module) {
+        string b = StripArrays(decoded);
+        if (string.IsNullOrEmpty(b) || IsPrimitiveName(b)) return "JDK / 配列";
+        if (!string.IsNullOrEmpty(module)) {
+            if (module.StartsWith("java.", StringComparison.Ordinal) || module.StartsWith("jdk.", StringComparison.Ordinal) || module.StartsWith("javafx.", StringComparison.Ordinal)) {
+                return "JDK / 配列";
+            }
+        }
+        for (int i = 0; i < JdkPrefixes.Length; i++) {
+            if (b.StartsWith(JdkPrefixes[i], StringComparison.Ordinal)) return "JDK / 配列";
+        }
+        for (int i = 0; i < MiddlewarePrefixes.Length; i++) {
+            if (b.StartsWith(MiddlewarePrefixes[i], StringComparison.Ordinal)) return "ミドルウェア / ライブラリ";
+        }
+        return "アプリ / 業務候補";
+    }
+
+    public static bool IsHistogramFile(string path) {
+        try {
+            using (StreamReader sr = new StreamReader(path, Encoding.UTF8, true)) {
+                string line;
+                int seen = 0;
+                bool sawHeader = false;
+                while ((line = sr.ReadLine()) != null && seen < 35) {
+                    seen++;
+                    if (HistoHeaderRe.IsMatch(line)) { sawHeader = true; continue; }
+                    Match m = HistoRowRe.Match(line);
+                    if (m.Success) {
+                        if (sawHeader || m.Groups[1].Value == "1") return true;
+                    }
+                }
+            }
+        } catch { }
+        return false;
+    }
+
+    public static bool IsHistogramStream(Stream stream) {
+        try {
+            using (StreamReader sr = new StreamReader(stream, Encoding.UTF8, true, 4096, true)) {
+                string line;
+                int seen = 0;
+                bool sawHeader = false;
+                while ((line = sr.ReadLine()) != null && seen < 35) {
+                    seen++;
+                    if (HistoHeaderRe.IsMatch(line)) { sawHeader = true; continue; }
+                    Match m = HistoRowRe.Match(line);
+                    if (m.Success) {
+                        if (sawHeader || m.Groups[1].Value == "1") return true;
+                    }
+                }
+            }
+        } catch { }
+        return false;
+    }
+
+    public static PerfLeakHistoResult ParseHistogram(string path) {
+        PerfLeakHistoResult res = new PerfLeakHistoResult();
+        res.Path = path;
+        res.Valid = false;
+        res.Warning = "";
+        res.ByClass = new Dictionary<string, PerfLeakHistoEntry>(StringComparer.Ordinal);
+        res.DuplicateClasses = new List<PerfLeakHistoEntry>();
+        try {
+            bool sawTotal = false;
+            long sumInst = 0;
+            long sumBytes = 0;
+            using (StreamReader sr = new StreamReader(path, Encoding.UTF8, true)) {
+                string line;
+                while ((line = sr.ReadLine()) != null) {
+                    if (line.Length == 0) continue;
+                    Match m = HistoRowRe.Match(line);
+                    if (m.Success) {
+                        int rank;
+                        long inst;
+                        long bytes;
+                        if (!int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out rank)) continue;
+                        if (!long.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out inst)) continue;
+                        if (!long.TryParse(m.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out bytes)) continue;
+                        string raw = m.Groups[4].Value;
+                        string mod = m.Groups[5].Success ? m.Groups[5].Value.Trim() : "";
+                        string dec = DecodeClassName(raw);
+                        res.RowCount++;
+                        sumInst += inst;
+                        sumBytes += bytes;
+                        PerfLeakHistoEntry ent;
+                        if (res.ByClass.TryGetValue(dec, out ent)) {
+                            ent.Instances += inst;
+                            ent.Bytes += bytes;
+                            ent.DuplicateCount++;
+                            if (rank < ent.BestRank) ent.BestRank = rank;
+                            if (string.IsNullOrEmpty(ent.Module) && !string.IsNullOrEmpty(mod)) ent.Module = mod;
+                        } else {
+                            ent = new PerfLeakHistoEntry();
+                            ent.ClassName = dec;
+                            ent.RawName = raw;
+                            ent.Module = mod;
+                            ent.Origin = ClassifyOrigin(dec, mod);
+                            ent.ProgramName = ExtractProgramName(dec);
+                            ent.PackageName = ExtractPackageName(dec);
+                            ent.Instances = inst;
+                            ent.Bytes = bytes;
+                            ent.DuplicateCount = 1;
+                            ent.BestRank = rank;
+                            res.ByClass[dec] = ent;
+                        }
+                        continue;
+                    }
+                    Match tm = HistoTotalRe.Match(line);
+                    if (tm.Success) {
+                        long ti, tb;
+                        if (long.TryParse(tm.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out ti) &&
+                            long.TryParse(tm.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out tb)) {
+                            res.TotalInstances = ti;
+                            res.TotalBytes = tb;
+                            sawTotal = true;
+                        }
+                    }
+                }
+            }
+            if (res.RowCount == 0) {
+                res.Warning = "GC.class_histogram 形式の行が見つかりませんでした。";
+                return res;
+            }
+            if (!sawTotal) {
+                res.TotalInstances = sumInst;
+                res.TotalBytes = sumBytes;
+                res.Warning = "Total 行が見つかりませんでした（出力が途中で切れている可能性があります）。読み取れた行の合計で集計しました。";
+            }
+            res.UniqueClassCount = res.ByClass.Count;
+            foreach (KeyValuePair<string, PerfLeakHistoEntry> kv in res.ByClass) {
+                if (kv.Value.DuplicateCount > 1) res.DuplicateClasses.Add(kv.Value);
+            }
+            res.Valid = true;
+        } catch (Exception ex) {
+            res.Warning = "ヒストグラムの読み込みに失敗しました: " + ex.Message;
+        }
+        return res;
+    }
+
+    sealed class FastReader : IDisposable {
+        readonly Stream _s;
+        readonly byte[] _buf;
+        int _pos;
+        int _len;
+        public long BytesRead;
+
+        public FastReader(Stream s, int bufSize) {
+            _s = s;
+            _buf = new byte[bufSize];
+            _pos = 0;
+            _len = 0;
+            BytesRead = 0;
+        }
+
+        bool Fill() {
+            _pos = 0;
+            _len = _s.Read(_buf, 0, _buf.Length);
+            return _len > 0;
+        }
+
+        public int ReadU1OrEof() {
+            if (_pos >= _len && !Fill()) return -1;
+            BytesRead++;
+            return _buf[_pos++];
+        }
+
+        public byte ReadU1() {
+            if (_pos >= _len && !Fill()) throw new EndOfStreamException();
+            BytesRead++;
+            return _buf[_pos++];
+        }
+
+        public ushort ReadU2() {
+            int b1 = ReadU1();
+            int b2 = ReadU1();
+            return (ushort)((b1 << 8) | b2);
+        }
+
+        public uint ReadU4() {
+            if (_pos + 4 <= _len) {
+                int p = _pos;
+                _pos += 4;
+                BytesRead += 4;
+                return ((uint)_buf[p] << 24) | ((uint)_buf[p + 1] << 16) | ((uint)_buf[p + 2] << 8) | (uint)_buf[p + 3];
+            }
+            uint b1 = ReadU1();
+            uint b2 = ReadU1();
+            uint b3 = ReadU1();
+            uint b4 = ReadU1();
+            return (b1 << 24) | (b2 << 16) | (b3 << 8) | b4;
+        }
+
+        public ulong ReadU8() {
+            uint hi = ReadU4();
+            uint lo = ReadU4();
+            return ((ulong)hi << 32) | (ulong)lo;
+        }
+
+        public ulong ReadId(int idSize) {
+            return idSize == 8 ? ReadU8() : (ulong)ReadU4();
+        }
+
+        public void ReadExact(byte[] dst, int offset, int count) {
+            int rem = count;
+            int off = offset;
+            while (rem > 0) {
+                int avail = _len - _pos;
+                if (avail <= 0) {
+                    if (!Fill()) throw new EndOfStreamException();
+                    avail = _len;
+                }
+                int take = avail < rem ? avail : rem;
+                Buffer.BlockCopy(_buf, _pos, dst, off, take);
+                _pos += take;
+                off += take;
+                rem -= take;
+                BytesRead += take;
+            }
+        }
+
+        public void Skip(long count) {
+            if (count <= 0) return;
+            long rem = count;
+            int avail = _len - _pos;
+            if (avail > 0) {
+                if (rem <= avail) {
+                    _pos += (int)rem;
+                    BytesRead += rem;
+                    return;
+                }
+                _pos = _len;
+                BytesRead += avail;
+                rem -= avail;
+            }
+            if (_s.CanSeek) {
+                long cur = _s.Position;
+                long end = _s.Length;
+                if (cur + rem > end) throw new EndOfStreamException();
+                _s.Seek(rem, SeekOrigin.Current);
+                BytesRead += rem;
+                return;
+            }
+            while (rem > 0) {
+                int want = rem > _buf.Length ? _buf.Length : (int)rem;
+                int n = _s.Read(_buf, 0, want);
+                if (n <= 0) throw new EndOfStreamException();
+                BytesRead += n;
+                rem -= n;
+            }
+        }
+
+        public string ReadNullTerminatedAscii(int maxLen) {
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < maxLen; i++) {
+                int c = ReadU1OrEof();
+                if (c <= 0) return sb.ToString();
+                sb.Append((char)c);
+            }
+            return sb.ToString();
+        }
+
+        public void Dispose() {
+            _s.Dispose();
+        }
+    }
+
+    static bool IsGzipFile(string path) {
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            int b1 = fs.ReadByte();
+            int b2 = fs.ReadByte();
+            return b1 == 0x1F && b2 == 0x8B;
+        }
+    }
+
+    static Stream OpenHprofStream(string path, out bool isGzip) {
+        isGzip = IsGzipFile(path);
+        FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.SequentialScan);
+        if (isGzip) return new GZipStream(fs, CompressionMode.Decompress, false);
+        return fs;
+    }
+
+    static int HprofTypeSize(byte t, int idSize) {
+        switch (t) {
+            case 2: return idSize;
+            case 4: case 8: return 1;
+            case 5: case 9: return 2;
+            case 6: case 10: return 4;
+            case 7: case 11: return 8;
+            default: return idSize;
+        }
+    }
+
+    static int HeapFieldSize(byte t, int idSize) {
+        switch (t) {
+            case 2: return idSize == 8 ? 4 : 4; // compressed oops on 64-bit JVM
+            case 4: case 8: return 1;
+            case 5: case 9: return 2;
+            case 6: case 10: return 4;
+            case 7: case 11: return 8;
+            default: return 4;
+        }
+    }
+
+    static string PrimArrayName(byte elemType) {
+        switch (elemType) {
+            case 4: return "boolean[]";
+            case 5: return "char[]";
+            case 6: return "float[]";
+            case 7: return "double[]";
+            case 8: return "byte[]";
+            case 9: return "short[]";
+            case 10: return "int[]";
+            case 11: return "long[]";
+            default: return "byte[]";
+        }
+    }
+
+    public static PerfLeakHprofHeader ReadHprofHeader(string path) {
+        PerfLeakHprofHeader h = new PerfLeakHprofHeader();
+        h.Valid = false;
+        h.Error = "";
+        try {
+            bool gz;
+            using (FastReader r = new FastReader(OpenHprofStream(path, out gz), 4096)) {
+                h.IsGzip = gz;
+                string ver = r.ReadNullTerminatedAscii(64);
+                if (!ver.StartsWith("JAVA PROFILE 1.0.", StringComparison.Ordinal)) {
+                    h.Error = "HPROF ヘッダー形式ではありません: " + ver;
+                    return h;
+                }
+                int idSize = (int)r.ReadU4();
+                if (idSize != 4 && idSize != 8) {
+                    h.Error = "未対応の ID サイズ: " + idSize;
+                    return h;
+                }
+                long tsMs = (long)r.ReadU8();
+                h.Version = ver;
+                h.IdSize = idSize;
+                h.TimestampMs = tsMs;
+                h.Valid = true;
+            }
+        } catch (Exception ex) {
+            h.Error = ex.Message;
+        }
+        return h;
+    }
+
+    sealed class FieldDesc {
+        public ulong NameId;
+        public byte Type;
+    }
+
+    sealed class StaticRef {
+        public ulong ClassId;
+        public ulong NameId;
+        public ulong TargetId;
+    }
+
+    sealed class ClassDef {
+        public ulong ClassId;
+        public ulong SuperClassId;
+        public ulong ClassLoaderId;
+        public uint RawInstanceSize;
+        public int ClassIdx;
+        public string DecodedName;
+        public string Origin;
+        public string ProgramName;
+        public string PackageName;
+        public List<FieldDesc> OwnFields;
+        public int HeapShallowSize;
+        public int[] RefOffsets;
+        public int[] RefFieldNameIds;
+        public bool[] RefIsWeak;
+        public int ColSizeOffset;
+        public bool ColSizeIsLong;
+        public bool IsCollection;
+        public bool IsClassLoaderClass;
+    }
+
+    sealed class RootEntry {
+        public ulong ObjId;
+        public byte Kind;
+    }
+
+    sealed class ULongIntMap {
+        ulong[] _keys;
+        int[] _vals;
+        byte[] _used;
+        int _mask;
+
+        public ULongIntMap(int expectedCount) {
+            int cap = 1024;
+            long target = (long)expectedCount * 2L;
+            if (target < 1024) target = 1024;
+            while (cap < target && cap < 134217728) cap <<= 1;
+            _keys = new ulong[cap];
+            _vals = new int[cap];
+            _used = new byte[cap];
+            _mask = cap - 1;
+        }
+
+        static int Hash(ulong k) {
+            k ^= k >> 33;
+            k *= 0xff51afd7ed558ccdUL;
+            k ^= k >> 33;
+            k *= 0xc4ceb9fe1a85ec53UL;
+            k ^= k >> 33;
+            return (int)k;
+        }
+
+        public bool TryAdd(ulong key, int val) {
+            int slot = Hash(key) & _mask;
+            while (_used[slot] != 0) {
+                if (_keys[slot] == key) return false;
+                slot = (slot + 1) & _mask;
+            }
+            _used[slot] = 1;
+            _keys[slot] = key;
+            _vals[slot] = val;
+            return true;
+        }
+
+        public int GetOrDefault(ulong key, int defVal) {
+            int slot = Hash(key) & _mask;
+            while (_used[slot] != 0) {
+                if (_keys[slot] == key) return _vals[slot];
+                slot = (slot + 1) & _mask;
+            }
+            return defVal;
+        }
+    }
+
+    static bool IsCollectionClassName(string name, out string sizeFieldName, out bool isLong) {
+        sizeFieldName = null;
+        isLong = false;
+        switch (name) {
+            case "java.util.HashMap":
+            case "java.util.LinkedHashMap":
+            case "java.util.WeakHashMap":
+            case "java.util.IdentityHashMap":
+            case "java.util.TreeMap":
+            case "java.util.ArrayList":
+            case "java.util.LinkedList":
+            case "java.util.PriorityQueue":
+            case "java.util.concurrent.CopyOnWriteArrayList":
+                sizeFieldName = "size";
+                return true;
+            case "java.util.Vector":
+            case "java.util.Stack":
+                sizeFieldName = "elementCount";
+                return true;
+            case "java.util.Hashtable":
+                sizeFieldName = "count";
+                return true;
+            case "java.util.concurrent.ConcurrentHashMap":
+                sizeFieldName = "baseCount";
+                isLong = true;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static int ReadBigEndianI4(byte[] buf, int off) {
+        return (buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3];
+    }
+
+    static long ReadBigEndianI8(byte[] buf, int off) {
+        uint hi = (uint)ReadBigEndianI4(buf, off);
+        uint lo = (uint)ReadBigEndianI4(buf, off + 4);
+        return (long)(((ulong)hi << 32) | (ulong)lo);
+    }
+
+    static ulong ReadBigEndianId(byte[] buf, int off, int idSize) {
+        if (idSize == 8) return (ulong)ReadBigEndianI8(buf, off);
+        return (ulong)(uint)ReadBigEndianI4(buf, off);
+    }
+
+    static bool IsInfraStaticClass(string clsName) {
+        if (string.IsNullOrEmpty(clsName)) return true;
+        return clsName.StartsWith("jdk.internal.loader.", StringComparison.Ordinal)
+            || clsName.StartsWith("java.lang.ClassLoader", StringComparison.Ordinal)
+            || clsName.StartsWith("java.lang.Module", StringComparison.Ordinal)
+            || clsName.StartsWith("java.lang.ThreadGroup", StringComparison.Ordinal)
+            || clsName.StartsWith("jdk.internal.module.", StringComparison.Ordinal)
+            || clsName.StartsWith("java.lang.ref.Finalizer", StringComparison.Ordinal);
+    }
+
+    static bool IsInfraTargetClass(string clsName) {
+        if (string.IsNullOrEmpty(clsName)) return true;
+        return clsName == "java.lang.Class"
+            || clsName == "java.lang.Module"
+            || clsName == "java.lang.ModuleLayer"
+            || clsName == "java.lang.ThreadGroup"
+            || clsName.EndsWith("ClassLoader", StringComparison.Ordinal);
+    }
+
+    static int RootPriority(byte kind) {
+        switch (kind) {
+            case 0x05: return 0; // STICKY_CLASS
+            case 0x08: return 1; // THREAD_OBJ
+            case 0x03: return 2; // JAVA_FRAME
+            case 0x01: return 3; // JNI_GLOBAL
+            case 0x02: return 4; // JNI_LOCAL
+            case 0x06: return 5; // THREAD_BLOCK
+            case 0x07: return 6; // MONITOR_USED
+            case 0x04: return 7; // NATIVE_STACK
+            default: return 8;
+        }
+    }
+
+    static string RootKindLabel(byte kind) {
+        switch (kind) {
+            case 0x05: return "[Static/SystemClass]";
+            case 0x08: return "[Thread]";
+            case 0x03: return "[JavaFrame]";
+            case 0x01: return "[JNI Global]";
+            case 0x02: return "[JNI Local]";
+            case 0x06: return "[ThreadBlock]";
+            case 0x07: return "[Monitor]";
+            case 0x04: return "[NativeStack]";
+            default: return "[GC Root]";
+        }
+    }
+
+    public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects) {
+        if (maxGraphObjects <= 0) maxGraphObjects = 2500000;
+        PerfLeakHprofResult res = new PerfLeakHprofResult();
+        res.Path = path;
+        res.Valid = false;
+        res.Warning = "";
+        res.Mode = "";
+        res.ByClass = new Dictionary<string, PerfLeakClassStat>(StringComparer.Ordinal);
+        res.StaticRetainers = new List<PerfLeakRetainer>();
+        res.TopDominators = new List<PerfLeakRetainer>();
+        res.Referrers = new List<PerfLeakReferrer>();
+        res.LargeCollections = new List<PerfLeakCollection>();
+        res.ClassLoaders = new List<PerfLeakClassLoader>();
+        res.DuplicateLoadedClasses = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        try {
+            FileInfo fi = new FileInfo(path);
+            res.FileBytes = fi.Length;
+
+            Dictionary<ulong, string> strings = new Dictionary<ulong, string>(65536);
+            Dictionary<ulong, ulong> loadClassNameId = new Dictionary<ulong, ulong>(16384);
+            Dictionary<ulong, ClassDef> classDefs = new Dictionary<ulong, ClassDef>(16384);
+            List<StaticRef> staticRefs = new List<StaticRef>(16384);
+            List<RootEntry> roots = new List<RootEntry>(4096);
+            Dictionary<ulong, long> instCountByClassId = new Dictionary<ulong, long>(8192);
+            Dictionary<ulong, long> objArrCountByClassId = new Dictionary<ulong, long>(2048);
+            Dictionary<ulong, long> objArrBytesByClassId = new Dictionary<ulong, long>(2048);
+            long[] primArrCount = new long[12];
+            long[] primArrBytes = new long[12];
+
+            // Tier 1 node buffers (released immediately if object count exceeds maxGraphObjects)
+            bool canGraph = true;
+            List<ulong> nodeObjIds = new List<ulong>(65536);
+            List<ulong> nodeClassRaw = new List<ulong>(65536); // classObjId, or 0..11 for prim array
+            List<byte> nodeKind = new List<byte>(65536); // 1=class, 2=inst, 3=objArr, 4=primArr
+            List<int> nodeShallow = new List<int>(65536);
+
+            // Tier 2 lightweight reservoir sample per classObjId (capped at 160,000 IDs total)
+            Dictionary<ulong, List<ulong>> sampleByClass = new Dictionary<ulong, List<ulong>>(4096);
+            int totalSampled = 0;
+            const int MaxTotalSamples = 160000;
+            const int MaxPerClassSample = 200;
+
+            int idSize = 8;
+            bool truncated = false;
+            bool unknownSub = false;
+
+            // ---------------- PASS 1: streaming metadata, histogram, roots, static fields ----------------
+            bool gz1;
+            using (FastReader r = new FastReader(OpenHprofStream(path, out gz1), 262144)) {
+                string ver = r.ReadNullTerminatedAscii(64);
+                if (!ver.StartsWith("JAVA PROFILE 1.0.", StringComparison.Ordinal)) {
+                    res.Warning = "HPROF ヘッダー形式ではありません: " + ver;
+                    return res;
+                }
+                idSize = (int)r.ReadU4();
+                if (idSize != 4 && idSize != 8) {
+                    res.Warning = "未対応の HPROF ID サイズです: " + idSize;
+                    return res;
+                }
+                res.IdSize = idSize;
+                res.TimestampMs = (long)r.ReadU8();
+
+                byte[] strBuf = new byte[4096];
+                try {
+                    while (true) {
+                        int tag = r.ReadU1OrEof();
+                        if (tag < 0) break;
+                        r.ReadU4(); // timeMicros
+                        long recLen = (long)r.ReadU4();
+                        if (tag == 0x01) { // STRING_IN_UTF8
+                            ulong sid = r.ReadId(idSize);
+                            int slen = (int)(recLen - idSize);
+                            if (slen <= 0) {
+                                strings[sid] = "";
+                            } else if (slen > 1048576) {
+                                r.Skip(slen);
+                                strings[sid] = "(long_string)";
+                            } else {
+                                if (slen > strBuf.Length) strBuf = new byte[slen];
+                                r.ReadExact(strBuf, 0, slen);
+                                strings[sid] = Encoding.UTF8.GetString(strBuf, 0, slen);
+                            }
+                        } else if (tag == 0x02) { // LOAD_CLASS
+                            r.ReadU4(); // classSerial
+                            ulong cid = r.ReadId(idSize);
+                            r.ReadU4(); // stackTraceSerial
+                            ulong nameId = r.ReadId(idSize);
+                            loadClassNameId[cid] = nameId;
+                        } else if (tag == 0x0C || tag == 0x1C) { // HEAP_DUMP / HEAP_DUMP_SEGMENT
+                            long endPos = r.BytesRead + recLen;
+                            while (r.BytesRead < endPos) {
+                                byte sub = r.ReadU1();
+                                if (sub == 0xFF || sub == 0x05) {
+                                    ulong oid = r.ReadId(idSize);
+                                    if (oid != 0) roots.Add(new RootEntry { ObjId = oid, Kind = sub });
+                                } else if (sub == 0x01) {
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(idSize);
+                                    if (oid != 0) roots.Add(new RootEntry { ObjId = oid, Kind = sub });
+                                } else if (sub == 0x02 || sub == 0x03 || sub == 0x08) {
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(8);
+                                    if (oid != 0) roots.Add(new RootEntry { ObjId = oid, Kind = sub });
+                                } else if (sub == 0x04 || sub == 0x06) {
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(4);
+                                    if (oid != 0) roots.Add(new RootEntry { ObjId = oid, Kind = sub });
+                                } else if (sub == 0x07) {
+                                    ulong oid = r.ReadId(idSize);
+                                    if (oid != 0) roots.Add(new RootEntry { ObjId = oid, Kind = sub });
+                                } else if (sub == 0x20) { // CLASS_DUMP
+                                    ulong cid = r.ReadId(idSize);
+                                    r.Skip(4); // stackSerial
+                                    ulong superId = r.ReadId(idSize);
+                                    ulong loaderId = r.ReadId(idSize);
+                                    r.Skip((long)idSize * 4L); // signers, protDomain, res1, res2
+                                    uint instSize = r.ReadU4();
+                                    ushort cpCnt = r.ReadU2();
+                                    for (int i = 0; i < cpCnt; i++) {
+                                        r.Skip(2);
+                                        byte t = r.ReadU1();
+                                        r.Skip(HprofTypeSize(t, idSize));
+                                    }
+                                    ushort stCnt = r.ReadU2();
+                                    for (int i = 0; i < stCnt; i++) {
+                                        ulong fnId = r.ReadId(idSize);
+                                        byte t = r.ReadU1();
+                                        if (t == 2) {
+                                            ulong tv = r.ReadId(idSize);
+                                            if (tv != 0) staticRefs.Add(new StaticRef { ClassId = cid, NameId = fnId, TargetId = tv });
+                                        } else {
+                                            r.Skip(HprofTypeSize(t, idSize));
+                                        }
+                                    }
+                                    ushort ifCnt = r.ReadU2();
+                                    List<FieldDesc> flds = new List<FieldDesc>(ifCnt);
+                                    for (int i = 0; i < ifCnt; i++) {
+                                        ulong fnId = r.ReadId(idSize);
+                                        byte t = r.ReadU1();
+                                        flds.Add(new FieldDesc { NameId = fnId, Type = t });
+                                    }
+                                    ClassDef cd = new ClassDef();
+                                    cd.ClassId = cid;
+                                    cd.SuperClassId = superId;
+                                    cd.ClassLoaderId = loaderId;
+                                    cd.RawInstanceSize = instSize;
+                                    cd.OwnFields = flds;
+                                    classDefs[cid] = cd;
+                                    res.TotalClasses++;
+                                    if (canGraph) {
+                                        nodeObjIds.Add(cid);
+                                        nodeClassRaw.Add(cid);
+                                        nodeKind.Add(1);
+                                        nodeShallow.Add(0);
+                                        if (nodeObjIds.Count > maxGraphObjects) {
+                                            canGraph = false;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                                        }
+                                    }
+                                } else if (sub == 0x21) { // INSTANCE_DUMP
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(4); // stackSerial
+                                    ulong cid = r.ReadId(idSize);
+                                    uint nbytes = r.ReadU4();
+                                    r.Skip(nbytes);
+                                    res.TotalInstances++;
+                                    res.TotalObjects++;
+                                    long cnt;
+                                    instCountByClassId[cid] = instCountByClassId.TryGetValue(cid, out cnt) ? cnt + 1 : 1;
+                                    if (canGraph) {
+                                        nodeObjIds.Add(oid);
+                                        nodeClassRaw.Add(cid);
+                                        nodeKind.Add(2);
+                                        nodeShallow.Add(0); // populated after class layouts computed
+                                        if (nodeObjIds.Count > maxGraphObjects) {
+                                            canGraph = false;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                                        }
+                                    } else if (totalSampled < MaxTotalSamples) {
+                                        List<ulong> sl;
+                                        if (!sampleByClass.TryGetValue(cid, out sl)) {
+                                            sl = new List<ulong>(16);
+                                            sampleByClass[cid] = sl;
+                                        }
+                                        if (sl.Count < MaxPerClassSample) { sl.Add(oid); totalSampled++; }
+                                    }
+                                } else if (sub == 0x22) { // OBJ_ARRAY_DUMP
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(4); // stackSerial
+                                    uint nelem = r.ReadU4();
+                                    ulong cid = r.ReadId(idSize);
+                                    r.Skip((long)nelem * (long)idSize);
+                                    long sh = ((16L + (long)nelem * 4L + 7L) & ~7L);
+                                    res.TotalArrays++;
+                                    res.TotalObjects++;
+                                    long cnt;
+                                    objArrCountByClassId[cid] = objArrCountByClassId.TryGetValue(cid, out cnt) ? cnt + 1 : 1;
+                                    long sb2;
+                                    objArrBytesByClassId[cid] = objArrBytesByClassId.TryGetValue(cid, out sb2) ? sb2 + sh : sh;
+                                    if (canGraph) {
+                                        nodeObjIds.Add(oid);
+                                        nodeClassRaw.Add(cid);
+                                        nodeKind.Add(3);
+                                        nodeShallow.Add(sh > int.MaxValue ? int.MaxValue : (int)sh);
+                                        if (nodeObjIds.Count > maxGraphObjects) {
+                                            canGraph = false;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                                        }
+                                    }
+                                } else if (sub == 0x23) { // PRIM_ARRAY_DUMP
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(4); // stackSerial
+                                    uint nelem = r.ReadU4();
+                                    byte et = r.ReadU1();
+                                    int es = HprofTypeSize(et, idSize);
+                                    r.Skip((long)nelem * (long)es);
+                                    long sh = ((16L + (long)nelem * (long)es + 7L) & ~7L);
+                                    res.TotalArrays++;
+                                    res.TotalObjects++;
+                                    int eti = (et >= 4 && et <= 11) ? et : 8;
+                                    primArrCount[eti]++;
+                                    primArrBytes[eti] += sh;
+                                    if (canGraph) {
+                                        nodeObjIds.Add(oid);
+                                        nodeClassRaw.Add((ulong)eti);
+                                        nodeKind.Add(4);
+                                        nodeShallow.Add(sh > int.MaxValue ? int.MaxValue : (int)sh);
+                                        if (nodeObjIds.Count > maxGraphObjects) {
+                                            canGraph = false;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                                        }
+                                    } else if (totalSampled < MaxTotalSamples && nelem >= 256) {
+                                        ulong pk = (ulong)(0xFFFFFFFF00000000UL | (uint)eti);
+                                        List<ulong> sl;
+                                        if (!sampleByClass.TryGetValue(pk, out sl)) {
+                                            sl = new List<ulong>(16);
+                                            sampleByClass[pk] = sl;
+                                        }
+                                        if (sl.Count < MaxPerClassSample) { sl.Add(oid); totalSampled++; }
+                                    }
+                                } else {
+                                    unknownSub = true;
+                                    long remSeg = endPos - r.BytesRead;
+                                    if (remSeg > 0) r.Skip(remSeg);
+                                    break;
+                                }
+                            }
+                        } else {
+                            r.Skip(recLen);
+                        }
+                    }
+                } catch (EndOfStreamException) {
+                    truncated = true;
+                }
+            }
+
+            if (truncated) {
+                res.Warning = "ヒープダンプの末尾が途中で切れています（読み込みできた範囲で集計しました）。";
+            } else if (unknownSub) {
+                res.Warning = "一部未対応の HPROF サブレコードをスキップしました。";
+            }
+
+            // ---------------- Build Class Metadata, Field Layouts & Histogram ----------------
+            List<string> fieldNamePool = new List<string>(8192);
+            Dictionary<string, int> fieldNameMap = new Dictionary<string, int>(8192, StringComparer.Ordinal);
+            Func<string, int> internField = delegate(string fn) {
+                int id;
+                if (!fieldNameMap.TryGetValue(fn, out id)) {
+                    id = fieldNamePool.Count;
+                    fieldNamePool.Add(fn);
+                    fieldNameMap[fn] = id;
+                }
+                return id;
+            };
+            int fldArrayElem = internField("[]");
+            int fldLoadedClass = internField("<loaded class>");
+
+            List<string> classNamesByIdx = new List<string>(classDefs.Count + 16);
+            List<string> classOriginByIdx = new List<string>(classDefs.Count + 16);
+            Dictionary<string, int> classNameToIdx = new Dictionary<string, int>(StringComparer.Ordinal);
+            Func<string, int> getClassIdx = delegate(string decName) {
+                int idx;
+                if (!classNameToIdx.TryGetValue(decName, out idx)) {
+                    idx = classNamesByIdx.Count;
+                    classNamesByIdx.Add(decName);
+                    classOriginByIdx.Add(ClassifyOrigin(decName, ""));
+                    classNameToIdx[decName] = idx;
+                }
+                return idx;
+            };
+
+            Dictionary<string, int> classNameDefCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (KeyValuePair<ulong, ClassDef> kv in classDefs) {
+                ClassDef cd = kv.Value;
+                ulong nameId;
+                string rawName = "(unknown)";
+                if (loadClassNameId.TryGetValue(cd.ClassId, out nameId)) {
+                    string s;
+                    if (strings.TryGetValue(nameId, out s)) rawName = s;
+                }
+                cd.DecodedName = DecodeClassName(rawName);
+                cd.Origin = ClassifyOrigin(cd.DecodedName, "");
+                cd.ProgramName = ExtractProgramName(cd.DecodedName);
+                cd.PackageName = ExtractPackageName(cd.DecodedName);
+                cd.ClassIdx = getClassIdx(cd.DecodedName);
+                int dc;
+                classNameDefCounts[cd.DecodedName] = classNameDefCounts.TryGetValue(cd.DecodedName, out dc) ? dc + 1 : 1;
+            }
+            // Also register any LOAD_CLASS without CLASS_DUMP (e.g. array classes)
+            Dictionary<ulong, int> arrayClassIdToIdx = new Dictionary<ulong, int>(2048);
+            foreach (KeyValuePair<ulong, ulong> kv in loadClassNameId) {
+                string rawName;
+                if (!strings.TryGetValue(kv.Value, out rawName)) rawName = "(unknown)";
+                string dec = DecodeClassName(rawName);
+                arrayClassIdToIdx[kv.Key] = getClassIdx(dec);
+            }
+            int[] primClassIdx = new int[12];
+            for (int et = 4; et <= 11; et++) primClassIdx[et] = getClassIdx(PrimArrayName((byte)et));
+
+            // Compute inherited field layouts, weak-ref markers, collection size offsets, and heap shallow sizes
+            foreach (KeyValuePair<ulong, ClassDef> kv in classDefs) {
+                ClassDef cd = kv.Value;
+                List<int> refOffs = new List<int>();
+                List<int> refFids = new List<int>();
+                List<bool> refWeaks = new List<bool>();
+                int curOff = 0;
+                int heapFieldBytes = 0;
+                bool isRefSubclass = false;
+                bool isLoaderSub = false;
+                string colFieldName;
+                bool colLong;
+                cd.IsCollection = IsCollectionClassName(cd.DecodedName, out colFieldName, out colLong);
+                cd.ColSizeOffset = -1;
+                cd.ColSizeIsLong = colLong;
+
+                // First detect ancestor properties
+                ulong anc = cd.ClassId;
+                int guard = 0;
+                while (anc != 0 && guard < 64) {
+                    guard++;
+                    ClassDef acd;
+                    if (!classDefs.TryGetValue(anc, out acd)) break;
+                    if (acd.DecodedName == "java.lang.ref.Reference") isRefSubclass = true;
+                    if (acd.DecodedName == "java.lang.ClassLoader") isLoaderSub = true;
+                    anc = acd.SuperClassId;
+                }
+                cd.IsClassLoaderClass = isLoaderSub;
+
+                anc = cd.ClassId;
+                guard = 0;
+                while (anc != 0 && guard < 64) {
+                    guard++;
+                    ClassDef acd;
+                    if (!classDefs.TryGetValue(anc, out acd)) break;
+                    bool onRefClass = (acd.DecodedName == "java.lang.ref.Reference");
+                    for (int i = 0; i < acd.OwnFields.Count; i++) {
+                        FieldDesc fd = acd.OwnFields[i];
+                        string fn;
+                        if (!strings.TryGetValue(fd.NameId, out fn)) fn = "field" + i;
+                        int fsize = HprofTypeSize(fd.Type, idSize);
+                        heapFieldBytes += HeapFieldSize(fd.Type, idSize);
+                        if (fd.Type == 2) {
+                            bool weak = isRefSubclass && onRefClass && (fn == "referent" || fn == "discovered");
+                            refOffs.Add(curOff);
+                            refFids.Add(internField(fn));
+                            refWeaks.Add(weak);
+                        } else if (cd.IsCollection && cd.ColSizeOffset < 0 && fn == colFieldName) {
+                            if ((!colLong && fd.Type == 10) || (colLong && fd.Type == 11)) {
+                                cd.ColSizeOffset = curOff;
+                            }
+                        }
+                        curOff += fsize;
+                    }
+                    anc = acd.SuperClassId;
+                }
+                cd.RefOffsets = refOffs.ToArray();
+                cd.RefFieldNameIds = refFids.ToArray();
+                cd.RefIsWeak = refWeaks.ToArray();
+                int hdr = (idSize == 8) ? 12 : 8;
+                int aligned = ((hdr + heapFieldBytes + 7) & ~7);
+                cd.HeapShallowSize = aligned < 16 ? 16 : aligned;
+            }
+
+            // Populate Pass 1 class shallow stats
+            Func<string, PerfLeakClassStat> getStat = delegate(string decName) {
+                PerfLeakClassStat st;
+                if (!res.ByClass.TryGetValue(decName, out st)) {
+                    st = new PerfLeakClassStat();
+                    st.ClassName = decName;
+                    st.Origin = ClassifyOrigin(decName, "");
+                    st.ProgramName = ExtractProgramName(decName);
+                    st.PackageName = ExtractPackageName(decName);
+                    int dc;
+                    st.DuplicateLoaders = classNameDefCounts.TryGetValue(decName, out dc) ? dc : 1;
+                    res.ByClass[decName] = st;
+                }
+                return st;
+            };
+            foreach (KeyValuePair<ulong, long> kv in instCountByClassId) {
+                ClassDef cd;
+                string nm = "(unknown)";
+                int sh = 16;
+                if (classDefs.TryGetValue(kv.Key, out cd)) { nm = cd.DecodedName; sh = cd.HeapShallowSize; }
+                PerfLeakClassStat st = getStat(nm);
+                st.Instances += kv.Value;
+                long b = kv.Value * (long)sh;
+                st.ShallowBytes += b;
+                res.TotalShallowBytes += b;
+            }
+            foreach (KeyValuePair<ulong, long> kv in objArrCountByClassId) {
+                int cidx;
+                string nm = arrayClassIdToIdx.TryGetValue(kv.Key, out cidx) ? classNamesByIdx[cidx] : "java.lang.Object[]";
+                PerfLeakClassStat st = getStat(nm);
+                st.Instances += kv.Value;
+                long b = objArrBytesByClassId[kv.Key];
+                st.ShallowBytes += b;
+                res.TotalShallowBytes += b;
+            }
+            for (int et = 4; et <= 11; et++) {
+                if (primArrCount[et] <= 0) continue;
+                PerfLeakClassStat st = getStat(PrimArrayName((byte)et));
+                st.Instances += primArrCount[et];
+                st.ShallowBytes += primArrBytes[et];
+                res.TotalShallowBytes += primArrBytes[et];
+            }
+            foreach (KeyValuePair<string, int> kv in classNameDefCounts) {
+                if (kv.Value > 1 && !kv.Key.Contains("$$Lambda")) {
+                    res.DuplicateLoadedClasses[kv.Key] = kv.Value;
+                }
+            }
+
+            // ClassLoader statistics from CLASS_DUMP
+            Dictionary<ulong, int> loaderClassCounts = new Dictionary<ulong, int>();
+            Dictionary<ulong, List<string>> loaderAppSamples = new Dictionary<ulong, List<string>>();
+            foreach (KeyValuePair<ulong, ClassDef> kv in classDefs) {
+                ClassDef cd = kv.Value;
+                int lc;
+                loaderClassCounts[cd.ClassLoaderId] = loaderClassCounts.TryGetValue(cd.ClassLoaderId, out lc) ? lc + 1 : 1;
+                if (cd.Origin == "アプリ / 業務候補") {
+                    List<string> ls;
+                    if (!loaderAppSamples.TryGetValue(cd.ClassLoaderId, out ls)) {
+                        ls = new List<string>(5);
+                        loaderAppSamples[cd.ClassLoaderId] = ls;
+                    }
+                    if (ls.Count < 5) ls.Add(cd.DecodedName);
+                }
+            }
+
+            // Target classes for referrer analysis
+            HashSet<string> targetClassNames = new HashSet<string>(StringComparer.Ordinal);
+            if (priorityClasses != null) {
+                for (int i = 0; i < priorityClasses.Length; i++) {
+                    if (!string.IsNullOrEmpty(priorityClasses[i])) targetClassNames.Add(priorityClasses[i]);
+                }
+            }
+            List<PerfLeakClassStat> sortedStats = new List<PerfLeakClassStat>(res.ByClass.Values);
+            sortedStats.Sort(delegate(PerfLeakClassStat a, PerfLeakClassStat b) { return b.ShallowBytes.CompareTo(a.ShallowBytes); });
+            int addedAll = 0, addedApp = 0;
+            for (int i = 0; i < sortedStats.Count; i++) {
+                if (addedAll < 20) { targetClassNames.Add(sortedStats[i].ClassName); addedAll++; }
+                if (sortedStats[i].Origin == "アプリ / 業務候補" && addedApp < 20) { targetClassNames.Add(sortedStats[i].ClassName); addedApp++; }
+                if (addedAll >= 20 && addedApp >= 20) break;
+            }
+
+            // ---------------- PASS 2: Tier 1 (Exact Graph + Dominator Tree) OR Tier 2 (Streaming) ----------------
+            if (canGraph && nodeObjIds != null && nodeObjIds.Count > 0) {
+                res.IsDetailedGraph = true;
+                res.Mode = "詳細グラフ解析（Dominator Tree・保持サイズ・GC ルート経路）";
+                int nNodes = nodeObjIds.Count; // 1..nNodes (0 = SuperRoot)
+                ULongIntMap idToNode = new ULongIntMap(nNodes + 64);
+                int[] nodeClassIdx = new int[nNodes + 1];
+                int[] nodeSh = new int[nNodes + 1];
+                byte[] nodeK = new byte[nNodes + 1];
+                int[] nodeColSize = new int[nNodes + 1];
+                for (int i = 0; i < nNodes; i++) {
+                    int ni = i + 1;
+                    idToNode.TryAdd(nodeObjIds[i], ni);
+                    byte nk = nodeKind[i];
+                    nodeK[ni] = nk;
+                    if (nk == 1) {
+                        ClassDef cd;
+                        nodeClassIdx[ni] = classDefs.TryGetValue(nodeClassRaw[i], out cd) ? cd.ClassIdx : 0;
+                        nodeSh[ni] = 0;
+                    } else if (nk == 2) {
+                        ClassDef cd;
+                        if (classDefs.TryGetValue(nodeClassRaw[i], out cd)) {
+                            nodeClassIdx[ni] = cd.ClassIdx;
+                            nodeSh[ni] = cd.HeapShallowSize;
+                        } else {
+                            nodeClassIdx[ni] = 0;
+                            nodeSh[ni] = 16;
+                        }
+                    } else if (nk == 3) {
+                        int cidx;
+                        nodeClassIdx[ni] = arrayClassIdToIdx.TryGetValue(nodeClassRaw[i], out cidx) ? cidx : getClassIdx("java.lang.Object[]");
+                        nodeSh[ni] = nodeShallow[i];
+                    } else {
+                        int eti = (int)nodeClassRaw[i];
+                        nodeClassIdx[ni] = primClassIdx[(eti >= 4 && eti <= 11) ? eti : 8];
+                        nodeSh[ni] = nodeShallow[i];
+                    }
+                }
+                // Release temporary Pass 1 node lists immediately to free RAM
+                nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+
+                // Forward-star outgoing edges
+                int[] head = new int[nNodes + 1];
+                for (int i = 0; i <= nNodes; i++) head[i] = -1;
+                int edgeCap = Math.Max(65536, nNodes * 3);
+                int[] edgeTo = new int[edgeCap];
+                int[] edgeNext = new int[edgeCap];
+                int[] edgeField = new int[edgeCap];
+                int edgeCount = 0;
+                Action<int, int, int> addEdge = delegate(int u, int v, int fid) {
+                    if (u < 0 || v <= 0 || u == v) return;
+                    if (edgeCount >= edgeCap) {
+                        int newCap = edgeCap < 536870912 ? edgeCap * 2 : edgeCap + 4194304;
+                        Array.Resize(ref edgeTo, newCap);
+                        Array.Resize(ref edgeNext, newCap);
+                        Array.Resize(ref edgeField, newCap);
+                        edgeCap = newCap;
+                    }
+                    edgeTo[edgeCount] = v;
+                    edgeNext[edgeCount] = head[u];
+                    edgeField[edgeCount] = fid;
+                    head[u] = edgeCount;
+                    edgeCount++;
+                };
+
+                // Track static field node edges and large collections
+                List<int> colNodes = new List<int>(1024);
+
+                // Add GC Root edges (sorted so higher-priority roots come first in BFS; note forward-star reverses push order, so push lowest priority first!)
+                roots.Sort(delegate(RootEntry a, RootEntry b) { return RootPriority(b.Kind).CompareTo(RootPriority(a.Kind)); });
+                HashSet<int> rootedNodes = new HashSet<int>();
+                for (int i = 0; i < roots.Count; i++) {
+                    int ni = idToNode.GetOrDefault(roots[i].ObjId, 0);
+                    if (ni > 0 && rootedNodes.Add(ni)) {
+                        addEdge(0, ni, internField(RootKindLabel(roots[i].Kind)));
+                    }
+                }
+                // ClassLoader -> loaded Class edges (and bootstrap classes rooted from SuperRoot)
+                foreach (KeyValuePair<ulong, ClassDef> kv in classDefs) {
+                    ClassDef cd = kv.Value;
+                    int cNode = idToNode.GetOrDefault(cd.ClassId, 0);
+                    if (cNode <= 0) continue;
+                    if (cd.ClassLoaderId != 0) {
+                        int lNode = idToNode.GetOrDefault(cd.ClassLoaderId, 0);
+                        if (lNode > 0) addEdge(lNode, cNode, fldLoadedClass);
+                        else if (rootedNodes.Add(cNode)) addEdge(0, cNode, internField("[Class]"));
+                    } else {
+                        if (rootedNodes.Add(cNode)) addEdge(0, cNode, internField("[BootstrapClass]"));
+                    }
+                }
+                // Class -> static field target edges
+                for (int i = 0; i < staticRefs.Count; i++) {
+                    StaticRef sr = staticRefs[i];
+                    int cNode = idToNode.GetOrDefault(sr.ClassId, 0);
+                    int tNode = idToNode.GetOrDefault(sr.TargetId, 0);
+                    if (cNode > 0 && tNode > 0) {
+                        string fn;
+                        if (!strings.TryGetValue(sr.NameId, out fn)) fn = "field";
+                        addEdge(cNode, tNode, internField("static " + fn));
+                    }
+                }
+
+                // Stream Pass 2: INSTANCE_DUMP and OBJ_ARRAY_DUMP strong edges + collection sizes
+                bool gz2;
+                byte[] instBuf = new byte[4096];
+                using (FastReader r = new FastReader(OpenHprofStream(path, out gz2), 262144)) {
+                    r.ReadNullTerminatedAscii(64);
+                    r.ReadU4(); // idSize
+                    r.ReadU8(); // ts
+                    try {
+                        while (true) {
+                            int tag = r.ReadU1OrEof();
+                            if (tag < 0) break;
+                            r.ReadU4();
+                            long recLen = (long)r.ReadU4();
+                            if (tag != 0x0C && tag != 0x1C) {
+                                r.Skip(recLen);
+                                continue;
+                            }
+                            long endPos = r.BytesRead + recLen;
+                            while (r.BytesRead < endPos) {
+                                byte sub = r.ReadU1();
+                                if (sub == 0xFF || sub == 0x05 || sub == 0x07) { r.Skip(idSize); }
+                                else if (sub == 0x01) { r.Skip((long)idSize * 2L); }
+                                else if (sub == 0x02 || sub == 0x03 || sub == 0x08) { r.Skip((long)idSize + 8L); }
+                                else if (sub == 0x04 || sub == 0x06) { r.Skip((long)idSize + 4L); }
+                                else if (sub == 0x20) {
+                                    r.Skip((long)idSize * 7L + 8L);
+                                    ushort cpCnt = r.ReadU2();
+                                    for (int i = 0; i < cpCnt; i++) { r.Skip(2); byte t = r.ReadU1(); r.Skip(HprofTypeSize(t, idSize)); }
+                                    ushort stCnt = r.ReadU2();
+                                    for (int i = 0; i < stCnt; i++) { r.Skip(idSize); byte t = r.ReadU1(); r.Skip(HprofTypeSize(t, idSize)); }
+                                    ushort ifCnt = r.ReadU2();
+                                    r.Skip((long)ifCnt * ((long)idSize + 1L));
+                                } else if (sub == 0x21) { // INSTANCE_DUMP
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(4);
+                                    ulong cid = r.ReadId(idSize);
+                                    int nbytes = (int)r.ReadU4();
+                                    ClassDef cd;
+                                    int srcNode = idToNode.GetOrDefault(oid, 0);
+                                    if (srcNode > 0 && nbytes > 0 && classDefs.TryGetValue(cid, out cd) && (cd.RefOffsets.Length > 0 || cd.IsCollection)) {
+                                        if (nbytes > instBuf.Length) instBuf = new byte[nbytes];
+                                        r.ReadExact(instBuf, 0, nbytes);
+                                        for (int i = 0; i < cd.RefOffsets.Length; i++) {
+                                            if (cd.RefIsWeak[i]) continue;
+                                            int off = cd.RefOffsets[i];
+                                            if (off + idSize > nbytes) break;
+                                            ulong tid = ReadBigEndianId(instBuf, off, idSize);
+                                            if (tid != 0) {
+                                                int dstNode = idToNode.GetOrDefault(tid, 0);
+                                                if (dstNode > 0) addEdge(srcNode, dstNode, cd.RefFieldNameIds[i]);
+                                            }
+                                        }
+                                        if (cd.IsCollection && cd.ColSizeOffset >= 0) {
+                                            int csz = 0;
+                                            if (cd.ColSizeIsLong && cd.ColSizeOffset + 8 <= nbytes) {
+                                                long lv = ReadBigEndianI8(instBuf, cd.ColSizeOffset);
+                                                csz = lv > int.MaxValue ? int.MaxValue : (lv < 0 ? 0 : (int)lv);
+                                            } else if (!cd.ColSizeIsLong && cd.ColSizeOffset + 4 <= nbytes) {
+                                                int iv = ReadBigEndianI4(instBuf, cd.ColSizeOffset);
+                                                csz = iv < 0 ? 0 : iv;
+                                            }
+                                            nodeColSize[srcNode] = csz;
+                                            if (csz >= 20) colNodes.Add(srcNode);
+                                        }
+                                    } else {
+                                        r.Skip(nbytes);
+                                    }
+                                } else if (sub == 0x22) { // OBJ_ARRAY_DUMP
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(4);
+                                    uint nelem = r.ReadU4();
+                                    r.Skip(idSize); // arrayClassId
+                                    int srcNode = idToNode.GetOrDefault(oid, 0);
+                                    if (srcNode > 0 && nelem > 0) {
+                                        for (uint i = 0; i < nelem; i++) {
+                                            ulong tid = r.ReadId(idSize);
+                                            if (tid != 0) {
+                                                int dstNode = idToNode.GetOrDefault(tid, 0);
+                                                if (dstNode > 0) addEdge(srcNode, dstNode, fldArrayElem);
+                                            }
+                                        }
+                                    } else {
+                                        r.Skip((long)nelem * (long)idSize);
+                                    }
+                                } else if (sub == 0x23) {
+                                    r.Skip((long)idSize + 4L);
+                                    uint nelem = r.ReadU4();
+                                    byte et = r.ReadU1();
+                                    r.Skip((long)nelem * (long)HprofTypeSize(et, idSize));
+                                } else {
+                                    long remSeg = endPos - r.BytesRead;
+                                    if (remSeg > 0) r.Skip(remSeg);
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (EndOfStreamException) { }
+                }
+
+                // Connect any static-holding Class nodes not yet reachable from roots via ClassLoader
+                // First run BFS from SuperRoot to compute shortest paths AND reachability
+                int[] bfsParent = new int[nNodes + 1];
+                int[] bfsField = new int[nNodes + 1];
+                for (int i = 0; i <= nNodes; i++) { bfsParent[i] = -1; bfsField[i] = -1; }
+                int[] bfsQueue = new int[nNodes + 1];
+                int qh = 0, qt = 0;
+                bfsParent[0] = 0;
+                bfsQueue[qt++] = 0;
+                while (qh < qt) {
+                    int u = bfsQueue[qh++];
+                    for (int e = head[u]; e != -1; e = edgeNext[e]) {
+                        int v = edgeTo[e];
+                        if (bfsParent[v] == -1) {
+                            bfsParent[v] = u;
+                            bfsField[v] = edgeField[e];
+                            bfsQueue[qt++] = v;
+                        }
+                    }
+                }
+                // Ensure every Class with static refs is reachable (in case a custom loader wasn't directly rooted)
+                bool addedExtraRoot = false;
+                for (int i = 0; i < staticRefs.Count; i++) {
+                    int cNode = idToNode.GetOrDefault(staticRefs[i].ClassId, 0);
+                    if (cNode > 0 && bfsParent[cNode] == -1) {
+                        addEdge(0, cNode, internField("[Class]"));
+                        bfsParent[cNode] = 0;
+                        bfsField[cNode] = internField("[Class]");
+                        bfsQueue[qt++] = cNode;
+                        addedExtraRoot = true;
+                    }
+                }
+                if (addedExtraRoot) {
+                    while (qh < qt) {
+                        int u = bfsQueue[qh++];
+                        for (int e = head[u]; e != -1; e = edgeNext[e]) {
+                            int v = edgeTo[e];
+                            if (bfsParent[v] == -1) {
+                                bfsParent[v] = u;
+                                bfsField[v] = edgeField[e];
+                                bfsQueue[qt++] = v;
+                            }
+                        }
+                    }
+                }
+                bfsQueue = null;
+
+                // Iterative DFS from SuperRoot (0) for Reverse Post-Order
+                byte[] dfsVis = new byte[nNodes + 1];
+                int[] stkNode = new int[nNodes + 1];
+                int[] stkEdge = new int[nNodes + 1];
+                int[] postOrder = new int[nNodes + 1];
+                int poCount = 0;
+                int top = 0;
+                dfsVis[0] = 1;
+                stkNode[0] = 0;
+                stkEdge[0] = head[0];
+                while (top >= 0) {
+                    int u = stkNode[top];
+                    int e = stkEdge[top];
+                    if (e != -1) {
+                        stkEdge[top] = edgeNext[e];
+                        int v = edgeTo[e];
+                        if (dfsVis[v] == 0) {
+                            dfsVis[v] = 1;
+                            top++;
+                            stkNode[top] = v;
+                            stkEdge[top] = head[v];
+                        }
+                    } else {
+                        postOrder[poCount++] = u;
+                        top--;
+                    }
+                }
+                dfsVis = null; stkNode = null; stkEdge = null;
+
+                int rpoCount = poCount;
+                int[] rpoNodes = new int[rpoCount];
+                int[] rpoNum = new int[nNodes + 1];
+                for (int i = 0; i <= nNodes; i++) rpoNum[i] = -1;
+                for (int i = 0; i < rpoCount; i++) {
+                    int nd = postOrder[rpoCount - 1 - i];
+                    rpoNodes[i] = nd;
+                    rpoNum[nd] = i;
+                }
+                postOrder = null;
+
+                // Build predecessor lists for reachable nodes
+                int[] predHead = new int[nNodes + 1];
+                for (int i = 0; i <= nNodes; i++) predHead[i] = -1;
+                int predCap = Math.Max(1024, edgeCount);
+                int[] predFrom = new int[predCap];
+                int[] predNext = new int[predCap];
+                int predCnt = 0;
+                for (int i = 0; i < rpoCount; i++) {
+                    int u = rpoNodes[i];
+                    for (int e = head[u]; e != -1; e = edgeNext[e]) {
+                        int v = edgeTo[e];
+                        if (v > 0 && rpoNum[v] >= 0 && u != v) {
+                            if (predCnt >= predCap) {
+                                int nc = predCap * 2;
+                                Array.Resize(ref predFrom, nc);
+                                Array.Resize(ref predNext, nc);
+                                predCap = nc;
+                            }
+                            predFrom[predCnt] = u;
+                            predNext[predCnt] = predHead[v];
+                            predHead[v] = predCnt;
+                            predCnt++;
+                        }
+                    }
+                }
+
+                // Cooper-Harvey-Kennedy Iterative Dominator Tree
+                int[] idom = new int[nNodes + 1];
+                for (int i = 0; i <= nNodes; i++) idom[i] = -1;
+                idom[0] = 0;
+                bool changed = true;
+                int domIter = 0;
+                while (changed && domIter < 25) {
+                    changed = false;
+                    domIter++;
+                    for (int i = 1; i < rpoCount; i++) {
+                        int b = rpoNodes[i];
+                        int newIdom = -1;
+                        for (int pe = predHead[b]; pe != -1; pe = predNext[pe]) {
+                            int p = predFrom[pe];
+                            if (idom[p] != -1) {
+                                if (newIdom == -1) {
+                                    newIdom = p;
+                                } else {
+                                    int f1 = p;
+                                    int f2 = newIdom;
+                                    while (f1 != f2) {
+                                        while (rpoNum[f1] > rpoNum[f2]) f1 = idom[f1];
+                                        while (rpoNum[f2] > rpoNum[f1]) f2 = idom[f2];
+                                    }
+                                    newIdom = f1;
+                                }
+                            }
+                        }
+                        if (newIdom != -1 && idom[b] != newIdom) {
+                            idom[b] = newIdom;
+                            changed = true;
+                        }
+                    }
+                }
+                predHead = null; predFrom = null; predNext = null; rpoNum = null;
+
+                // Bottom-up Retained Size aggregation
+                long[] retained = new long[nNodes + 1];
+                for (int i = 0; i < rpoCount; i++) {
+                    int nd = rpoNodes[i];
+                    retained[nd] = nodeSh[nd];
+                    if (nd > 0 && nodeK[nd] != 1) {
+                        res.ReachableObjects++;
+                        res.ReachableBytes += nodeSh[nd];
+                    }
+                }
+                for (int i = rpoCount - 1; i >= 1; i--) {
+                    int nd = rpoNodes[i];
+                    int d = idom[nd];
+                    if (d >= 0) retained[d] += retained[nd];
+                }
+
+                // Per-class Retained Size (non-double-counted MAT style)
+                long[] classRetained = new long[classNamesByIdx.Count];
+                for (int i = 1; i < rpoCount; i++) {
+                    int nd = rpoNodes[i];
+                    if (nodeK[nd] == 1) continue; // skip Class metadata nodes for instance retained
+                    int ci = nodeClassIdx[nd];
+                    int d = idom[nd];
+                    bool sameAnc = false;
+                    int steps = 0;
+                    while (d > 0 && steps < 16) {
+                        if (nodeK[d] != 1 && nodeClassIdx[d] == ci) { sameAnc = true; break; }
+                        d = idom[d];
+                        steps++;
+                    }
+                    if (!sameAnc) classRetained[ci] += retained[nd];
+                }
+                for (int ci = 0; ci < classNamesByIdx.Count; ci++) {
+                    if (classRetained[ci] <= 0) continue;
+                    PerfLeakClassStat st;
+                    if (res.ByClass.TryGetValue(classNamesByIdx[ci], out st)) {
+                        st.RetainedBytes = classRetained[ci];
+                    }
+                }
+
+                // Helper: format shortest path from GC Root to node
+                Func<int, string> formatPath = delegate(int targetNode) {
+                    if (targetNode <= 0 || bfsParent[targetNode] == -1) return "(GC ルートから到達不可)";
+                    List<int> chain = new List<int>(16);
+                    int cur = targetNode;
+                    int lim = 0;
+                    while (cur > 0 && lim < 32) {
+                        chain.Add(cur);
+                        int p = bfsParent[cur];
+                        if (p == cur) break;
+                        cur = p;
+                        lim++;
+                    }
+                    chain.Reverse();
+                    // If the path passes through a Class object followed by a static field, start directly from that static holder for clarity
+                    int startIdx = 0;
+                    for (int i = 0; i + 1 < chain.Count; i++) {
+                        int nd = chain[i];
+                        int nxt = chain[i + 1];
+                        int nfid = bfsField[nxt];
+                        string nfl = (nfid >= 0 && nfid < fieldNamePool.Count) ? fieldNamePool[nfid] : "";
+                        if (nodeK[nd] == 1 && nfl.StartsWith("static ", StringComparison.Ordinal)) {
+                            startIdx = i;
+                        }
+                    }
+                    StringBuilder sb = new StringBuilder(160);
+                    int n = chain.Count - startIdx;
+                    for (int k = 0; k < n; k++) {
+                        if (n > 8 && k == 4) {
+                            sb.Append(" -> ... (+").Append(n - 7).Append(") ");
+                            k = n - 3;
+                        }
+                        int nd = chain[startIdx + k];
+                        int fid = bfsField[nd];
+                        string fl = (fid >= 0 && fid < fieldNamePool.Count) ? fieldNamePool[fid] : "";
+                        string cn = classNamesByIdx[nodeClassIdx[nd]];
+                        if (k == 0) {
+                            if (nodeK[nd] == 1) sb.Append("[Static] ").Append(cn);
+                            else if (!string.IsNullOrEmpty(fl)) sb.Append(fl).Append(" ").Append(cn);
+                            else sb.Append(cn);
+                        } else {
+                            if (fl == "[]") sb.Append(" -> ").Append(cn);
+                            else if (fl == "<loaded class>") sb.Append(" -> [Class] ").Append(cn);
+                            else if (fl.StartsWith("static ", StringComparison.Ordinal)) sb.Append(".").Append(fl.Substring(7)).Append(" -> ").Append(cn);
+                            else if (!string.IsNullOrEmpty(fl)) sb.Append(".").Append(fl).Append(" -> ").Append(cn);
+                            else sb.Append(" -> ").Append(cn);
+                        }
+                    }
+                    return sb.ToString();
+                };
+
+                // Helper: find nearest meaningful owner (Static holder / App class / Middleware class) up idom or bfsParent
+                Func<int, string[]> findOwner = delegate(int nd) {
+                    int cur = nd;
+                    for (int step = 0; step < 12; step++) {
+                        int p = bfsParent[cur];
+                        if (p <= 0) break;
+                        int fid = bfsField[cur];
+                        string fl = (fid >= 0 && fid < fieldNamePool.Count) ? fieldNamePool[fid] : "";
+                        string pCls = classNamesByIdx[nodeClassIdx[p]];
+                        string pOrg = classOriginByIdx[nodeClassIdx[p]];
+                        if (nodeK[p] == 1 && fl.StartsWith("static ", StringComparison.Ordinal)) {
+                            return new string[] { "[Static] " + pCls + "." + fl.Substring(7), pOrg, ExtractProgramName(pCls) };
+                        }
+                        if (pOrg == "アプリ / 業務候補" || (pOrg == "ミドルウェア / ライブラリ" && !pCls.EndsWith("ClassLoader", StringComparison.Ordinal))) {
+                            string lbl = (fl != "" && fl != "[]") ? (pCls + "." + fl) : pCls;
+                            return new string[] { lbl, pOrg, ExtractProgramName(pCls) };
+                        }
+                        cur = p;
+                    }
+                    int p0 = bfsParent[nd];
+                    if (p0 > 0) {
+                        int fid0 = bfsField[nd];
+                        string fl0 = (fid0 >= 0 && fid0 < fieldNamePool.Count) ? fieldNamePool[fid0] : "";
+                        string pCls0 = classNamesByIdx[nodeClassIdx[p0]];
+                        string pOrg0 = classOriginByIdx[nodeClassIdx[p0]];
+                        string lbl0 = (fl0 != "" && fl0 != "[]" && !fl0.StartsWith("[", StringComparison.Ordinal)) ? (pCls0 + "." + fl0) : pCls0;
+                        return new string[] { lbl0, pOrg0, ExtractProgramName(pCls0) };
+                    }
+                    return new string[] { "(GC Root)", "JDK / 配列", "" };
+                };
+
+                // 1) Static Field Retainers
+                Dictionary<string, PerfLeakRetainer> staticMap = new Dictionary<string, PerfLeakRetainer>(StringComparer.Ordinal);
+                for (int i = 0; i < staticRefs.Count; i++) {
+                    StaticRef sr = staticRefs[i];
+                    ClassDef cd;
+                    if (!classDefs.TryGetValue(sr.ClassId, out cd)) continue;
+                    if (IsInfraStaticClass(cd.DecodedName)) continue;
+                    int tNode = idToNode.GetOrDefault(sr.TargetId, 0);
+                    if (tNode <= 0 || nodeK[tNode] == 1) continue;
+                    long ret = retained[tNode];
+                    if (ret < 16384) continue; // ignore < 16 KB
+                    string tCls = classNamesByIdx[nodeClassIdx[tNode]];
+                    if (IsInfraTargetClass(tCls)) continue;
+                    string fn;
+                    if (!strings.TryGetValue(sr.NameId, out fn)) fn = "field";
+                    string skey = cd.DecodedName + "." + fn;
+                    PerfLeakRetainer existing;
+                    if (!staticMap.TryGetValue(skey, out existing) || ret > existing.RetainedBytes) {
+                        PerfLeakRetainer rt = new PerfLeakRetainer();
+                        rt.Key = skey;
+                        rt.Kind = "Static フィールド";
+                        rt.Origin = cd.Origin;
+                        rt.DisplayName = "[Static] " + skey + " (" + tCls + ")";
+                        rt.TargetClass = tCls;
+                        rt.ProgramName = cd.ProgramName;
+                        rt.ShallowBytes = nodeSh[tNode];
+                        rt.RetainedBytes = ret;
+                        rt.CollectionSize = nodeColSize[tNode];
+                        rt.PathToRoot = formatPath(tNode);
+                        staticMap[skey] = rt;
+                    }
+                }
+                res.StaticRetainers.AddRange(staticMap.Values);
+                res.StaticRetainers.Sort(delegate(PerfLeakRetainer a, PerfLeakRetainer b) { return b.RetainedBytes.CompareTo(a.RetainedBytes); });
+                if (res.StaticRetainers.Count > 50) res.StaticRetainers.RemoveRange(50, res.StaticRetainers.Count - 50);
+
+                // 2) Top Dominator Objects (non-classloader, non-trivial retained)
+                List<int> domCands = new List<int>(256);
+                long domThresh = Math.Max(32768L, res.ReachableBytes / 200L); // >= 32 KB or >= 0.5% heap
+                for (int i = 1; i < rpoCount; i++) {
+                    int nd = rpoNodes[i];
+                    if (nodeK[nd] == 1) continue;
+                    if (retained[nd] < domThresh) continue;
+                    string cn = classNamesByIdx[nodeClassIdx[nd]];
+                    if (IsInfraTargetClass(cn)) continue;
+                    // Avoid listing raw backing array when its immediate dominator is a Collection/App object with nearly the same retained size
+                    int d = idom[nd];
+                    if (d > 0 && nodeK[d] != 1 && (nodeK[nd] == 3 || nodeK[nd] == 4)) {
+                        if (retained[d] >= retained[nd] && retained[nd] * 100L >= retained[d] * 85L) continue;
+                    }
+                    domCands.Add(nd);
+                }
+                domCands.Sort(delegate(int a, int b) { return retained[b].CompareTo(retained[a]); });
+                int domLim = Math.Min(40, domCands.Count);
+                for (int i = 0; i < domLim; i++) {
+                    int nd = domCands[i];
+                    string cn = classNamesByIdx[nodeClassIdx[nd]];
+                    string orig = classOriginByIdx[nodeClassIdx[nd]];
+                    string[] own = findOwner(nd);
+                    PerfLeakRetainer rt = new PerfLeakRetainer();
+                    rt.Kind = (nodeColSize[nd] > 0) ? "コレクション" : "オブジェクト";
+                    rt.Origin = (orig == "アプリ / 業務候補") ? orig : own[1];
+                    rt.TargetClass = cn;
+                    rt.ProgramName = (orig == "アプリ / 業務候補") ? ExtractProgramName(cn) : own[2];
+                    rt.DisplayName = (orig == "アプリ / 業務候補") ? cn : (own[0] + " -> " + cn);
+                    rt.Key = rt.DisplayName;
+                    rt.ShallowBytes = nodeSh[nd];
+                    rt.RetainedBytes = retained[nd];
+                    rt.CollectionSize = nodeColSize[nd];
+                    rt.PathToRoot = formatPath(nd);
+                    res.TopDominators.Add(rt);
+                }
+
+                // 3) Direct Referrers for target / growing classes
+                Dictionary<string, PerfLeakReferrer> refAgg = new Dictionary<string, PerfLeakReferrer>(StringComparer.Ordinal);
+                HashSet<int> targetClassIdxSet = new HashSet<int>();
+                foreach (string tn in targetClassNames) {
+                    int ci;
+                    if (classNameToIdx.TryGetValue(tn, out ci)) targetClassIdxSet.Add(ci);
+                }
+                for (int i = 1; i < rpoCount; i++) {
+                    int nd = rpoNodes[i];
+                    if (nodeK[nd] == 1) continue;
+                    int tci = nodeClassIdx[nd];
+                    if (!targetClassIdxSet.Contains(tci)) continue;
+                    int p = bfsParent[nd];
+                    if (p <= 0) continue;
+                    int fid = bfsField[nd];
+                    string fl = (fid >= 0 && fid < fieldNamePool.Count) ? fieldNamePool[fid] : "";
+                    // If parent is an Object[] (e.g. HashMap$Node[] or ArrayList.elementData), walk 1 hop up to the real holder!
+                    int holder = p;
+                    string hField = fl;
+                    if (nodeK[holder] == 3 && bfsParent[holder] > 0) {
+                        int gp = bfsParent[holder];
+                        int gfid = bfsField[holder];
+                        string gfl = (gfid >= 0 && gfid < fieldNamePool.Count) ? fieldNamePool[gfid] : "";
+                        holder = gp;
+                        hField = string.IsNullOrEmpty(gfl) ? "[]" : (gfl + "[]");
+                    }
+                    string hCls = classNamesByIdx[nodeClassIdx[holder]];
+                    string tCls = classNamesByIdx[tci];
+                    string rk = tCls + "|" + hCls + "|" + hField;
+                    PerfLeakReferrer rf;
+                    if (!refAgg.TryGetValue(rk, out rf)) {
+                        rf = new PerfLeakReferrer();
+                        rf.TargetClass = tCls;
+                        rf.HolderClass = hCls;
+                        rf.FieldName = hField;
+                        rf.HolderOrigin = classOriginByIdx[nodeClassIdx[holder]];
+                        rf.HolderProgram = ExtractProgramName(hCls);
+                        rf.SamplePath = formatPath(nd);
+                        refAgg[rk] = rf;
+                    }
+                    rf.RefCount++;
+                    rf.TargetBytes += nodeSh[nd];
+                }
+                res.Referrers.AddRange(refAgg.Values);
+                res.Referrers.Sort(delegate(PerfLeakReferrer a, PerfLeakReferrer b) {
+                    int c = b.TargetBytes.CompareTo(a.TargetBytes);
+                    return c != 0 ? c : b.RefCount.CompareTo(a.RefCount);
+                });
+                if (res.Referrers.Count > 80) res.Referrers.RemoveRange(80, res.Referrers.Count - 80);
+
+                // 4) Large Collections
+                Dictionary<string, PerfLeakCollection> colAgg = new Dictionary<string, PerfLeakCollection>(StringComparer.Ordinal);
+                for (int i = 0; i < colNodes.Count; i++) {
+                    int nd = colNodes[i];
+                    if (bfsParent[nd] == -1) continue;
+                    string cn = classNamesByIdx[nodeClassIdx[nd]];
+                    string[] own = findOwner(nd);
+                    string ck = own[0] + "|" + cn;
+                    PerfLeakCollection col;
+                    if (!colAgg.TryGetValue(ck, out col)) {
+                        col = new PerfLeakCollection();
+                        col.Key = ck;
+                        col.CollectionType = cn;
+                        col.OwnerLabel = own[0];
+                        col.OwnerOrigin = own[1];
+                        col.OwnerProgram = own[2];
+                        col.ElementCount = nodeColSize[nd];
+                        col.RetainedBytes = retained[nd];
+                        col.PathToRoot = formatPath(nd);
+                        colAgg[ck] = col;
+                    } else {
+                        if (nodeColSize[nd] > col.ElementCount) col.ElementCount = nodeColSize[nd];
+                        col.RetainedBytes += retained[nd];
+                    }
+                }
+                res.LargeCollections.AddRange(colAgg.Values);
+                res.LargeCollections.Sort(delegate(PerfLeakCollection a, PerfLeakCollection b) {
+                    int c = b.RetainedBytes.CompareTo(a.RetainedBytes);
+                    return c != 0 ? c : b.ElementCount.CompareTo(a.ElementCount);
+                });
+                if (res.LargeCollections.Count > 80) res.LargeCollections.RemoveRange(80, res.LargeCollections.Count - 80);
+
+                // 5) ClassLoaders with retained sizes
+                foreach (KeyValuePair<ulong, int> kv in loaderClassCounts) {
+                    if (kv.Key == 0) continue; // bootstrap
+                    int lNode = idToNode.GetOrDefault(kv.Key, 0);
+                    string lCls = (lNode > 0) ? classNamesByIdx[nodeClassIdx[lNode]] : "(ClassLoader)";
+                    long lRet = (lNode > 0) ? retained[lNode] : 0;
+                    List<string> apps;
+                    string appStr = loaderAppSamples.TryGetValue(kv.Key, out apps) ? string.Join(", ", apps.ToArray()) : "";
+                    if (kv.Value >= 10 || !string.IsNullOrEmpty(appStr)) {
+                        PerfLeakClassLoader cl = new PerfLeakClassLoader();
+                        cl.LoaderId = kv.Key;
+                        cl.LoaderClass = lCls;
+                        cl.LoadedClasses = kv.Value;
+                        cl.RetainedBytes = lRet;
+                        cl.SampleAppClasses = appStr;
+                        res.ClassLoaders.Add(cl);
+                    }
+                }
+            } else {
+                // ---------------- TIER 2: Bounded-Memory Streaming Mode (large multi-GB heaps) ----------------
+                res.IsDetailedGraph = false;
+                res.Mode = "大規模ヒープ向けストリーミング解析（クラス別集計・参照元特定・大容量コレクション・ClassLoader）";
+                res.ReachableObjects = res.TotalObjects;
+                res.ReachableBytes = res.TotalShallowBytes;
+
+                // Map sampled object IDs of target classes -> targetClassName
+                Dictionary<ulong, string> sampledTargetMap = new Dictionary<ulong, string>(65536);
+                foreach (KeyValuePair<ulong, List<ulong>> kv in sampleByClass) {
+                    string tName = null;
+                    if ((kv.Key & 0xFFFFFFFF00000000UL) == 0xFFFFFFFF00000000UL) {
+                        byte et = (byte)(kv.Key & 0xFFUL);
+                        tName = PrimArrayName(et);
+                    } else {
+                        ClassDef cd;
+                        if (classDefs.TryGetValue(kv.Key, out cd)) tName = cd.DecodedName;
+                    }
+                    if (string.IsNullOrEmpty(tName) || !targetClassNames.Contains(tName)) continue;
+                    List<ulong> sl = kv.Value;
+                    for (int i = 0; i < sl.Count; i++) sampledTargetMap[sl[i]] = tName;
+                }
+
+                // Map static ref targets -> static owner label
+                Dictionary<ulong, string[]> staticTargetOwner = new Dictionary<ulong, string[]>();
+                for (int i = 0; i < staticRefs.Count; i++) {
+                    StaticRef sr = staticRefs[i];
+                    ClassDef cd;
+                    if (!classDefs.TryGetValue(sr.ClassId, out cd)) continue;
+                    if (IsInfraStaticClass(cd.DecodedName)) continue;
+                    string fn;
+                    if (!strings.TryGetValue(sr.NameId, out fn)) fn = "field";
+                    if (!staticTargetOwner.ContainsKey(sr.TargetId)) {
+                        staticTargetOwner[sr.TargetId] = new string[] { "[Static] " + cd.DecodedName + "." + fn, cd.Origin, cd.ProgramName };
+                    }
+                }
+
+                Dictionary<string, PerfLeakReferrer> refAgg = new Dictionary<string, PerfLeakReferrer>(StringComparer.Ordinal);
+                Dictionary<string, PerfLeakCollection> colAgg = new Dictionary<string, PerfLeakCollection>(StringComparer.Ordinal);
+
+                bool gz2;
+                byte[] instBuf = new byte[4096];
+                using (FastReader r = new FastReader(OpenHprofStream(path, out gz2), 262144)) {
+                    r.ReadNullTerminatedAscii(64);
+                    r.ReadU4();
+                    r.ReadU8();
+                    try {
+                        while (true) {
+                            int tag = r.ReadU1OrEof();
+                            if (tag < 0) break;
+                            r.ReadU4();
+                            long recLen = (long)r.ReadU4();
+                            if (tag != 0x0C && tag != 0x1C) { r.Skip(recLen); continue; }
+                            long endPos = r.BytesRead + recLen;
+                            while (r.BytesRead < endPos) {
+                                byte sub = r.ReadU1();
+                                if (sub == 0xFF || sub == 0x05 || sub == 0x07) { r.Skip(idSize); }
+                                else if (sub == 0x01) { r.Skip((long)idSize * 2L); }
+                                else if (sub == 0x02 || sub == 0x03 || sub == 0x08) { r.Skip((long)idSize + 8L); }
+                                else if (sub == 0x04 || sub == 0x06) { r.Skip((long)idSize + 4L); }
+                                else if (sub == 0x20) {
+                                    r.Skip((long)idSize * 7L + 8L);
+                                    ushort cpCnt = r.ReadU2();
+                                    for (int i = 0; i < cpCnt; i++) { r.Skip(2); byte t = r.ReadU1(); r.Skip(HprofTypeSize(t, idSize)); }
+                                    ushort stCnt = r.ReadU2();
+                                    for (int i = 0; i < stCnt; i++) { r.Skip(idSize); byte t = r.ReadU1(); r.Skip(HprofTypeSize(t, idSize)); }
+                                    ushort ifCnt = r.ReadU2();
+                                    r.Skip((long)ifCnt * ((long)idSize + 1L));
+                                } else if (sub == 0x21) {
+                                    ulong oid = r.ReadId(idSize);
+                                    r.Skip(4);
+                                    ulong cid = r.ReadId(idSize);
+                                    int nbytes = (int)r.ReadU4();
+                                    ClassDef cd;
+                                    if (nbytes > 0 && classDefs.TryGetValue(cid, out cd) && (cd.RefOffsets.Length > 0 || cd.IsCollection)) {
+                                        if (nbytes > instBuf.Length) instBuf = new byte[nbytes];
+                                        r.ReadExact(instBuf, 0, nbytes);
+                                        for (int i = 0; i < cd.RefOffsets.Length; i++) {
+                                            if (cd.RefIsWeak[i]) continue;
+                                            int off = cd.RefOffsets[i];
+                                            if (off + idSize > nbytes) break;
+                                            ulong tid = ReadBigEndianId(instBuf, off, idSize);
+                                            string tCls;
+                                            if (tid != 0 && sampledTargetMap.TryGetValue(tid, out tCls)) {
+                                                string fn = fieldNamePool[cd.RefFieldNameIds[i]];
+                                                string rk = tCls + "|" + cd.DecodedName + "|" + fn;
+                                                PerfLeakReferrer rf;
+                                                if (!refAgg.TryGetValue(rk, out rf)) {
+                                                    rf = new PerfLeakReferrer();
+                                                    rf.TargetClass = tCls;
+                                                    rf.HolderClass = cd.DecodedName;
+                                                    rf.FieldName = fn;
+                                                    rf.HolderOrigin = cd.Origin;
+                                                    rf.HolderProgram = cd.ProgramName;
+                                                    string[] stOwn;
+                                                    rf.SamplePath = staticTargetOwner.TryGetValue(oid, out stOwn)
+                                                        ? (stOwn[0] + " -> " + cd.DecodedName + "." + fn + " -> " + tCls)
+                                                        : (cd.DecodedName + "." + fn + " -> " + tCls);
+                                                    refAgg[rk] = rf;
+                                                }
+                                                rf.RefCount++;
+                                            }
+                                        }
+                                        if (cd.IsCollection && cd.ColSizeOffset >= 0) {
+                                            int csz = 0;
+                                            if (cd.ColSizeIsLong && cd.ColSizeOffset + 8 <= nbytes) {
+                                                long lv = ReadBigEndianI8(instBuf, cd.ColSizeOffset);
+                                                csz = lv > int.MaxValue ? int.MaxValue : (lv < 0 ? 0 : (int)lv);
+                                            } else if (!cd.ColSizeIsLong && cd.ColSizeOffset + 4 <= nbytes) {
+                                                int iv = ReadBigEndianI4(instBuf, cd.ColSizeOffset);
+                                                csz = iv < 0 ? 0 : iv;
+                                            }
+                                            if (csz >= 500) {
+                                                string[] stOwn;
+                                                string ownLbl = staticTargetOwner.TryGetValue(oid, out stOwn) ? stOwn[0] : "(インスタンス保持・大規模ヒープ)";
+                                                string ownOrg = (stOwn != null) ? stOwn[1] : "ミドルウェア / ライブラリ";
+                                                string ownPrg = (stOwn != null) ? stOwn[2] : "";
+                                                string ck = ownLbl + "|" + cd.DecodedName;
+                                                PerfLeakCollection col;
+                                                if (!colAgg.TryGetValue(ck, out col)) {
+                                                    col = new PerfLeakCollection();
+                                                    col.Key = ck;
+                                                    col.CollectionType = cd.DecodedName;
+                                                    col.OwnerLabel = ownLbl;
+                                                    col.OwnerOrigin = ownOrg;
+                                                    col.OwnerProgram = ownPrg;
+                                                    col.ElementCount = csz;
+                                                    col.RetainedBytes = 0;
+                                                    col.PathToRoot = ownLbl + " -> " + cd.DecodedName + " (要素数 " + csz + ")";
+                                                    colAgg[ck] = col;
+                                                } else if (csz > col.ElementCount) {
+                                                    col.ElementCount = csz;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        r.Skip(nbytes);
+                                    }
+                                } else if (sub == 0x22) {
+                                    r.Skip((long)idSize + 4L);
+                                    uint nelem = r.ReadU4();
+                                    r.Skip((long)idSize + (long)nelem * (long)idSize);
+                                } else if (sub == 0x23) {
+                                    r.Skip((long)idSize + 4L);
+                                    uint nelem = r.ReadU4();
+                                    byte et = r.ReadU1();
+                                    r.Skip((long)nelem * (long)HprofTypeSize(et, idSize));
+                                } else {
+                                    long remSeg = endPos - r.BytesRead;
+                                    if (remSeg > 0) r.Skip(remSeg);
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (EndOfStreamException) { }
+                }
+
+                res.Referrers.AddRange(refAgg.Values);
+                res.Referrers.Sort(delegate(PerfLeakReferrer a, PerfLeakReferrer b) { return b.RefCount.CompareTo(a.RefCount); });
+                if (res.Referrers.Count > 80) res.Referrers.RemoveRange(80, res.Referrers.Count - 80);
+
+                res.LargeCollections.AddRange(colAgg.Values);
+                res.LargeCollections.Sort(delegate(PerfLeakCollection a, PerfLeakCollection b) { return b.ElementCount.CompareTo(a.ElementCount); });
+                if (res.LargeCollections.Count > 80) res.LargeCollections.RemoveRange(80, res.LargeCollections.Count - 80);
+
+                foreach (KeyValuePair<ulong, int> kv in loaderClassCounts) {
+                    if (kv.Key == 0) continue;
+                    List<string> apps;
+                    string appStr = loaderAppSamples.TryGetValue(kv.Key, out apps) ? string.Join(", ", apps.ToArray()) : "";
+                    if (kv.Value >= 10 || !string.IsNullOrEmpty(appStr)) {
+                        PerfLeakClassLoader cl = new PerfLeakClassLoader();
+                        cl.LoaderId = kv.Key;
+                        cl.LoaderClass = "(ClassLoader #" + kv.Key.ToString("X", CultureInfo.InvariantCulture) + ")";
+                        cl.LoadedClasses = kv.Value;
+                        cl.RetainedBytes = 0;
+                        cl.SampleAppClasses = appStr;
+                        res.ClassLoaders.Add(cl);
+                    }
+                }
+            }
+
+            res.ClassLoaders.Sort(delegate(PerfLeakClassLoader a, PerfLeakClassLoader b) {
+                int c = b.RetainedBytes.CompareTo(a.RetainedBytes);
+                return c != 0 ? c : b.LoadedClasses.CompareTo(a.LoadedClasses);
+            });
+            if (res.ClassLoaders.Count > 25) res.ClassLoaders.RemoveRange(25, res.ClassLoaders.Count - 25);
+
+            res.Valid = true;
+        } catch (Exception ex) {
+            res.Warning = "ヒープダンプの解析に失敗しました: " + ex.Message;
+        }
+        return res;
+    }
+}
+'@
+
+function Initialize-LeakAnalyzer() {
+    if (-not ('PerfLeakAnalyzer' -as [type])) {
+        Add-Type -TypeDefinition $PerfLeakSource -ErrorAction Stop
+    }
+}
+
+function Get-LeakSnapshotRole([string]$fileName) {
+    $stem = $fileName
+    if ($stem -match '(?i)\.hprof\.gz$') { $stem = $stem.Substring(0, $stem.Length - 9) }
+    elseif ($stem -match '(?i)\.(hprof|txt)$') { $stem = [IO.Path]::GetFileNameWithoutExtension($stem) }
+    $hasB = ($stem -match '(?i)(?:^|[^a-z])before(?:$|[^a-z])')
+    $hasA = ($stem -match '(?i)(?:^|[^a-z])after(?:$|[^a-z])')
+    if (-not $hasB -and -not $hasA) {
+        $hasB = ($stem -match '(?i)(?:^|[^a-z])pre(?:$|[^a-z])') -or ($stem -match 'テスト前|試験前')
+        $hasA = ($stem -match '(?i)(?:^|[^a-z])post(?:$|[^a-z])') -or ($stem -match 'テスト後|試験後')
+    }
+    if ($hasB -and -not $hasA) { return 'before' }
+    if ($hasA -and -not $hasB) { return 'after' }
+    return 'unknown'
+}
+
+function Get-LeakFileTimestamp([string]$fileName, [IO.FileInfo]$fi, [long]$hprofTsMs = 0) {
+    if ($hprofTsMs -gt 0) {
+        try {
+            $utc = ([DateTime]'1970-01-01').AddMilliseconds([double]$hprofTsMs)
+            $disp = $(if ($UseRecordedTime) { $utc.AddSeconds([double]$script:RecOffset) } else { [TimeZoneInfo]::ConvertTimeFromUtc($utc, [TimeZoneInfo]::Local) })
+            return [pscustomobject]@{ SortTime = $utc; DisplayText = $disp.ToString('yyyy/MM/dd HH:mm:ss', $Inv); Source = 'HPROF ヘッダー'; Reliable = $true }
+        } catch { }
+    }
+    $m1 = [regex]::Match($fileName, '(?:^|[^0-9])(20[0-9]{2})([01][0-9])([0-3][0-9])[_\-T]?([0-2][0-9])([0-5][0-9])([0-5][0-9])(?:$|[^0-9])')
+    if ($m1.Success) {
+        try {
+            $dt = New-Object DateTime([int]$m1.Groups[1].Value, [int]$m1.Groups[2].Value, [int]$m1.Groups[3].Value, [int]$m1.Groups[4].Value, [int]$m1.Groups[5].Value, [int]$m1.Groups[6].Value)
+            return [pscustomobject]@{ SortTime = $dt; DisplayText = $dt.ToString('yyyy/MM/dd HH:mm:ss', $Inv); Source = 'ファイル名'; Reliable = $true }
+        } catch { }
+    }
+    $m2 = [regex]::Match($fileName, '(?:^|[^0-9])(20[0-9]{2})[-/]([01][0-9])[-/]([0-3][0-9])[_\-T\s]([0-2][0-9])[-:]([0-5][0-9])[-:]([0-5][0-9])(?:$|[^0-9])')
+    if ($m2.Success) {
+        try {
+            $dt = New-Object DateTime([int]$m2.Groups[1].Value, [int]$m2.Groups[2].Value, [int]$m2.Groups[3].Value, [int]$m2.Groups[4].Value, [int]$m2.Groups[5].Value, [int]$m2.Groups[6].Value)
+            return [pscustomobject]@{ SortTime = $dt; DisplayText = $dt.ToString('yyyy/MM/dd HH:mm:ss', $Inv); Source = 'ファイル名'; Reliable = $true }
+        } catch { }
+    }
+    $m3 = [regex]::Match($fileName, '(?:^|[^0-9])(1[5-9][0-9]{8})(?:$|[^0-9])')
+    if ($m3.Success) {
+        try {
+            $utc = ([DateTime]'1970-01-01').AddSeconds([double][long]$m3.Groups[1].Value)
+            $disp = $(if ($UseRecordedTime) { $utc.AddSeconds([double]$script:RecOffset) } else { [TimeZoneInfo]::ConvertTimeFromUtc($utc, [TimeZoneInfo]::Local) })
+            return [pscustomobject]@{ SortTime = $utc; DisplayText = $disp.ToString('yyyy/MM/dd HH:mm:ss', $Inv); Source = 'ファイル名 (epoch)'; Reliable = $true }
+        } catch { }
+    }
+    return [pscustomobject]@{ SortTime = $fi.LastWriteTimeUtc; DisplayText = $fi.LastWriteTime.ToString('yyyy/MM/dd HH:mm:ss', $Inv); Source = 'ファイル更新日時'; Reliable = $false }
+}
+
+function Select-LeakBeforeAfterPair($items, [string]$kindLabel) {
+    $valid = @($items | Where-Object { $_.Valid } | Sort-Object -Property @{ Expression = { $_.Time.SortTime } }, @{ Expression = { $_.Name } })
+    foreach ($it in $items) {
+        $it.SelectedRole = $(if ($it.Valid) { '参考（比較対象外）' } else { '読込不可' })
+        $it.RoleNote = $(if ($it.Valid) { '' } else { $it.Error })
+    }
+    $before = $null; $after = $null; $mode = ''; $warns = New-Object System.Collections.Generic.List[string]
+    if ($valid.Count -eq 0) {
+        return [pscustomobject]@{ Before = $null; After = $null; HasPair = $false; Mode = '有効ファイルなし'; Warnings = $warns }
+    }
+    $befs = @($valid | Where-Object { $_.ExplicitRole -eq 'before' })
+    $afts = @($valid | Where-Object { $_.ExplicitRole -eq 'after' })
+    $unks = @($valid | Where-Object { $_.ExplicitRole -eq 'unknown' })
+    if ($befs.Count -gt 0 -and $afts.Count -gt 0) {
+        $before = $befs[0]
+        $after = $afts[$afts.Count - 1]
+        $mode = 'ファイル名（before / after）'
+        $before.RoleNote = 'ファイル名の before 指定で採用'
+        $after.RoleNote = 'ファイル名の after 指定で採用'
+        if ($befs.Count -gt 1) { $warns.Add($kindLabel + ' の before ファイルが ' + $befs.Count + ' 件あるため、最古の ' + $before.Name + ' を比較基準にしました。') }
+        if ($afts.Count -gt 1) { $warns.Add($kindLabel + ' の after ファイルが ' + $afts.Count + ' 件あるため、最新の ' + $after.Name + ' を比較対象にしました。') }
+        if ($before.Time.Reliable -and $after.Time.Reliable -and $before.Time.SortTime -gt $after.Time.SortTime) {
+            $warns.Add($kindLabel + ' の before ファイル日時 (' + $before.Time.DisplayText + ') が after ファイル (' + $after.Time.DisplayText + ') より新しいため、ファイル名の before / after 指定に従って比較しています。取得順序やファイル名をご確認ください。')
+        }
+    } elseif ($befs.Count -eq 0 -and $afts.Count -eq 0 -and $unks.Count -ge 2) {
+        $before = $unks[0]
+        $after = $unks[$unks.Count - 1]
+        $mode = '日時順で自動判定（before / after 表記なし）'
+        $before.RoleNote = '日時順（最古）でテスト前として自動判定'
+        $after.RoleNote = '日時順（最新）でテスト後として自動判定'
+    } elseif ($befs.Count -gt 0 -and $afts.Count -eq 0 -and $unks.Count -gt 0) {
+        $before = $befs[0]
+        $after = $unks[$unks.Count - 1]
+        $mode = 'before 指定 ＋ 日時順で自動補完'
+        $before.RoleNote = 'ファイル名の before 指定で採用'
+        $after.RoleNote = '日時順でテスト後として自動補完'
+    } elseif ($afts.Count -gt 0 -and $befs.Count -eq 0 -and $unks.Count -gt 0) {
+        $before = $unks[0]
+        $after = $afts[$afts.Count - 1]
+        $mode = 'after 指定 ＋ 日時順で自動補完'
+        $before.RoleNote = '日時順でテスト前として自動補完'
+        $after.RoleNote = 'ファイル名の after 指定で採用'
+    } elseif ($afts.Count -gt 0) {
+        $after = $afts[$afts.Count - 1]
+        $mode = 'テスト後のみ検出（単一時点分析）'
+        $after.RoleNote = 'テスト後のみ検出（テスト前ファイルなし）'
+        $warns.Add($kindLabel + ' はテスト後 (after) のみ検出されたため、単一時点の分析を行います。')
+    } elseif ($befs.Count -gt 0) {
+        $before = $befs[0]
+        $mode = 'テスト前のみ検出（単一時点分析）'
+        $before.RoleNote = 'テスト前のみ検出（テスト後ファイルなし）'
+        $warns.Add($kindLabel + ' はテスト前 (before) のみ検出されたため、単一時点の分析を行います。')
+    } else {
+        $after = $unks[0]
+        $mode = '単一ファイル検出（単一時点分析）'
+        $after.RoleNote = '1 ファイルのみ検出（前後比較なし）'
+        $warns.Add($kindLabel + ' は 1 ファイルのみ検出されたため、単一時点の分析を行います。')
+    }
+    if ($null -ne $before) { $before.SelectedRole = 'テスト前 (Before)' }
+    if ($null -ne $after) { $after.SelectedRole = 'テスト後 (After)' }
+    return [pscustomobject]@{ Before = $before; After = $after; HasPair = ($null -ne $before -and $null -ne $after); Mode = $mode; Warnings = $warns }
+}
+
+function Test-LeakFileNameCandidate([string]$name) {
+    $nl = $name.ToLowerInvariant()
+    if ($nl.EndsWith('.hprof') -or $nl.EndsWith('.hprof.gz')) { return 'hprof' }
+    if ($nl.EndsWith('.txt') -and $nl -ne 'jvm_info.txt') { return 'txt' }
+    return ''
+}
+
+function Find-LeakAnalysisFiles([string]$dir) {
+    Initialize-LeakAnalyzer
+    $histos = New-Object System.Collections.Generic.List[object]
+    $hprofs = New-Object System.Collections.Generic.List[object]
+    $searchDirs = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $dir -PathType Container) { $searchDirs.Add($dir) }
+    $leakSub = Join-Path $dir 'leak'
+    if (Test-Path -LiteralPath $leakSub -PathType Container) { $searchDirs.Add($leakSub) }
+
+    foreach ($sd in $searchDirs) {
+        $isSub = ($sd -ne $dir)
+        foreach ($fi in @(Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            $cand = Test-LeakFileNameCandidate $fi.Name
+            if ($cand -eq '') { continue }
+            $dispName = $(if ($isSub) { 'leak/' + $fi.Name } else { $fi.Name })
+            if ($cand -eq 'txt') {
+                if (-not [PerfLeakAnalyzer]::IsHistogramFile($fi.FullName)) { continue }
+                $role = Get-LeakSnapshotRole $fi.Name
+                $tm = Get-LeakFileTimestamp $fi.Name $fi 0
+                $histos.Add([pscustomobject]@{
+                    Kind = 'ヒストグラム'; Path = $fi.FullName; Name = $dispName; SizeBytes = $fi.Length
+                    ExplicitRole = $role; Time = $tm; Valid = $true; Error = ''; SelectedRole = ''; RoleNote = ''
+                })
+            } elseif ($cand -eq 'hprof') {
+                $hdr = [PerfLeakAnalyzer]::ReadHprofHeader($fi.FullName)
+                $role = Get-LeakSnapshotRole $fi.Name
+                $tsMs = $(if ($hdr.Valid) { [long]$hdr.TimestampMs } else { 0L })
+                $tm = Get-LeakFileTimestamp $fi.Name $fi $tsMs
+                $hprofs.Add([pscustomobject]@{
+                    Kind = 'ヒープダンプ'; Path = $fi.FullName; Name = $dispName; SizeBytes = $fi.Length
+                    ExplicitRole = $role; Time = $tm; Valid = [bool]$hdr.Valid; Error = [string]$hdr.Error
+                    IsGzip = [bool]$hdr.IsGzip; IdSize = [int]$hdr.IdSize; SelectedRole = ''; RoleNote = ''
+                })
+            }
+        }
+        # perf/ 直下で 1 件以上見つかった場合は、perf/leak/ を二重参照しない
+        if (-not $isSub -and ($histos.Count -gt 0 -or $hprofs.Count -gt 0)) { break }
+    }
+
+    $histoPair = Select-LeakBeforeAfterPair $histos 'クラス別ヒストグラム'
+    $hprofPair = Select-LeakBeforeAfterPair $hprofs 'ヒープダンプ'
+    $warns = New-Object System.Collections.Generic.List[string]
+    foreach ($w in $histoPair.Warnings) { $warns.Add($w) }
+    foreach ($w in $hprofPair.Warnings) { $warns.Add($w) }
+    foreach ($it in @($hprofs | Where-Object { -not $_.Valid })) {
+        $warns.Add('ヒープダンプ ' + $it.Name + ' を読み込めませんでした: ' + $it.Error)
+    }
+    $usedNames = New-Object System.Collections.Generic.List[string]
+    foreach ($it in @($histoPair.Before, $histoPair.After, $hprofPair.Before, $hprofPair.After)) {
+        if ($null -ne $it -and -not $usedNames.Contains($it.Name)) { $usedNames.Add($it.Name) }
+    }
+    $hasAny = ($histos.Count -gt 0 -or $hprofs.Count -gt 0)
+    return [pscustomobject]@{
+        HasAny = $hasAny
+        Histos = $histos
+        Hprofs = $hprofs
+        HistoPair = $histoPair
+        HprofPair = $hprofPair
+        Warnings = $warns
+        UsedFileNames = $usedNames.ToArray()
+    }
+}
+
+function Test-LeakCheckHint([string]$className, [string]$origin) {
+    if ($className -match 'ThreadLocalMap\$Entry|ThreadLocal') {
+        return 'ThreadLocal の remove() 漏れを疑います（スレッドプールで再利用されるスレッドに値が残り続ける典型パターン）。'
+    }
+    if ($className -match 'InMemorySessionManager|SessionImpl|HttpSession|StandardSession') {
+        return 'HTTP セッションの肥大化・invalidate 漏れ・セッションタイムアウト過大・大きなオブジェクトの格納を確認してください。'
+    }
+    if ($className -match 'PreparedStatement|StatementImpl|ResultSetImpl|JDBC.*Connection|EntityManager|SessionFactory|StatefulPersistenceContext') {
+        return 'JDBC / JPA / Hibernate リソース（Statement・ResultSet・EntityManager 等）の close() / clear() 漏れを確認してください。'
+    }
+    if ($className -match 'DirectByteBuffer|Cleaner') {
+        return 'DirectByteBuffer（オフヒープ）の解放漏れ・参照残留を確認してください。'
+    }
+    if ($className -match 'ClassLoader') {
+        return 'ClassLoader の解放漏れ（再デプロイ残留・動的クラス生成・スレッド/ThreadLocal からの ClassLoader 参照）を確認してください。'
+    }
+    if ($className -match 'HashMap|ConcurrentHashMap|LinkedHashMap|ArrayList|LinkedList|TreeMap|Vector|Hashtable|CopyOnWriteArrayList|ArrayDeque|WeakHashMap') {
+        return 'コレクションへのオブジェクト蓄積。上限（サイズ制限・LRU・TTL）のないキャッシュや static コレクションへの追加し続けを確認してください。'
+    }
+    if ($className -in @('byte[]', 'char[]', 'java.lang.String', 'java.lang.Object[]')) {
+        return '文字列・バイナリ・汎用配列の増加。これら自体は「中身」のため、参照元（保持クラス・フィールド）やアプリクラスの増加と突き合わせてください。'
+    }
+    if ($origin -eq 'アプリ / 業務候補') {
+        return 'アプリ固有クラス。該当ソースファイルで static コレクション・キャッシュ・セッション・ThreadLocal・リスナー登録解除漏れを優先確認してください。'
+    }
+    return 'ミドルウェア / ライブラリ内部クラス。アプリ側からの保持（キャッシュ・セッション・未クローズ資源）がないか参照元を確認してください。'
+}
+
+function Test-MiddlewareLeakIndicator([string]$className) {
+    return ($className -match 'ThreadLocal|SessionImpl|HttpSession|InMemorySessionManager|Statement|ResultSet|EntityManager|PersistenceContext|DirectByteBuffer|ClassLoader|Cache|Pool')
+}
+
+function Format-LeakBytes([long]$bytes) {
+    $ab = [Math]::Abs($bytes)
+    if ($ab -ge 1048576) { return (([double]$bytes / 1048576.0).ToString('#,0.00', $Inv) + ' MB') }
+    if ($ab -ge 1024) { return (([double]$bytes / 1024.0).ToString('#,0.0', $Inv) + ' KB') }
+    return ($bytes.ToString('#,0', $Inv) + ' B')
+}
+
+function Format-LeakGrowthPct($beforeVal, $afterVal) {
+    if ($null -eq $beforeVal -or $null -eq $afterVal) { return '－' }
+    $b = [double]$beforeVal; $a = [double]$afterVal
+    if ($b -le 0) {
+        if ($a -gt 0) { return '新規' }
+        return '0%'
+    }
+    $r = ($a - $b) / $b
+    $sign = $(if ($r -ge 0) { '+' } else { '' })
+    return ($sign + ($r * 100.0).ToString('0.0', $Inv) + '%')
+}
+
+function Invoke-LeakAnalysis([string]$dir, $who) {
+    $found = Find-LeakAnalysisFiles $dir
+    if (-not $found.HasAny) { return $null }
+
+    $mb = 1048576.0
+    $warns = New-Object System.Collections.Generic.List[string]
+    foreach ($w in $found.Warnings) { $warns.Add($w) }
+
+    # ---- 1. Parse Histograms (.txt) ----
+    $hb = $null; $ha = $null
+    if ($null -ne $found.HistoPair.Before) {
+        Write-Info ('メモリリーク調査: ヒストグラム (テスト前) を読み込み中: ' + $found.HistoPair.Before.Name)
+        $hb = [PerfLeakAnalyzer]::ParseHistogram($found.HistoPair.Before.Path)
+        if ($hb.Warning -ne '') { $warns.Add($found.HistoPair.Before.Name + ': ' + $hb.Warning) }
+    }
+    if ($null -ne $found.HistoPair.After) {
+        Write-Info ('メモリリーク調査: ヒストグラム (テスト後) を読み込み中: ' + $found.HistoPair.After.Name)
+        $ha = [PerfLeakAnalyzer]::ParseHistogram($found.HistoPair.After.Path)
+        if ($ha.Warning -ne '') { $warns.Add($found.HistoPair.After.Name + ': ' + $ha.Warning) }
+    }
+    $hasHistoBefore = ($null -ne $hb -and $hb.Valid)
+    $hasHistoAfter = ($null -ne $ha -and $ha.Valid)
+    $hasHistoPair = ($hasHistoBefore -and $hasHistoAfter)
+    $hasHistoAny = ($hasHistoBefore -or $hasHistoAfter)
+
+    # Build preliminary priority class list from histogram diff for HPROF referrer targeting
+    $prioSet = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
+    $histoDiffAll = New-Object System.Collections.Generic.List[object]
+    if ($hasHistoAny) {
+        $allCls = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
+        if ($hasHistoBefore) { foreach ($k in $hb.ByClass.Keys) { [void]$allCls.Add($k) } }
+        if ($hasHistoAfter) { foreach ($k in $ha.ByClass.Keys) { [void]$allCls.Add($k) } }
+        foreach ($cn in $allCls) {
+            $eb = $(if ($hasHistoBefore -and $hb.ByClass.ContainsKey($cn)) { $hb.ByClass[$cn] } else { $null })
+            $ea = $(if ($hasHistoAfter -and $ha.ByClass.ContainsKey($cn)) { $ha.ByClass[$cn] } else { $null })
+            $refE = $(if ($null -ne $ea) { $ea } else { $eb })
+            $bi = $(if ($hasHistoBefore) { if ($null -ne $eb) { [long]$eb.Instances } else { 0L } } else { $null })
+            $ai = $(if ($hasHistoAfter) { if ($null -ne $ea) { [long]$ea.Instances } else { 0L } } else { $null })
+            $bb = $(if ($hasHistoBefore) { if ($null -ne $eb) { [long]$eb.Bytes } else { 0L } } else { $null })
+            $ab = $(if ($hasHistoAfter) { if ($null -ne $ea) { [long]$ea.Bytes } else { 0L } } else { $null })
+            $di = $(if ($hasHistoPair) { [long]$ai - [long]$bi } else { $null })
+            $db = $(if ($hasHistoPair) { [long]$ab - [long]$bb } else { $null })
+            $dupB = $(if ($null -ne $eb) { [int]$eb.DuplicateCount } else { 0 })
+            $dupA = $(if ($null -ne $ea) { [int]$ea.DuplicateCount } else { 0 })
+            $histoDiffAll.Add([pscustomobject]@{
+                ClassName = $cn; Origin = $refE.Origin; Module = $refE.Module
+                ProgramName = $refE.ProgramName; PackageName = $refE.PackageName
+                BeforeInst = $bi; AfterInst = $ai; DeltaInst = $di
+                BeforeBytes = $bb; AfterBytes = $ab; DeltaBytes = $db
+                DupBefore = $dupB; DupAfter = $dupA
+                SortBytes = $(if ($hasHistoPair) { [long]$db } elseif ($hasHistoAfter) { [long]$ab } else { [long]$bb })
+                SortInst = $(if ($hasHistoPair) { [long]$di } elseif ($hasHistoAfter) { [long]$ai } else { [long]$bi })
+            })
+        }
+        $topPrio = @($histoDiffAll | Sort-Object -Property @{ Expression = { $_.SortBytes }; Descending = $true }, @{ Expression = { $_.SortInst }; Descending = $true } | Select-Object -First 25)
+        foreach ($x in $topPrio) { [void]$prioSet.Add($x.ClassName) }
+        $topAppPrio = @($histoDiffAll | Where-Object { $_.Origin -eq 'アプリ / 業務候補' } | Sort-Object -Property @{ Expression = { $_.SortBytes }; Descending = $true }, @{ Expression = { $_.SortInst }; Descending = $true } | Select-Object -First 25)
+        foreach ($x in $topAppPrio) { [void]$prioSet.Add($x.ClassName) }
+    }
+    $prioArr = New-Object 'string[]' $prioSet.Count
+    $prioSet.CopyTo($prioArr)
+
+    # ---- 2. Analyze Heap Dumps (.hprof / .hprof.gz) ----
+    $db = $null; $da = $null
+    if ($null -ne $found.HprofPair.Before) {
+        Write-Info ('メモリリーク調査: ヒープダンプ (テスト前) を解析中: ' + $found.HprofPair.Before.Name + ' (' + (Format-LeakBytes $found.HprofPair.Before.SizeBytes) + ')')
+        $db = [PerfLeakAnalyzer]::AnalyzeHprof($found.HprofPair.Before.Path, $prioArr, 2500000)
+        if ($db.Warning -ne '') { $warns.Add($found.HprofPair.Before.Name + ': ' + $db.Warning) }
+    }
+    if ($null -ne $found.HprofPair.After) {
+        Write-Info ('メモリリーク調査: ヒープダンプ (テスト後) を解析中: ' + $found.HprofPair.After.Name + ' (' + (Format-LeakBytes $found.HprofPair.After.SizeBytes) + ')')
+        $da = [PerfLeakAnalyzer]::AnalyzeHprof($found.HprofPair.After.Path, $prioArr, 2500000)
+        if ($da.Warning -ne '') { $warns.Add($found.HprofPair.After.Name + ': ' + $da.Warning) }
+    }
+    $hasHprofBefore = ($null -ne $db -and $db.Valid)
+    $hasHprofAfter = ($null -ne $da -and $da.Valid)
+    $hasHprofPair = ($hasHprofBefore -and $hasHprofAfter)
+    $hasHprofAny = ($hasHprofBefore -or $hasHprofAfter)
+
+    # If no .txt histogram existed, synthesize class diff table from HPROF class stats!
+    $classSrcLabel = 'クラス別ヒストグラム (GC.class_histogram)'
+    if (-not $hasHistoAny -and $hasHprofAny) {
+        $classSrcLabel = 'ヒープダンプ (GC.heap_dump のクラス別集計)'
+        $allCls = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
+        if ($hasHprofBefore) { foreach ($k in $db.ByClass.Keys) { [void]$allCls.Add($k) } }
+        if ($hasHprofAfter) { foreach ($k in $da.ByClass.Keys) { [void]$allCls.Add($k) } }
+        foreach ($cn in $allCls) {
+            $eb = $(if ($hasHprofBefore -and $db.ByClass.ContainsKey($cn)) { $db.ByClass[$cn] } else { $null })
+            $ea = $(if ($hasHprofAfter -and $da.ByClass.ContainsKey($cn)) { $da.ByClass[$cn] } else { $null })
+            $refE = $(if ($null -ne $ea) { $ea } else { $eb })
+            $bi = $(if ($hasHprofBefore) { if ($null -ne $eb) { [long]$eb.Instances } else { 0L } } else { $null })
+            $ai = $(if ($hasHprofAfter) { if ($null -ne $ea) { [long]$ea.Instances } else { 0L } } else { $null })
+            $bb = $(if ($hasHprofBefore) { if ($null -ne $eb) { [long]$eb.ShallowBytes } else { 0L } } else { $null })
+            $ab = $(if ($hasHprofAfter) { if ($null -ne $ea) { [long]$ea.ShallowBytes } else { 0L } } else { $null })
+            $di = $(if ($hasHprofPair) { [long]$ai - [long]$bi } else { $null })
+            $dbBytes = $(if ($hasHprofPair) { [long]$ab - [long]$bb } else { $null })
+            $histoDiffAll.Add([pscustomobject]@{
+                ClassName = $cn; Origin = $refE.Origin; Module = ''
+                ProgramName = $refE.ProgramName; PackageName = $refE.PackageName
+                BeforeInst = $bi; AfterInst = $ai; DeltaInst = $di
+                BeforeBytes = $bb; AfterBytes = $ab; DeltaBytes = $dbBytes
+                DupBefore = $(if ($null -ne $eb) { [int]$eb.DuplicateLoaders } else { 0 })
+                DupAfter = $(if ($null -ne $ea) { [int]$ea.DuplicateLoaders } else { 0 })
+                SortBytes = $(if ($hasHprofPair) { [long]$dbBytes } elseif ($hasHprofAfter) { [long]$ab } else { [long]$bb })
+                SortInst = $(if ($hasHprofPair) { [long]$di } elseif ($hasHprofAfter) { [long]$ai } else { [long]$bi })
+            })
+        }
+    }
+    $hasClassPair = $(if ($hasHistoAny) { $hasHistoPair } else { $hasHprofPair })
+
+    # Map HPROF per-class retained sizes & best referrer path for cross-referencing
+    $retBeforeByCls = @{}; $retAfterByCls = @{}
+    if ($hasHprofBefore) { foreach ($k in $db.ByClass.Keys) { $retBeforeByCls[$k] = [long]$db.ByClass[$k].RetainedBytes } }
+    if ($hasHprofAfter) { foreach ($k in $da.ByClass.Keys) { $retAfterByCls[$k] = [long]$da.ByClass[$k].RetainedBytes } }
+    $primaryHprof = $(if ($hasHprofAfter) { $da } elseif ($hasHprofBefore) { $db } else { $null })
+    $bestRefByCls = @{}
+    if ($null -ne $primaryHprof) {
+        foreach ($rf in $primaryHprof.Referrers) {
+            if (-not $bestRefByCls.ContainsKey($rf.TargetClass)) { $bestRefByCls[$rf.TargetClass] = $rf }
+        }
+    }
+
+    # Totals
+    $histoTotalBefore = $(if ($hasHistoBefore) { [long]$hb.TotalBytes } else { $null })
+    $histoTotalAfter = $(if ($hasHistoAfter) { [long]$ha.TotalBytes } else { $null })
+    $histoTotalDelta = $(if ($hasHistoPair) { $histoTotalAfter - $histoTotalBefore } else { $null })
+    $hprofTotalBefore = $(if ($hasHprofBefore) { [long]$db.TotalShallowBytes } else { $null })
+    $hprofTotalAfter = $(if ($hasHprofAfter) { [long]$da.TotalShallowBytes } else { $null })
+    $hprofTotalDelta = $(if ($hasHprofPair) { $hprofTotalAfter - $hprofTotalBefore } else { $null })
+    $totalGrowthBytes = 0L
+    if ($null -ne $histoTotalDelta -and $histoTotalDelta -gt $totalGrowthBytes) { $totalGrowthBytes = $histoTotalDelta }
+    if ($null -ne $hprofTotalDelta -and $hprofTotalDelta -gt $totalGrowthBytes) { $totalGrowthBytes = $hprofTotalDelta }
+    $totalGrowthMB = [double]$totalGrowthBytes / $mb
+
+    # ---- 3. Static Retainers & Dominators Diff (HPROF) ----
+    $staticDiff = New-Object System.Collections.Generic.List[object]
+    if ($hasHprofAny) {
+        $sbMap = @{}; $saMap = @{}
+        if ($hasHprofBefore) { foreach ($sr in $db.StaticRetainers) { $sbMap[$sr.Key] = $sr } }
+        if ($hasHprofAfter) { foreach ($sr in $da.StaticRetainers) { $saMap[$sr.Key] = $sr } }
+        $sKeys = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
+        foreach ($k in $sbMap.Keys) { [void]$sKeys.Add($k) }
+        foreach ($k in $saMap.Keys) { [void]$sKeys.Add($k) }
+        foreach ($sk in $sKeys) {
+            $b = $sbMap[$sk]; $a = $saMap[$sk]
+            $ref = $(if ($null -ne $a) { $a } else { $b })
+            $rb = $(if ($hasHprofBefore) { if ($null -ne $b) { [long]$b.RetainedBytes } else { 0L } } else { $null })
+            $ra = $(if ($hasHprofAfter) { if ($null -ne $a) { [long]$a.RetainedBytes } else { 0L } } else { $null })
+            $rd = $(if ($hasHprofPair) { [long]$ra - [long]$rb } else { $null })
+            $cb = $(if ($null -ne $b) { [int]$b.CollectionSize } else { 0 })
+            $ca = $(if ($null -ne $a) { [int]$a.CollectionSize } else { 0 })
+            $staticDiff.Add([pscustomobject]@{
+                Key = $sk; Kind = $ref.Kind; Origin = $ref.Origin; DisplayName = $ref.DisplayName
+                TargetClass = $ref.TargetClass; ProgramName = $ref.ProgramName
+                RetBefore = $rb; RetAfter = $ra; RetDelta = $rd
+                ColBefore = $cb; ColAfter = $ca; PathToRoot = $ref.PathToRoot
+                SortKey = $(if ($hasHprofPair) { [long]$rd } elseif ($hasHprofAfter) { [long]$ra } else { [long]$rb })
+            })
+        }
+    }
+
+    # ---- 4. Large Collections Diff (HPROF) ----
+    $colDiff = New-Object System.Collections.Generic.List[object]
+    if ($hasHprofAny) {
+        $cbMap = @{}; $caMap = @{}
+        if ($hasHprofBefore) { foreach ($co in $db.LargeCollections) { $cbMap[$co.Key] = $co } }
+        if ($hasHprofAfter) { foreach ($co in $da.LargeCollections) { $caMap[$co.Key] = $co } }
+        $cKeys = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
+        foreach ($k in $cbMap.Keys) { [void]$cKeys.Add($k) }
+        foreach ($k in $caMap.Keys) { [void]$cKeys.Add($k) }
+        foreach ($ck in $cKeys) {
+            $b = $cbMap[$ck]; $a = $caMap[$ck]
+            $ref = $(if ($null -ne $a) { $a } else { $b })
+            $eb = $(if ($hasHprofBefore) { if ($null -ne $b) { [int]$b.ElementCount } else { 0 } } else { $null })
+            $ea = $(if ($hasHprofAfter) { if ($null -ne $a) { [int]$a.ElementCount } else { 0 } } else { $null })
+            $ed = $(if ($hasHprofPair) { [int]$ea - [int]$eb } else { $null })
+            $rb = $(if ($hasHprofBefore) { if ($null -ne $b) { [long]$b.RetainedBytes } else { 0L } } else { $null })
+            $ra = $(if ($hasHprofAfter) { if ($null -ne $a) { [long]$a.RetainedBytes } else { 0L } } else { $null })
+            $rd = $(if ($hasHprofPair) { [long]$ra - [long]$rb } else { $null })
+            $colDiff.Add([pscustomobject]@{
+                Key = $ck; CollectionType = $ref.CollectionType; OwnerLabel = $ref.OwnerLabel
+                OwnerOrigin = $ref.OwnerOrigin; OwnerProgram = $ref.OwnerProgram
+                ElemBefore = $eb; ElemAfter = $ea; ElemDelta = $ed
+                RetBefore = $rb; RetAfter = $ra; RetDelta = $rd
+                PathToRoot = $ref.PathToRoot
+                SortKey = $(if ($hasHprofPair) { if ($rd -gt 0) { [long]$rd } else { [long]$ed * 1024L } } elseif ($hasHprofAfter) { if ($ra -gt 0) { [long]$ra } else { [long]$ea * 1024L } } else { if ($rb -gt 0) { [long]$rb } else { [long]$eb * 1024L } })
+            })
+        }
+    }
+
+    # ---- 5. Duplicate Loaded Classes & ClassLoader Anomalies ----
+    $dupRows = New-Object System.Collections.Generic.List[object]
+    $dupSeen = @{}
+    foreach ($x in $histoDiffAll) {
+        if ($x.DupAfter -gt 1 -or $x.DupBefore -gt 1) {
+            $dupSeen[$x.ClassName] = 1
+            $dGrow = $(if ($hasClassPair) { $x.DupAfter - $x.DupBefore } else { 0 })
+            $dupRows.Add([pscustomobject]@{
+                Kind = '重複ロードクラス'; Name = $x.ClassName; Origin = $x.Origin
+                Before = $x.DupBefore; After = $x.DupAfter; Delta = $dGrow
+                Note = '同名クラスが複数の ClassLoader にロードされています。再デプロイ時の旧 ClassLoader 残留や動的クラス生成を確認してください。'
+            })
+        }
+    }
+    if ($hasHprofAny) {
+        $dMapB = $(if ($hasHprofBefore) { $db.DuplicateLoadedClasses } else { @{} })
+        $dMapA = $(if ($hasHprofAfter) { $da.DuplicateLoadedClasses } else { @{} })
+        $dAll = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
+        foreach ($k in $dMapB.Keys) { [void]$dAll.Add($k) }
+        foreach ($k in $dMapA.Keys) { [void]$dAll.Add($k) }
+        foreach ($dk in $dAll) {
+            if ($dupSeen.ContainsKey($dk)) { continue }
+            $vb = $(if ($dMapB.ContainsKey($dk)) { [int]$dMapB[$dk] } else { 0 })
+            $va = $(if ($dMapA.ContainsKey($dk)) { [int]$dMapA[$dk] } else { 0 })
+            if ($va -gt 1 -or $vb -gt 1) {
+                $org = [PerfLeakAnalyzer]::ClassifyOrigin($dk, '')
+                $dupRows.Add([pscustomobject]@{
+                    Kind = '重複ロードクラス (HPROF)'; Name = $dk; Origin = $org
+                    Before = $vb; After = $va; Delta = $(if ($hasHprofPair) { $va - $vb } else { 0 })
+                    Note = 'ヒープダンプ内で同名クラス定義が複数存在します。ClassLoader リークの可能性があります。'
+                })
+            }
+        }
+    }
+
+    # ---- 6. Suspect Scoring & Unified Suspect Table (Program / Class File Identification) ----
+    function Score-LeakClass($c) {
+        $shDeltaMB = $(if ($null -ne $c.DeltaBytes) { [double]$c.DeltaBytes / $mb } else { 0.0 })
+        $instDelta = $(if ($null -ne $c.DeltaInst) { [long]$c.DeltaInst } else { 0L })
+        $retB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
+        $retA = $(if ($retAfterByCls.ContainsKey($c.ClassName)) { [long]$retAfterByCls[$c.ClassName] } else { 0L })
+        $retDeltaMB = $(if ($hasHprofPair) { ([double]($retA - $retB)) / $mb } else { 0.0 })
+        $effMB = [Math]::Max($shDeltaMB, $retDeltaMB)
+        $isApp = ($c.Origin -eq 'アプリ / 業務候補')
+        $isMwInd = ($c.Origin -eq 'ミドルウェア / ライブラリ' -and (Test-MiddlewareLeakIndicator $c.ClassName))
+        $isJdkInd = ($c.ClassName -match 'ThreadLocalMap\$Entry|DirectByteBuffer')
+        $isNew = ($null -ne $c.BeforeInst -and [long]$c.BeforeInst -eq 0 -and $null -ne $c.AfterInst -and [long]$c.AfterInst -gt 0)
+        $ratio = $(if ($null -ne $c.BeforeBytes -and [long]$c.BeforeBytes -gt 0 -and $null -ne $c.AfterBytes) { [double]$c.AfterBytes / [double]$c.BeforeBytes } elseif ($isNew) { 999.0 } else { 1.0 })
+        $instRatio = $(if ($null -ne $c.BeforeInst -and [long]$c.BeforeInst -gt 0 -and $null -ne $c.AfterInst) { [double]$c.AfterInst / [double]$c.BeforeInst } elseif ($isNew) { 999.0 } else { 1.0 })
+        $maxRatio = [Math]::Max($ratio, $instRatio)
+
+        if (-not $hasClassPair) {
+            # Single-snapshot heuristic: highlight large app classes / large retained objects
+            $singleMB = [Math]::Max(([double]$c.SortBytes / $mb), ([double]$(if ($hasHprofAfter) { $retA } else { $retB }) / $mb))
+            if ($isApp -and $singleMB -ge 10.0) { return 2 }
+            if ($isApp -and $singleMB -ge 1.0) { return 1 }
+            return 0
+        }
+        if ($effMB -le 0.01 -and $instDelta -le 0) { return 0 }
+        if ($isApp) {
+            if ($effMB -ge 10.0) { return 3 }
+            if ($retDeltaMB -ge 5.0 -and $totalGrowthMB -ge 5.0 -and ($retDeltaMB / $totalGrowthMB) -ge 0.25) { return 3 }
+            if ($effMB -ge 1.0 -and ($instDelta -ge 500 -or $retDeltaMB -ge 5.0) -and ($isNew -or $maxRatio -ge 2.0)) { return 3 }
+            if ($instDelta -ge 5000 -and ($isNew -or $maxRatio -ge 2.0)) { return 3 }
+            if ($c.DupAfter -gt $c.DupBefore -and $c.DupAfter -gt 1) { return 3 }
+            if ($effMB -ge 1.0 -and ($isNew -or $maxRatio -ge 1.5)) { return 2 }
+            if ($effMB -ge 0.25 -and $instDelta -ge 100 -and ($isNew -or $maxRatio -ge 1.5)) { return 2 }
+            if ($instDelta -ge 1000 -and ($isNew -or $maxRatio -ge 1.5)) { return 2 }
+            if ($effMB -ge 0.05 -or $instDelta -ge 50) { return 1 }
+            return 0
+        }
+        if ($isMwInd -or $isJdkInd) {
+            if ($effMB -ge 20.0 -and ($isNew -or $maxRatio -ge 1.5)) { return 3 }
+            if ($effMB -ge 2.0 -and $instDelta -ge 100 -and ($isNew -or $maxRatio -ge 1.5)) { return 2 }
+            if ($instDelta -ge 500 -and ($isNew -or $maxRatio -ge 1.5)) { return 2 }
+            if ($effMB -ge 0.25 -and $instDelta -ge 50) { return 1 }
+            return 0
+        }
+        return 0
+    }
+
+    $suspectMap = @{}
+    function Add-LeakSuspect([string]$key, [int]$lv, [string]$kind, [string]$name, [string]$prog, $shDeltaMB, $retDeltaMB, $instDelta, [string]$detail) {
+        if ($lv -le 0) { return }
+        $score = ([double]$lv * 1000000.0) + ([Math]::Max($(if ($null -ne $retDeltaMB) { [double]$retDeltaMB } else { 0.0 }), $(if ($null -ne $shDeltaMB) { [double]$shDeltaMB } else { 0.0 })) * 100.0) + $(if ($null -ne $instDelta -and $instDelta -gt 0) { [Math]::Min(50000.0, [double]$instDelta / 100.0) } else { 0.0 })
+        if ($suspectMap.ContainsKey($key)) {
+            $ex = $suspectMap[$key]
+            if ($lv -gt $ex.Lv) { $ex.Lv = $lv }
+            if ($null -ne $retDeltaMB -and ($null -eq $ex.RetDeltaMB -or [double]$retDeltaMB -gt [double]$ex.RetDeltaMB)) { $ex.RetDeltaMB = $retDeltaMB }
+            if ($null -ne $shDeltaMB -and ($null -eq $ex.ShDeltaMB -or [double]$shDeltaMB -gt [double]$ex.ShDeltaMB)) { $ex.ShDeltaMB = $shDeltaMB }
+            if ($null -ne $instDelta -and ($null -eq $ex.InstDelta -or [long]$instDelta -gt [long]$ex.InstDelta)) { $ex.InstDelta = $instDelta }
+            if ($score -gt $ex.Score) { $ex.Score = $score; $ex.Detail = $detail; $ex.Kind = $kind }
+            return
+        }
+        $suspectMap[$key] = [pscustomobject]@{
+            Key = $key; Lv = $lv; Kind = $kind; Name = $name; Program = $prog
+            ShDeltaMB = $shDeltaMB; RetDeltaMB = $retDeltaMB; InstDelta = $instDelta
+            Detail = $detail; Score = $score
+        }
+    }
+
+    # (a) Suspects from Static Field Retainers (HPROF)
+    foreach ($sr in $staticDiff) {
+        $retMB = $(if ($hasHprofPair) { [double]$sr.RetDelta / $mb } elseif ($hasHprofAfter) { [double]$sr.RetAfter / $mb } else { [double]$sr.RetBefore / $mb })
+        if ($hasHprofPair -and $retMB -lt 0.25) { continue }
+        if (-not $hasHprofPair -and $retMB -lt 2.0) { continue }
+        $lv = 0
+        $isAppOrMw = ($sr.Origin -ne 'JDK / 配列')
+        if ($hasHprofPair) {
+            if ($isAppOrMw -and ($retMB -ge 10.0 -or ($totalGrowthMB -ge 5.0 -and ($retMB / $totalGrowthMB) -ge 0.25 -and $retMB -ge 2.0))) { $lv = 3 }
+            elseif ($isAppOrMw -and $retMB -ge 1.0) { $lv = 2 }
+            elseif ($retMB -ge 10.0) { $lv = 2 }
+            elseif ($isAppOrMw -and $retMB -ge 0.25) { $lv = 1 }
+        } else {
+            if ($isAppOrMw -and $retMB -ge 20.0) { $lv = 2 }
+            elseif ($isAppOrMw -and $retMB -ge 2.0) { $lv = 1 }
+        }
+        if ($lv -gt 0) {
+            $colTx = $(if ($sr.ColAfter -gt 0) { '（コレクション要素数: ' + $(if ($hasHprofPair) { (N0 $sr.ColBefore) + ' → ' + (N0 $sr.ColAfter) } else { N0 $sr.ColAfter }) + ' 件）' } else { '' })
+            $det = '【保持元】' + $sr.PathToRoot + $colTx + "`n【確認】static フィールドに参照が蓄積しています。キャッシュの上限・TTL 設定や不要エントリの削除漏れを確認してください。"
+            $cDelta = $(if ($hasHprofPair -and $sr.ColAfter -gt $sr.ColBefore) { [long]($sr.ColAfter - $sr.ColBefore) } else { $null })
+            Add-LeakSuspect ('static|' + $sr.Key) $lv 'Static 保持元' $sr.DisplayName $sr.ProgramName $null ([Math]::Round($retMB, 2)) $cDelta $det
+        }
+    }
+
+    # (b) Suspects from Class Histogram + HPROF Retained Size
+    foreach ($c in $histoDiffAll) {
+        $lv = Score-LeakClass $c
+        if ($lv -le 0) { continue }
+        $shMB = $(if ($hasClassPair) { [Math]::Round([double]$c.DeltaBytes / $mb, 2) } else { [Math]::Round([double]$c.SortBytes / $mb, 2) })
+        $retB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
+        $retA = $(if ($retAfterByCls.ContainsKey($c.ClassName)) { [long]$retAfterByCls[$c.ClassName] } else { 0L })
+        $retMB = $(if ($hasHprofPair) { [Math]::Round(([double]($retA - $retB)) / $mb, 2) } elseif ($hasHprofAfter -and $retA -gt 0) { [Math]::Round([double]$retA / $mb, 2) } else { $null })
+        $pathTx = ''
+        if ($bestRefByCls.ContainsKey($c.ClassName)) {
+            $rf = $bestRefByCls[$c.ClassName]
+            $pathTx = '【保持元】' + $rf.SamplePath + "`n"
+        }
+        $hint = Test-LeakCheckHint $c.ClassName $c.Origin
+        $det = $pathTx + '【確認】' + $hint
+        $iDelta = $(if ($hasClassPair) { $c.DeltaInst } else { $c.SortInst })
+        Add-LeakSuspect ('cls|' + $c.ClassName) $lv $c.Origin $c.ClassName $c.ProgramName $shMB $retMB $iDelta $det
+    }
+
+    # (c) Suspects from Oversized Collections (especially ThreadLocal / non-static owners!)
+    foreach ($co in $colDiff) {
+        $ed = $(if ($hasHprofPair) { [int]$co.ElemDelta } else { [int]$co.ElemAfter })
+        $rdMB = $(if ($hasHprofPair -and $null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } else { 0.0 })
+        if ($co.OwnerLabel.StartsWith('[Static] ', [StringComparison]::Ordinal)) { continue } # already covered by Static Retainers
+        $isTl = ($co.OwnerLabel -match 'ThreadLocal' -or $co.PathToRoot -match 'ThreadLocal')
+        $isAppOrMw = ($co.OwnerOrigin -ne 'JDK / 配列' -or $isTl)
+        if (-not $isAppOrMw) { continue }
+        $lv = 0
+        if ($hasHprofPair) {
+            if ($rdMB -ge 10.0 -or ($ed -ge 5000 -and $rdMB -ge 1.0)) { $lv = 3 }
+            elseif ($rdMB -ge 1.0 -or ($isTl -and $ed -ge 200 -and $rdMB -ge 0.05) -or $ed -ge 1000) { $lv = 2 }
+            elseif ($ed -ge 300 -and $rdMB -ge 0.05) { $lv = 1 }
+        } else {
+            if ($rdMB -ge 10.0 -or ($isTl -and $ed -ge 500)) { $lv = 2 }
+            elseif ($ed -ge 1000) { $lv = 1 }
+        }
+        if ($lv -gt 0) {
+            $kindLbl = $(if ($isTl) { 'ThreadLocal 保持' } else { '肥大化コレクション' })
+            $det = '【保持元】' + $co.PathToRoot + '（要素数: ' + $(if ($hasHprofPair) { (N0 $co.ElemBefore) + ' → ' + (N0 $co.ElemAfter) } else { N0 $co.ElemAfter }) + ' 件）' + "`n【確認】" + $(if ($isTl) { 'ThreadLocal に紐づくコレクションが肥大化しています。処理終了時の finally ブロックで ThreadLocal.remove() が呼ばれているか確認してください。' } else { 'コレクションの要素数が大幅に増加しています。上限設定・解放漏れを確認してください。' })
+            Add-LeakSuspect ('col|' + $co.Key) $lv $kindLbl ($co.OwnerLabel + ' (' + $co.CollectionType + ')') $co.OwnerProgram $null $(if ($rdMB -gt 0) { [Math]::Round($rdMB, 2) } else { $null }) ([long]$ed) $det
+        }
+    }
+
+    # (d) Suspects from Duplicate ClassLoaders (app classes)
+    foreach ($dr in $dupRows) {
+        if ($dr.Origin -eq 'アプリ / 業務候補' -and $dr.After -gt 1) {
+            $lv = $(if ($dr.Delta -gt 0) { 3 } else { 2 })
+            Add-LeakSuspect ('dup|' + $dr.Name) $lv 'ClassLoader 重複' $dr.Name ([PerfLeakAnalyzer]::ExtractProgramName($dr.Name)) $null $null ([long]$dr.After) ('【確認】' + $dr.Note)
+        }
+    }
+
+    $suspects = @($suspectMap.Values | Sort-Object -Property @{ Expression = { $_.Lv }; Descending = $true }, @{ Expression = { $_.Score }; Descending = $true })
+    $maxLv = 0
+    if ($suspects.Count -gt 0) { $maxLv = [int]$suspects[0].Lv }
+    if (-not $hasClassPair -and -not $hasHprofPair) {
+        $overallLabel = '単一時点分析（前後比較なし）'
+        $overallFmt = 'sevl'
+    } elseif ($maxLv -ge 3) {
+        $overallLabel = '■ リーク疑い（高）'
+        $overallFmt = 'sevh'
+    } elseif ($maxLv -eq 2) {
+        $overallLabel = '▲ 要確認（中）'
+        $overallFmt = 'sevm'
+    } elseif ($maxLv -eq 1 -or ($totalGrowthMB -ge 50.0)) {
+        $overallLabel = '● 軽微な増加（参考）'
+        $overallFmt = 'sevl'
+        if ($maxLv -eq 0 -and $totalGrowthMB -ge 50.0) { $maxLv = 1 }
+    } else {
+        $overallLabel = '○ 顕著な増加なし'
+        $overallFmt = 'sevl'
+    }
+
+    # ---- 7. Program (Source Class) Aggregation ----
+    $progMap = @{}
+    foreach ($c in $histoDiffAll) {
+        if ($c.Origin -eq 'JDK / 配列') { continue }
+        $pk = $c.ProgramName
+        if (-not $progMap.ContainsKey($pk)) {
+            $progMap[$pk] = [pscustomobject]@{
+                ProgramName = $pk; PackageName = $c.PackageName; Origin = $c.Origin
+                ClassCount = 0; BeforeInst = 0L; AfterInst = 0L; DeltaInst = 0L
+                BeforeBytes = 0L; AfterBytes = 0L; DeltaBytes = 0L
+                SampleClasses = (New-Object System.Collections.Generic.List[string])
+            }
+        }
+        $p = $progMap[$pk]
+        $p.ClassCount++
+        if ($null -ne $c.BeforeInst) { $p.BeforeInst += [long]$c.BeforeInst }
+        if ($null -ne $c.AfterInst) { $p.AfterInst += [long]$c.AfterInst }
+        if ($null -ne $c.DeltaInst) { $p.DeltaInst += [long]$c.DeltaInst }
+        if ($null -ne $c.BeforeBytes) { $p.BeforeBytes += [long]$c.BeforeBytes }
+        if ($null -ne $c.AfterBytes) { $p.AfterBytes += [long]$c.AfterBytes }
+        if ($null -ne $c.DeltaBytes) { $p.DeltaBytes += [long]$c.DeltaBytes }
+        if ($p.SampleClasses.Count -lt 4 -and $c.ClassName -ne $pk) { $p.SampleClasses.Add($c.ClassName) }
+    }
+    $progList = @($progMap.Values | Where-Object { $(if ($hasClassPair) { $_.DeltaBytes -gt 0 -or $_.DeltaInst -gt 0 } else { $_.AfterBytes -gt 0 -or $_.BeforeBytes -gt 0 }) } |
+        Sort-Object -Property @{ Expression = { $(if ($hasClassPair) { $_.DeltaBytes } elseif ($hasHistoAfter -or $hasHprofAfter) { $_.AfterBytes } else { $_.BeforeBytes }) }; Descending = $true }, @{ Expression = { $_.DeltaInst }; Descending = $true } | Select-Object -First 40)
+
+    # ---- 8. Build Sections for 「メモリリーク分析」 Sheet (12-column grid A..L) ----
+    $secs = New-Object System.Collections.Generic.List[object]
+
+    # Section 1: 総合判定・分析サマリー
+    $s1 = New-Sec '総合判定・分析サマリー' 'テスト前後のクラス別ヒストグラム (GC.class_histogram) とヒープダンプ (GC.heap_dump) を分析した結果の要約です。アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ClassLoader 重複からリーク疑いのあるプログラム・クラスファイルを特定します。' @('観点', '結果', '詳細・所見') @('key+2', 'bold+1', 'wrap+')
+    $topNames = @($suspects | Select-Object -First 3 | ForEach-Object { $_.Name })
+    $topSummary = $(if ($topNames.Count -gt 0) { $topNames -join ' / ' } else { 'リーク疑い候補は検出されませんでした' })
+    $judgeDetail = if (-not $hasClassPair -and -not $hasHprofPair) {
+        '片側のスナップショットのみのため、単一時点の占有・保持上位を表示しています。テスト前後の両方を取得すると差分比較が可能です。'
+    } else {
+        switch ($maxLv) {
+            3 { 'テスト前後でアプリケーションクラスまたは保持元の大幅な増加を検出しました。下の「メモリリーク疑い候補」および参照元経路から該当ソースファイルの解放漏れを確認してください。' }
+            2 { 'テスト前後で増加が見られるクラスまたはコレクションがあります。キャッシュのウォームアップかリークかを、より長時間の試験または保持元コードで確認してください。' }
+            1 { '軽微な増加が見られますが、強いリーク兆候ではありません。長時間の負荷試験で頭打ちになるか確認してください。' }
+            default { 'テスト前後でリークを強く疑うクラス・保持元の増加は検出されませんでした。' }
+        }
+    }
+    Sec-Add $s1 @('総合判定', (V2 $overallLabel $overallFmt), $judgeDetail)
+    $modeParts = @()
+    if ($hasHistoAny) { $modeParts += ('クラス別ヒストグラム（' + $found.HistoPair.Mode + '）') }
+    if ($hasHprofAny) { $modeParts += ('ヒープダンプ（' + $found.HprofPair.Mode + ' / ' + $primaryHprof.Mode + '）') }
+    Sec-Add $s1 @('分析対象・手法', ($modeParts -join ' ＋ '), ('クラス集計元: ' + $classSrcLabel))
+    $histoTotalTx = '未取得'
+    if ($hasHistoPair) {
+        $histoTotalTx = (N2 ($histoTotalBefore / $mb)) + ' MB → ' + (N2 ($histoTotalAfter / $mb)) + ' MB（' + $(if ($histoTotalDelta -ge 0) { '+' } else { '' }) + (N2 ($histoTotalDelta / $mb)) + ' MB、' + (Format-LeakGrowthPct $histoTotalBefore $histoTotalAfter) + '）'
+        $histoSubTx = 'インスタンス総数: ' + (N0 $hb.TotalInstances) + ' → ' + (N0 $ha.TotalInstances) + ' 個（クラス数 ' + (N0 $hb.UniqueClassCount) + ' → ' + (N0 $ha.UniqueClassCount) + '）'
+    } elseif ($hasHistoAfter) {
+        $histoTotalTx = (N2 ($histoTotalAfter / $mb)) + ' MB（テスト後のみ）'
+        $histoSubTx = 'インスタンス総数: ' + (N0 $ha.TotalInstances) + ' 個（クラス数 ' + (N0 $ha.UniqueClassCount) + '）'
+    } elseif ($hasHistoBefore) {
+        $histoTotalTx = (N2 ($histoTotalBefore / $mb)) + ' MB（テスト前のみ）'
+        $histoSubTx = 'インスタンス総数: ' + (N0 $hb.TotalInstances) + ' 個（クラス数 ' + (N0 $hb.UniqueClassCount) + '）'
+    } else { $histoSubTx = 'GC.class_histogram の出力ファイル (.txt) は検出されませんでした。' }
+    Sec-Add $s1 @('ヒープ全体（ヒストグラム）', $histoTotalTx, $histoSubTx)
+
+    $hprofTotalTx = '未取得'; $hprofSubTx = 'GC.heap_dump の出力ファイル (.hprof / .hprof.gz) は検出されませんでした。'
+    if ($hasHprofPair) {
+        $hprofTotalTx = (N2 ($hprofTotalBefore / $mb)) + ' MB → ' + (N2 ($hprofTotalAfter / $mb)) + ' MB（' + $(if ($hprofTotalDelta -ge 0) { '+' } else { '' }) + (N2 ($hprofTotalDelta / $mb)) + ' MB、' + (Format-LeakGrowthPct $hprofTotalBefore $hprofTotalAfter) + '）'
+        $hprofSubTx = 'オブジェクト総数: ' + (N0 $db.TotalObjects) + ' → ' + (N0 $da.TotalObjects) + ' 個（到達可能: ' + (N0 $da.ReachableObjects) + ' 個 / ' + (N2 ($da.ReachableBytes / $mb)) + ' MB）'
+    } elseif ($hasHprofAfter) {
+        $hprofTotalTx = (N2 ($hprofTotalAfter / $mb)) + ' MB（テスト後のみ）'
+        $hprofSubTx = 'オブジェクト総数: ' + (N0 $da.TotalObjects) + ' 個（到達可能: ' + (N0 $da.ReachableObjects) + ' 個 / ' + (N2 ($da.ReachableBytes / $mb)) + ' MB）'
+    } elseif ($hasHprofBefore) {
+        $hprofTotalTx = (N2 ($hprofTotalBefore / $mb)) + ' MB（テスト前のみ）'
+        $hprofSubTx = 'オブジェクト総数: ' + (N0 $db.TotalObjects) + ' 個（到達可能: ' + (N0 $db.ReachableObjects) + ' 個 / ' + (N2 ($db.ReachableBytes / $mb)) + ' MB）'
+    }
+    Sec-Add $s1 @('ヒープ全体（ヒープダンプ）', $hprofTotalTx, $hprofSubTx)
+    Sec-Add $s1 @('リーク疑い最有力候補', ('候補 ' + $suspects.Count + ' 件（高 ' + (@($suspects | Where-Object { $_.Lv -ge 3 }).Count) + '・中 ' + (@($suspects | Where-Object { $_.Lv -eq 2 }).Count) + '・低 ' + (@($suspects | Where-Object { $_.Lv -eq 1 }).Count) + '）'), $topSummary)
+    if ($warns.Count -gt 0) {
+        Sec-Add $s1 @('注意事項・警告', ('警告 ' + $warns.Count + ' 件'), ($warns.ToArray() -join "`n"))
+    }
+    $secs.Add($s1)
+
+    # Section 2: 検出・分析対象ファイル一覧
+    $s2 = New-Sec '検出・分析対象ファイル一覧' 'perf フォルダから検出したヒストグラム (.txt) とヒープダンプ (.hprof / .hprof.gz) の一覧です。ファイル名の before / after の位置が異なっていても自動認識し、表記がない場合は日時順で前後を判定します。' @('種別', '役割', 'ファイル名', '取得日時', 'サイズ', '合計オブジェクト / ヒープ', '判定方法・備考') @('key+1', 'textc', 'wrap', 'textc+1', 'textc', 'wrap+2', 'wrap+')
+    $allLeakFiles = New-Object System.Collections.Generic.List[object]
+    foreach ($it in $found.Histos) { $allLeakFiles.Add($it) }
+    foreach ($it in $found.Hprofs) { $allLeakFiles.Add($it) }
+    foreach ($it in $allLeakFiles) {
+        $statTx = '－'
+        if ($it.Kind -eq 'ヒストグラム') {
+            if ($null -ne $found.HistoPair.Before -and $it.Path -eq $found.HistoPair.Before.Path -and $hasHistoBefore) { $statTx = (N0 $hb.TotalInstances) + ' 個 / ' + (N2 ($hb.TotalBytes / $mb)) + ' MB' }
+            elseif ($null -ne $found.HistoPair.After -and $it.Path -eq $found.HistoPair.After.Path -and $hasHistoAfter) { $statTx = (N0 $ha.TotalInstances) + ' 個 / ' + (N2 ($ha.TotalBytes / $mb)) + ' MB' }
+        } else {
+            if ($null -ne $found.HprofPair.Before -and $it.Path -eq $found.HprofPair.Before.Path -and $hasHprofBefore) { $statTx = (N0 $db.TotalObjects) + ' 個 / ' + (N2 ($db.TotalShallowBytes / $mb)) + ' MB' }
+            elseif ($null -ne $found.HprofPair.After -and $it.Path -eq $found.HprofPair.After.Path -and $hasHprofAfter) { $statTx = (N0 $da.TotalObjects) + ' 個 / ' + (N2 ($da.TotalShallowBytes / $mb)) + ' MB' }
+        }
+        $dtTx = $it.Time.DisplayText + ' (' + $it.Time.Source + ')'
+        Sec-Add $s2 @($it.Kind, $it.SelectedRole, $it.Name, $dtTx, (Format-LeakBytes $it.SizeBytes), $statTx, $it.RoleNote)
+    }
+    $secs.Add($s2)
+
+    # Section 3: メモリリーク疑い候補（プログラム・クラスファイル特定）
+    $s3 = New-Sec 'メモリリーク疑い候補（プログラム・クラスファイル特定）' 'アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ミドルウェア資源クラスを横断評価し、メモリリークの疑い度が高い順に並べた一覧です。「浅い増加 (MB)」はそのクラス単体のサイズ、「保持増加 (MB)」はそのオブジェクト/フィールド経由で解放できなくなっている全データ（byte[]・String 等を含む）の合計サイズです。' @('順位', '疑い度', '種別', 'プログラム / クラス名', '浅い増加 (MB)', '保持増加 (MB)', '増加個数', '保持元経路・確認ポイント') @('int', 'sevl', 'textc', 'wrap', 'dec2', 'dec2', 'int', 'wrap+')
+    if ($suspects.Count -gt 0) {
+        $rk = 0
+        foreach ($sp in @($suspects | Select-Object -First 30)) {
+            $rk++
+            $badge = switch ($sp.Lv) { 3 { V2 '■ 高' 'sevh' } 2 { V2 '▲ 中' 'sevm' } default { V2 '● 低' 'sevl' } }
+            Sec-Add $s3 @($rk, $badge, $sp.Kind, $sp.Name, $sp.ShDeltaMB, $sp.RetDeltaMB, $sp.InstDelta, $sp.Detail)
+        }
+    } else {
+        Sec-Add $s3 @(1, (V2 '○ なし' 'sevl'), '－', '（リーク疑い候補は検出されませんでした）', $null, $null, $null, 'テスト前後でアプリケーションクラス・Static 保持元・コレクションに顕著な増加は見られませんでした。')
+    }
+    $secs.Add($s3)
+
+    # Section 4: プログラム（ソースクラス）・パッケージ別 増加集計
+    if ($progList.Count -gt 0) {
+        $s4 = New-Sec 'プログラム（ソースクラス）・パッケージ別 増加集計' '内部クラス ($Inner)・無名クラス ($1)・Lambda ($$Lambda)・配列 ([]) をトップレベルのソースクラス（.java ファイル単位）に集約した集計です（JDK 組み込みクラスとプリミティブ配列は除外）。どのプログラムのメモリ占有が増えているかを俯瞰できます。' @('順位', '種別', 'プログラム（ソースクラス）', '関連クラス数', 'テスト前 個数', 'テスト後 個数', 'テスト前 (MB)', 'テスト後 (MB)', '増加 (MB)', '増加率', 'パッケージ・内訳') @('int', 'textc+1', 'wrap', 'int', 'int', 'int', 'dec2', 'dec2', 'dec2b', 'textc', 'wrap')
+        $rk = 0
+        foreach ($p in $progList) {
+            $rk++
+            $bMB = $(if ($hasHistoBefore -or (-not $hasHistoAny -and $hasHprofBefore)) { [Math]::Round([double]$p.BeforeBytes / $mb, 3) } else { $null })
+            $aMB = $(if ($hasHistoAfter -or (-not $hasHistoAny -and $hasHprofAfter)) { [Math]::Round([double]$p.AfterBytes / $mb, 3) } else { $null })
+            $dMB = $(if ($hasClassPair) { [Math]::Round([double]$p.DeltaBytes / $mb, 3) } else { $null })
+            $bI = $(if ($hasHistoBefore -or (-not $hasHistoAny -and $hasHprofBefore)) { $p.BeforeInst } else { $null })
+            $aI = $(if ($hasHistoAfter -or (-not $hasHistoAny -and $hasHprofAfter)) { $p.AfterInst } else { $null })
+            $pctTx = $(if ($hasClassPair) { Format-LeakGrowthPct $p.BeforeBytes $p.AfterBytes } else { '－' })
+            $subTx = 'パッケージ: ' + $p.PackageName + $(if ($p.SampleClasses.Count -gt 0) { ' / 関連: ' + ($p.SampleClasses.ToArray() -join ', ') } else { '' })
+            Sec-Add $s4 @($rk, $p.Origin, $p.ProgramName, $p.ClassCount, $bI, $aI, $bMB, $aMB, $dMB, $pctTx, $subTx)
+        }
+        $secs.Add($s4)
+    }
+
+    # Section 5: クラス別ヒストグラム 前後比較（アプリ・業務 / ミドルウェア上位）
+    $appMwRows = @($histoDiffAll | Where-Object { $_.Origin -ne 'JDK / 配列' -and $(if ($hasClassPair) { $_.DeltaBytes -gt 0 -or $_.DeltaInst -gt 0 } else { $_.SortBytes -gt 0 }) } |
+        Sort-Object -Property @{ Expression = { $(if ($_.Origin -eq 'アプリ / 業務候補') { 0 } else { 1 }) } }, @{ Expression = { $_.SortBytes }; Descending = $true }, @{ Expression = { $_.SortInst }; Descending = $true } | Select-Object -First 50)
+    if ($appMwRows.Count -gt 0) {
+        $s5 = New-Sec 'クラス別ヒストグラム 前後比較（アプリ・業務 / ミドルウェア上位）' ('JDK 標準クラス・プリミティブ配列 (byte[]・String 等) を除き、アプリケーション候補クラスを優先して増加上位 50 クラスを表示します（出典: ' + $classSrcLabel + '）。') @('順位', '疑い度', '種別', 'クラス名', 'テスト前 個数', 'テスト後 個数', '増加個数', 'テスト前 (MB)', 'テスト後 (MB)', '増加 (MB)', '増加率', '確認ポイント・備考') @('int', 'sevl', 'textc', 'wrap', 'int', 'int', 'intb', 'dec2', 'dec2', 'dec2b', 'textc', 'wrap')
+        $rk = 0
+        foreach ($c in $appMwRows) {
+            $rk++
+            $lv = Score-LeakClass $c
+            $badge = switch ($lv) { 3 { V2 '■ 高' 'sevh' } 2 { V2 '▲ 中' 'sevm' } 1 { V2 '● 低' 'sevl' } default { '－' } }
+            $bMB = $(if ($null -ne $c.BeforeBytes) { [Math]::Round([double]$c.BeforeBytes / $mb, 3) } else { $null })
+            $aMB = $(if ($null -ne $c.AfterBytes) { [Math]::Round([double]$c.AfterBytes / $mb, 3) } else { $null })
+            $dMB = $(if ($null -ne $c.DeltaBytes) { [Math]::Round([double]$c.DeltaBytes / $mb, 3) } else { $null })
+            $pctTx = $(if ($hasClassPair) { Format-LeakGrowthPct $c.BeforeBytes $c.AfterBytes } else { '－' })
+            $noteTx = Test-LeakCheckHint $c.ClassName $c.Origin
+            if ($retAfterByCls.ContainsKey($c.ClassName) -and [long]$retAfterByCls[$c.ClassName] -gt 0) {
+                $rA = [long]$retAfterByCls[$c.ClassName]
+                $rB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
+                $noteTx = '[保持サイズ: ' + $(if ($hasHprofPair) { (N2 ($rB / $mb)) + '→' + (N2 ($rA / $mb)) + ' MB (' + $(if ($rA -ge $rB) { '+' } else { '' }) + (N2 (($rA - $rB) / $mb)) + ' MB)' } else { (N2 ($rA / $mb)) + ' MB' }) + '] ' + $noteTx
+            }
+            Sec-Add $s5 @($rk, $badge, $c.Origin, $c.ClassName, $c.BeforeInst, $c.AfterInst, $c.DeltaInst, $bMB, $aMB, $dMB, $pctTx, $noteTx)
+        }
+        $secs.Add($s5)
+    }
+
+    # Section 6: クラス別ヒストグラム 前後比較（全クラス 増加量上位）
+    $allTopRows = @($histoDiffAll | Where-Object { $(if ($hasClassPair) { $_.DeltaBytes -gt 0 -or $_.DeltaInst -gt 0 } else { $_.SortBytes -gt 0 }) } |
+        Sort-Object -Property @{ Expression = { $_.SortBytes }; Descending = $true }, @{ Expression = { $_.SortInst }; Descending = $true } | Select-Object -First 50)
+    if ($allTopRows.Count -gt 0) {
+        $s6 = New-Sec 'クラス別ヒストグラム 前後比較（全クラス 増加量上位）' ('JDK クラス・配列 (byte[]・String・HashMap$Node 等) を含む全クラスのうち、サイズ増加の大きい上位 50 クラスです。増加寄与率 = 各クラスの増加サイズ ÷ ヒープ全体の増加サイズ（出典: ' + $classSrcLabel + '）。') @('順位', '種別', 'モジュール', 'クラス名', 'テスト前 個数', 'テスト後 個数', '増加個数', 'テスト前 (MB)', 'テスト後 (MB)', '増加 (MB)', '増加寄与率', '増加率・備考') @('int', 'textc', 'textc', 'wrap', 'int', 'int', 'intb', 'dec2', 'dec2', 'dec2b', 'pct', 'wrap')
+        $rk = 0
+        $denom = $(if ($hasHistoPair -and $histoTotalDelta -gt 0) { [double]$histoTotalDelta } elseif (-not $hasHistoAny -and $hasHprofPair -and $hprofTotalDelta -gt 0) { [double]$hprofTotalDelta } else { 0.0 })
+        foreach ($c in $allTopRows) {
+            $rk++
+            $bMB = $(if ($null -ne $c.BeforeBytes) { [Math]::Round([double]$c.BeforeBytes / $mb, 3) } else { $null })
+            $aMB = $(if ($null -ne $c.AfterBytes) { [Math]::Round([double]$c.AfterBytes / $mb, 3) } else { $null })
+            $dMB = $(if ($null -ne $c.DeltaBytes) { [Math]::Round([double]$c.DeltaBytes / $mb, 3) } else { $null })
+            $share = $(if ($denom -gt 0 -and $null -ne $c.DeltaBytes -and $c.DeltaBytes -gt 0) { [Math]::Round([double]$c.DeltaBytes / $denom, 4) } else { $null })
+            $modTx = $(if ($c.Module -ne '') { $c.Module } else { '未名 (アプリ/ライブラリ)' })
+            $pctTx = $(if ($hasClassPair) { '増加率 ' + (Format-LeakGrowthPct $c.BeforeBytes $c.AfterBytes) } else { '単一時点' })
+            if ($bestRefByCls.ContainsKey($c.ClassName)) {
+                $rf = $bestRefByCls[$c.ClassName]
+                $pctTx += ' / 主な保持元: ' + $rf.HolderClass + '.' + $rf.FieldName
+            }
+            Sec-Add $s6 @($rk, $c.Origin, $modTx, $c.ClassName, $c.BeforeInst, $c.AfterInst, $c.DeltaInst, $bMB, $aMB, $dMB, $share, $pctTx)
+        }
+        $secs.Add($s6)
+    }
+
+    # Section 7: ヒープダンプ解析: 保持サイズ（Retained Size）上位・Static 保持元
+    if ($hasHprofAny) {
+        $retRows = New-Object System.Collections.Generic.List[object]
+        foreach ($sr in @($staticDiff | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true } | Select-Object -First 25)) {
+            if ($hasHprofPair -and $sr.RetDelta -le 0 -and $sr.RetAfter -lt 262144) { continue }
+            $retRows.Add([pscustomobject]@{
+                Origin = $sr.Origin; DisplayName = $sr.DisplayName
+                RetBefore = $sr.RetBefore; RetAfter = $sr.RetAfter; RetDelta = $sr.RetDelta
+                PathToRoot = $sr.PathToRoot; SortKey = $sr.SortKey
+            })
+        }
+        if ($null -ne $primaryHprof -and $primaryHprof.TopDominators.Count -gt 0) {
+            $seenDom = @{}; $seenDomPath = @{}
+            foreach ($r0 in $retRows) { $seenDom[$r0.DisplayName] = 1; if ($r0.PathToRoot -ne '') { $seenDomPath[$r0.PathToRoot] = 1 } }
+            foreach ($dm in @($primaryHprof.TopDominators | Select-Object -First 20)) {
+                if ($seenDom.ContainsKey($dm.DisplayName) -or ($dm.PathToRoot -ne '' -and $seenDomPath.ContainsKey($dm.PathToRoot))) { continue }
+                $seenDom[$dm.DisplayName] = 1; if ($dm.PathToRoot -ne '') { $seenDomPath[$dm.PathToRoot] = 1 }
+                $retRows.Add([pscustomobject]@{
+                    Origin = $dm.Origin; DisplayName = $dm.DisplayName
+                    RetBefore = $null; RetAfter = $dm.RetainedBytes; RetDelta = $null
+                    PathToRoot = $dm.PathToRoot; SortKey = $dm.RetainedBytes
+                })
+            }
+        }
+        if ($retRows.Count -gt 0) {
+            $s7Note = 'ヒープダンプの Dominator Tree（強参照のみ、WeakReference / SoftReference を除外）から算出した保持サイズ (Retained Size) 上位です。クラス単体のサイズが小さくても、配下の byte[] や String を大量に抱え込んでいる Static フィールド・キャッシュ・セッションが上位に現れます。'
+            if (-not $primaryHprof.IsDetailedGraph) { $s7Note = '大規模ヒープ（オブジェクト数が上限超過）のためストリーミング解析で実行しました。詳細 Dominator Tree の確認には下の Eclipse MAT コマンドも併用してください。' }
+            $s7 = New-Sec 'ヒープダンプ解析: 保持サイズ（Retained Size）上位・Static 保持元' $s7Note @('順位', '種別', '保持元オブジェクト / Static フィールド', '保持 前 (MB)', '保持 後 (MB)', '保持増加 (MB)', 'ヒープ占有率', 'GC ルートからの参照経路（Path to GC Roots）') @('int', 'textc+1', 'wrap', 'dec2', 'dec2', 'dec2b', 'pct', 'wrap+')
+            $rk = 0
+            $totReach = $(if ($primaryHprof.ReachableBytes -gt 0) { [double]$primaryHprof.ReachableBytes } elseif ($primaryHprof.TotalShallowBytes -gt 0) { [double]$primaryHprof.TotalShallowBytes } else { 0.0 })
+            foreach ($rr in @($retRows | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true } | Select-Object -First 35)) {
+                $rk++
+                $rb = $(if ($null -ne $rr.RetBefore) { [Math]::Round([double]$rr.RetBefore / $mb, 2) } else { $null })
+                $ra = $(if ($null -ne $rr.RetAfter) { [Math]::Round([double]$rr.RetAfter / $mb, 2) } else { $null })
+                $rd = $(if ($null -ne $rr.RetDelta) { [Math]::Round([double]$rr.RetDelta / $mb, 2) } else { $null })
+                $occ = $(if ($totReach -gt 0 -and $null -ne $rr.RetAfter) { [Math]::Round([double]$rr.RetAfter / $totReach, 4) } else { $null })
+                Sec-Add $s7 @($rk, $rr.Origin, $rr.DisplayName, $rb, $ra, $rd, $occ, $rr.PathToRoot)
+            }
+            $secs.Add($s7)
+        }
+
+        # Section 8: ヒープダンプ解析: 増加クラスの参照元（保持元クラス・フィールド）
+        if ($null -ne $primaryHprof -and $primaryHprof.Referrers.Count -gt 0) {
+            $deltaByCls = @{}
+            foreach ($c in $histoDiffAll) { $deltaByCls[$c.ClassName] = $(if ($hasClassPair) { [double]$c.DeltaBytes / $mb } else { [double]$c.SortBytes / $mb }) }
+            $s8 = New-Sec 'ヒープダンプ解析: 増加クラスの参照元（保持元クラス・フィールド）' 'サイズ増加の大きいクラス（byte[]・String・アプリクラス等）を、どのクラスのどのフィールドが直接保持しているか、および GC ルートからの参照経路の代表例です。' @('順位', '保持元種別', '増加クラス名', '増加 (MB)', '直接参照元（保持クラス.フィールド）', '参照件数', 'GC ルートからの参照経路（代表例）') @('int', 'textc+1', 'wrap', 'dec2b', 'wrap+2', 'int', 'wrap+')
+            $rk = 0
+            $sortedRefs = @($primaryHprof.Referrers | Sort-Object -Property @{ Expression = { $(if ($deltaByCls.ContainsKey($_.TargetClass) -and $deltaByCls[$_.TargetClass] -gt 0) { $deltaByCls[$_.TargetClass] } else { 0.0 }) }; Descending = $true }, @{ Expression = { $_.TargetBytes }; Descending = $true }, @{ Expression = { $_.RefCount }; Descending = $true } | Select-Object -First 40)
+            foreach ($rf in $sortedRefs) {
+                $rk++
+                $dMB = $(if ($deltaByCls.ContainsKey($rf.TargetClass)) { [Math]::Round([double]$deltaByCls[$rf.TargetClass], 2) } else { $null })
+                $holderDisp = $rf.HolderClass + $(if ($rf.FieldName -ne '') { '.' + $rf.FieldName } else { '' })
+                Sec-Add $s8 @($rk, $rf.HolderOrigin, $rf.TargetClass, $dMB, $holderDisp, $rf.RefCount, $rf.SamplePath)
+            }
+            $secs.Add($s8)
+        }
+
+        # Section 9a: 肥大化コレクション検出
+        $bigCols = @($colDiff | Where-Object { ($null -ne $_.ElemAfter -and $_.ElemAfter -ge 200) -or ($null -ne $_.ElemBefore -and $_.ElemBefore -ge 200) -or ($null -ne $_.RetAfter -and $_.RetAfter -ge 524288) } | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true } | Select-Object -First 25)
+        if ($bigCols.Count -gt 0) {
+            $s9a = New-Sec '肥大化コレクション検出' 'ヒープダンプ内で要素数が多い（200 件以上）、またはテスト前後で大きく増加した Map / List / Queue 等のコレクション一覧です。上限のないキャッシュや解放されないリストの特定に有効です。' @('順位', 'コレクション型', '所有者（Static / 保持クラス.フィールド）', '要素数（前）', '要素数（後）', '要素増加数', '保持 (MB)', 'GC ルート経路・備考') @('int', 'textc+1', 'wrap', 'int', 'int', 'intb', 'dec2b', 'wrap+')
+            $rk = 0
+            foreach ($co in $bigCols) {
+                $rk++
+                $rMB = $(if ($null -ne $co.RetAfter -and $co.RetAfter -gt 0) { [Math]::Round([double]$co.RetAfter / $mb, 2) } elseif ($null -ne $co.RetBefore -and $co.RetBefore -gt 0) { [Math]::Round([double]$co.RetBefore / $mb, 2) } else { $null })
+                Sec-Add $s9a @($rk, $co.CollectionType, $co.OwnerLabel, $co.ElemBefore, $co.ElemAfter, $co.ElemDelta, $rMB, $co.PathToRoot)
+            }
+            $secs.Add($s9a)
+        }
+    }
+
+    # Section 9b: ClassLoader・重複ロードクラス検出
+    $hasClSection = ($dupRows.Count -gt 0 -or ($null -ne $primaryHprof -and $primaryHprof.ClassLoaders.Count -gt 0))
+    if ($hasClSection) {
+        $s9b = New-Sec 'ClassLoader・重複ロードクラス検出' '複数の ClassLoader による同名クラスの重複ロードや、多数のクラスを保持する ClassLoader の一覧です。再デプロイ残留・動的クラス生成による Metaspace / ClassLoader リークの確認に使います。' @('順位', '検出種別', 'ClassLoader / 重複クラス名', '前', '後', '増加数', '代表アプリクラス・確認ポイント') @('int', 'textc+1', 'wrap', 'int', 'int', 'intb', 'wrap+')
+        $rk = 0
+        foreach ($dr in @($dupRows | Sort-Object -Property @{ Expression = { $(if ($_.Origin -eq 'アプリ / 業務候補') { 0 } else { 1 }) } }, @{ Expression = { $_.Delta }; Descending = $true }, @{ Expression = { $_.After }; Descending = $true } | Select-Object -First 20)) {
+            $rk++
+            Sec-Add $s9b @($rk, $dr.Kind, $dr.Name, $dr.Before, $dr.After, $dr.Delta, $dr.Note)
+        }
+        if ($null -ne $primaryHprof) {
+            foreach ($cl in @($primaryHprof.ClassLoaders | Select-Object -First 15)) {
+                $rk++
+                $clNote = $(if ($cl.RetainedBytes -gt 0) { '保持サイズ ' + (N2 ($cl.RetainedBytes / $mb)) + ' MB / ' } else { '' }) + $(if ($cl.SampleAppClasses -ne '') { '代表アプリクラス: ' + $cl.SampleAppClasses } else { 'ロード済みクラス数上位の ClassLoader' })
+                Sec-Add $s9b @($rk, 'ClassLoader', $cl.LoaderClass, $null, $cl.LoadedClasses, $null, $clNote)
+            }
+        }
+        $secs.Add($s9b)
+    }
+
+    # Section 10: Eclipse MAT での詳細確認コマンド（参考） (only when .hprof exists)
+    if ($hasHprofAny) {
+        $s10 = New-Sec 'Eclipse MAT での詳細確認コマンド（参考）' 'さらに詳細なオブジェクトの中身（String の値や個別インスタンス）まで確認したい場合は、以下のコマンドで Eclipse Memory Analyzer (MAT) を実行してください（B 列をコピー）。' @('No.', 'コマンド（B 列をコピー）', '目的・注意') @('int', 'code+5', 'wrap+')
+        $no = 0
+        $afName = $(if ($null -ne $found.HprofPair.After) { $found.HprofPair.After.Name } elseif ($null -ne $found.HprofPair.Before) { $found.HprofPair.Before.Name } else { 'heap_after.hprof' })
+        $no++; Sec-Add $s10 @($no, ('ParseHeapDump.bat "' + $afName + '" org.eclipse.mat.api:suspects'), 'テスト後のヒープダンプから Leak Suspects レポート (HTML zip) を自動生成します。MemoryAnalyzer.ini の -Xmx はダンプサイズ以上に設定してください。')
+        if ($hasHprofPair) {
+            $bfName = $found.HprofPair.Before.Name
+            $no++; Sec-Add $s10 @($no, ('# MAT GUI で "' + $afName + '" と "' + $bfName + '" を開き、Histogram → Compare Basket で前後比較'), '2 つのヒープダンプ間のクラス別・Dominator Tree の詳細差分を対話的に確認できます。')
+        }
+        $secs.Add($s10)
+    }
+
+    # Build digest info for comparison summary (perf_summary_*.xlsx)
+    $topSp = $(if ($suspects.Count -gt 0) { $suspects[0] } else { $null })
+    $digestInfo = [pscustomobject]@{
+        Level = $maxLv
+        Label = $overallLabel
+        HasHisto = $hasHistoAny
+        HasHprof = $hasHprofAny
+        HasPair = ($hasClassPair -or $hasHprofPair)
+        HeapGrowth = $(if ($hasHistoPair) { $histoTotalTx } elseif ($hasHprofPair) { $hprofTotalTx } else { $(if ($hasHistoAny) { $histoTotalTx } else { $hprofTotalTx }) })
+        SuspectCount = $suspects.Count
+        TopSuspect = $(if ($null -ne $topSp) { $topSp.Name } else { 'なし' })
+        TopSuspectDetail = $(if ($null -ne $topSp) { ($topSp.Kind + $(if ($null -ne $topSp.RetDeltaMB) { ' / 保持 +' + (N2 $topSp.RetDeltaMB) + ' MB' } elseif ($null -ne $topSp.ShDeltaMB) { ' / 浅 +' + (N2 $topSp.ShDeltaMB) + ' MB' } else { '' })) } else { '' })
+    }
+
+    return [pscustomobject]@{
+        Sections = $secs
+        OverallLevel = $maxLv
+        OverallLabel = $overallLabel
+        OverallFmt = $overallFmt
+        JudgeDetail = $judgeDetail
+        HistoTotalText = $histoTotalTx
+        HprofTotalText = $hprofTotalTx
+        Suspects = $suspects
+        UsedFileNames = $found.UsedFileNames
+        Warnings = $warns
+        HasHisto = $hasHistoAny
+        HasHprof = $hasHprofAny
+        HasPair = ($hasClassPair -or $hasHprofPair)
+        DigestInfo = $digestInfo
+    }
 }
 
 #------------------------------------------------------------------------------
@@ -10786,6 +13913,25 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
         Sec-Add $sec @($gp.CompLabel, $gp.Name, $gp.Tasks.Count, (Period-Text $a $b), $(if ($n3 + $n2 -gt 0) { '■ 要対応 ' + $n3 + '・▲ 注意 ' + $n2 } else { 'なし' }), $(if ($ev.Count -gt 0) { $ev -join "`n" } else { '－' }))
     }
     $secS.Add($sec)
+    # メモリリーク分析結果（対象コンテナ一覧。-MemoryLeakAnalysis で実ファイルが見つかったタスクがあるときだけ）
+    $leakTasksAll = @($allT | Where-Object { $null -ne $_.D -and $_.D.PSObject.Properties['LeakAna'] -and $null -ne $_.D.LeakAna })
+    $leakCmpAlerts = New-Object System.Collections.Generic.List[string]
+    if ($leakTasksAll.Count -gt 0) {
+        $sec = New-Sec 'メモリリーク分析結果（対象コンテナ一覧）' 'perf フォルダに GC.class_histogram (.txt) または GC.heap_dump (.hprof / .hprof.gz) が含まれていたコンテナの分析結果です。各コンテナのクラス別前後比較・保持サイズ・GC ルート参照経路の詳細は、それぞれの個別ブックの「メモリリーク分析」シートを参照してください。' @('コンテナ', 'サービス', 'タスク', '判定', 'ヒープ増減', '最有力プログラム / クラス候補', '補足') @('key', 'bold', 'text', 'sevl', 'wrap+1', 'wrap', 'wrap+')
+        foreach ($lt in $leakTasksAll) {
+            $la = $lt.D.LeakAna
+            $lvL = [int]$la.Level
+            $badgeL = switch ($lvL) { 3 { V2 ([string]$la.Label) 'sevh' } 2 { V2 ([string]$la.Label) 'sevm' } default { V2 ([string]$la.Label) 'sevl' } }
+            $srcTags = @(); if ([bool]$la.HasHisto) { $srcTags += 'ヒストグラム' }; if ([bool]$la.HasHprof) { $srcTags += 'ヒープダンプ' }
+            $subTx = ($srcTags -join '・') + $(if ([string]$la.TopSuspectDetail -ne '') { ' / ' + [string]$la.TopSuspectDetail } else { '' })
+            $ltCompLbl = $(if ($null -ne $lt.D.Who -and $lt.D.Who.CompLabel -ne '') { [string]$lt.D.Who.CompLabel } else { Comp-Short $lt.Comp })
+            $ltCompSh = Comp-Short $lt.Comp
+            $ltSvcNm = Svc-Name $lt.Svc
+            Sec-Add $sec @($ltCompLbl, $ltSvcNm, $lt.Short, $badgeL, [string]$la.HeapGrowth, [string]$la.TopSuspect, $subTx)
+            if ($lvL -ge 2) { $leakCmpAlerts.Add($ltCompSh + '・' + $ltSvcNm + ' (' + $lt.Short + '): ' + [string]$la.TopSuspect) }
+        }
+        $secS.Add($sec)
+    }
     # ECS サービス単位の横断評価 (含まれる全タスク・コンテナの JVM ヒープ・DB 接続プール・CPU)
     $defById = @{}; foreach ($df in $CmpDefs) { $defById[$df.Id] = $df }
     $svcMap = @{}
@@ -10865,6 +14011,9 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     }
     if ($preAlerts.Count -gt 0) {
         $overview.Impression += "`n" + '構成の前提 (ALB・RDS Proxy・Aurora) に基づく確認では、' + ($preAlerts.ToArray() -join '、') + 'です。下の「構成の前提に基づく横断確認」を参照してください。'
+    }
+    if ($leakCmpAlerts.Count -gt 0) {
+        $overview.Impression += "`n" + 'メモリリーク分析 (実ファイル) では、' + ($leakCmpAlerts.ToArray() -join ' / ') + ' でリーク疑い・要確認を検出しました。下の「メモリリーク分析結果（対象コンテナ一覧）」および各個別ブックの「メモリリーク分析」シートを参照してください。'
     }
     $sec = New-Sec '概要（要旨）・雑感' '' @() @('key', 'wrap+')
     Sec-Add $sec @('要旨', $overview.Key)
@@ -11027,6 +14176,7 @@ $GuideText = @'
 サマリー|共通||作成に使ったすべてのファイル|常に (先頭のシート)|まず先頭の「概要（要旨）・雑感」の要旨と雑感で主な結果をつかみ、そのあと総合評価・試験の概要・ボトルネックの推定・次の一手を読みます。所見の ■ 要対応・▲ 注意 で詳しく確認します。詳細分析の「判断の確度」が 中・低 のときは、「追加を推奨するメトリクス」の取得コマンドでデータを集めると確度が上がります。
 グラフ|共通|||時系列のデータがあるとき|モノトーンのため線の種類で系列を区別します (実線 → 破線 → 点線 → 長破線 → 一点鎖線)。各グラフの下の「概況」は、グラフのデータから自動で書いた文です。
 メモリリーク調査|共通||perf_meta.csv (コマンドに入れるこのタスクの値)|-MemoryLeakGuide (出力条件画面の「10. メモリリーク調査の追記」で「追記する」) のとき|サマリーの「メモリリークの兆候」で増えている観点を確かめ、「原因のプログラムを特定するために必要なメトリクス」の優先度の高いデータを、このシートの方法 1 (いまの perf-metrics.sh に組み込む) か方法 2 (perf-metrics.sh と切り離した別のシェル perf-leak.sh) で集めます。コマンドとコードは B 列の範囲を選んでコピーします (1 行 = 1 セル)。
+メモリリーク分析|共通|||perf/ 配下の GC.class_histogram (.txt)・GC.heap_dump (.hprof / .hprof.gz)|-MemoryLeakAnalysis (出力条件画面の「11. メモリリーク調査の実行」で「実行する」) かつ対象ファイルがあるとき|テスト前後のクラス別ヒストグラム・ヒープダンプからアプリ固有クラス・Static フィールド保持元・肥大化コレクション・GC ルート参照経路を自動特定します。対象ファイルの無いコンテナにはシートを出力しません。
 ①DB接続プール|①||cli_datasource.csv|cli_datasource.csv があるとき|「待ち発生（件）」は前回の有効な計測から今回までの発生件数です。「接続数（計測時点）」は、その瞬間の状態を示します。XA を分ける場合の「サブプール考慮」は設定上の合計上限で計算します。最大プールの未設定時は既定値 20 を使います。
 ①HTTP|①||cli_undertow.csv|cli_undertow.csv があるとき|平均・最大処理時間は record-request-start-time=true のときだけ値が入ります (既定は空欄。応答時間は JMeter の結果で確認します)。
 ①セッション|①||cli_session.csv|cli_session.csv があるとき|セッションはヒープを使います。作成数が多いときは、ヒープの使用量と合わせて確認します。
@@ -11066,6 +14216,7 @@ $GuideText = @'
 追加を推奨するメトリクス|追加を推奨するメトリクス（判断の確度を上げるため）|このレポートのデータだけでは判断できない・推定になっている項目と、それを判断するために追加で集めるデータ。|分析・追加する項目・優先度・理由・取得方法|優先度: 高 = 無いとその分析を判断できない (判断の確度が「低」)、または改善案を実施する前に確認が必要なデータ。中 = いまは推定で判断しており、集めると実測で判断できるデータ。低 = 判断はできており、原因の切り分け・本番の見積もりに役立つデータ。分析ごとに優先度の高い順に並びます。「理由・取得方法」の【取得コマンド】に、コマンドを実行する場所ごとに載せます。「コンテナ内」= ECS Exec でコンテナに入って実行、「タスク定義」= コンテナ定義の environment、「PC」= このスクリプトを動かす Windows、「AWS CLI」= AWS の CLI。|コマンドの <PID>・<perf>・<クラスター>・<タスク ID>・<コンテナ名> は、セクションの説明に従って読み替えます (分かる値は「このタスクの値」として載せます。次の試験では新しいタスクの値になります)。収集の区分 (①〜④) は、そのブックにその区分のシートがあるときだけ載せます (例: ④CPU判定 シートの無いブックでは「cpu_env.csv（ActiveProcessorCount の判定材料）」)。-NoRecommendedMetrics を付けると、この欄を出力しません。
 メモリリークの兆候|メモリリークの兆候（このブックのデータ）|このブックのデータで、使われ続けるメモリ (ヒープの GC の後に残る量・RSS・メタスペース・クラス数・スレッド数・ダイレクトバッファ・ファイル記述子) が増えているかを観点ごとに確かめた結果と、総合の判断。-MemoryLeakGuide のときだけ載せます。|観点・前半の最小 → 後半の最小・判断・見方・疑われる原因|前半・後半 = 期間の最初の 10% を除いた残りを 3 等分した最初と最後の部分。その中の最小値 (下がったときの値) を比べます。増加の基準: ヒープ = 最大ヒープの 10% 以上かつ前半の 20% 以上 (詳細分析のメモリリークの確認と同じ)、RSS = 100 MB 以上かつ 10% 以上、メタスペース = 16 MB 以上かつ 5% 以上、クラス数 = 500 以上かつ 3% 以上、スレッド数 = 20 以上かつ 10% 以上、ダイレクトバッファ = 32 MB 以上かつ 20% 以上、ファイル記述子 = 50 以上かつ 20% 以上。どちらもその半分以上は「わずかに増加」です。|負荷の増やし方 (ランプアップ) によっては、リークでなくても前半より後半が大きくなります。同じ負荷を長く続けた試験で判断します。
 原因のプログラムを特定するために必要なメトリクス|原因のプログラムを特定するために必要なメトリクス|どのクラスが増え、どのコードが作り、どこから参照されて離されないのかを特定するために追加で集めるデータと、その優先度・分かること・取得のしかた。-MemoryLeakGuide のときだけ載せます。|優先度・追加で集めるデータ・分かること（特定できること）・取得のしかた・このブックの状況|優先度は「メモリリークの兆候」から決めます。高い順に並びます。|コマンドと、perf-metrics.sh で集める実装のサンプル (方法 1・方法 2) は「メモリリーク調査」シートにあります。
+メモリリーク分析結果|メモリリーク分析結果（ヒストグラム・ヒープダンプ）|perf/ 配下の GC.class_histogram (.txt) と GC.heap_dump (.hprof / .hprof.gz) を自動分析した総合判定、ヒープ増減、最有力リーク疑い候補 (上位 5 件)。-MemoryLeakAnalysis かつ対象ファイルがあるときだけ載せます。|項目・判定 / 値・詳細・リーク疑い候補|まず総合判定と疑い候補を確認し、クラス別差分・保持サイズ・GC ルート経路の詳細は「メモリリーク分析」シートで確認します。|対象ファイルの無いコンテナには載せません。
 主要指標|主要指標|各シートの主な指標の、最大・95% 値・平均・最小 (値が 1 つの行は期間全体の値)。|分類・指標・最大・95% 値・平均・最小・単位・備考|最大は太字です。95% 値は一時的なスパイク（突出値）に引きずられない「ほぼ最大」です。|－
 DB 接続プール（データソース別）|DB 接続プール（データソース別）|データソースごとの、使用中の最大 / 最大プール・使用率・待ち・取得失敗・平均待ちスレッドの最大・平均取得時間。|データソース・使用中 最大 / 最大プール など|待ち・取得失敗が 1 件以上の値は太字です。|取得失敗はアプリでは例外になります。
 HTTP（リスナー別）|HTTP（リスナー別）|リスナーごとのリクエスト数・毎秒の最大と平均・エラー・エラー率・平均処理時間。|リスナー・リクエスト（件）など|リクエストが 0 のリスナーは載せません。|平均処理時間は record-request-start-time=true のときだけです (それ以外は「記録なし」)。
@@ -11154,6 +14305,14 @@ GC|Young / Full GC の回数・GC 時間率・最長停止。
 見方・疑われる原因|増えたときに疑う原因と、次に確かめること。
 総合|観点ごとの判断のうち最も高いもの (ヒープの増加 = リークの疑いあり、ほかの観点の増加 = 要確認)。期間が 1 時間未満のときは、その旨を添えます。
 ヒープ（GC の後に残る量）|GC で回収できない (使われ続ける) オブジェクトの量。詳細分析: ヒープメモリのライブデータ量と同じ値 (②GC（JFR）の GC 直後のヒープ、無ければ ②ヒープ・GC（jstat）の Old 使用量)。Old の回収 (並行マーキング・Full GC) が無いときは判断できません。
+@SUMITEM|メモリリーク分析結果|メモリリーク分析結果（ヒストグラム・ヒープダンプ）
+項目|要約の項目 (総合判定・ヒープ全体・疑い候補 1〜5)。
+判定 / 値|総合判定または各候補の疑い度 (■ 高・▲ 中・● 低・○ なし)、あるいはヒープ全体の前後増減。
+詳細・リーク疑い候補|最有力プログラム・クラス名、浅い/保持サイズ増加量、保持元参照経路の概要。
+総合判定|ヒストグラム・ヒープダンプ分析の総合判定 (■ リーク疑い（高） / ▲ 要確認（中） / ● 軽微な増加（参考） / ○ 顕著な増加なし / 単一時点分析)。
+ヒープ全体（ヒストグラム）|GC.class_histogram のテスト前後における合計ヒープサイズと増減。
+ヒープ全体（ヒープダンプ）|GC.heap_dump のテスト前後における合計ヒープサイズと増減。
+疑い候補|アプリ固有クラス・Static フィールド保持元・肥大化コレクションから抽出された候補の有無。
 メモリの使用量（RSS）|JVM 全体のメモリ (③FD・TCP、無ければ ②JVM統計（JFR）)。ヒープが増えずに RSS が増えるときは、ヒープの外のリークを疑います。
 メタスペース|クラスの情報の置き場 (②ヒープ・GC（jstat）、無ければ ②ヒープ（jcmd）)。
 ロード済みのクラス数|ロード中のクラスの数 (②ヒープ・GC（jstat）・①JVM（CLI）・②JVM統計（JFR）の順に、ある方を使う)。
@@ -11522,6 +14681,114 @@ No.|行の番号。
 （全体）|取得がアプリに与える影響 (Full GC・停止)・ヒープダンプの扱い (大きさ・個人情報)・ECS Exec・jcmd の接続・試験の長さ。
 項目|注意の観点。
 内容|注意の内容。
+@AUX|メモリリーク分析|総合判定・分析サマリー|総合判定・分析サマリー
+（全体）|テスト前後のクラス別ヒストグラムとヒープダンプを分析した総合判定・ヒープ全体の増減・最有力リーク疑い候補の要約。
+観点|要約の観点 (総合判定・分析対象・ヒープ全体・リーク疑い最有力候補・注意事項)。
+結果|総合判定バッジまたは集計値。
+詳細・所見|判定理由・対象ファイル状況・最有力候補一覧・警告。
+@AUX|メモリリーク分析|検出・分析対象ファイル一覧|検出・分析対象ファイル一覧
+（全体）|perf/ 配下から自動検出したヒストグラム (.txt) とヒープダンプ (.hprof / .hprof.gz) の一覧と、テスト前 (Before)・テスト後 (After) の判定結果。|ファイル名の before / after の位置が異なる場合も自動認識し、表記がない場合は日時順で前後を判定します。
+種別|ヒストグラム または ヒープダンプ。
+役割|比較に採用した役割 (テスト前 (Before) / テスト後 (After) / 参考（比較対象外） / 読込不可)。
+ファイル名|検出したファイル名。
+取得日時|HPROF ヘッダー・ファイル名・更新日時から取得した日時と出典。
+サイズ|ファイルの大きさ。
+合計オブジェクト / ヒープ|ファイル内の合計オブジェクト数とヒープ使用量。
+判定方法・備考|テスト前後の判定根拠や読み込みエラーの内容。
+@AUX|メモリリーク分析|メモリリーク疑い候補|メモリリーク疑い候補（プログラム・クラスファイル特定）
+（全体）|アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ミドルウェア資源クラス・ClassLoader 重複を横断評価し、リークの疑い度が高い順に並べた一覧。
+順位|疑い度と増加量に基づく優先順位。
+疑い度|■ 高 (リークの疑いが強い)・▲ 中 (要確認)・● 低 (参考) の 3 段階。
+種別|アプリ / 業務候補・Static 保持元・ThreadLocal 保持・肥大化コレクション・ミドルウェア / ライブラリ・ClassLoader 重複。
+プログラム / クラス名|リークが疑われるクラス名・Static フィールド・所有者名。
+浅い増加 (MB)|そのクラス単体 (Shallow Size) のテスト前後増加量 (MB)。
+保持増加 (MB)|そのオブジェクト / フィールド経由で解放できなくなっている全データ (Retained Size) の増加量 (MB)。
+増加個数|インスタンス数またはコレクション要素数の増加数。
+保持元経路・確認ポイント|GC ルートからの参照経路 (Path to GC Roots) と、該当ソースコードで確認すべきポイント。
+@AUX|メモリリーク分析|プログラム（ソースクラス）|プログラム（ソースクラス）・パッケージ別 増加集計
+（全体）|内部クラス ($Inner)・無名クラス ($1)・Lambda ($$Lambda)・配列 ([]) をトップレベルのソースクラス (.java ファイル単位) に集約した集計 (JDK 標準クラス・プリミティブ配列を除外)。
+順位|増加サイズ降順の順位。
+種別|アプリ / 業務候補 または ミドルウェア / ライブラリ。
+プログラム（ソースクラス）|トップレベルのソースクラス名 (.java ファイルに相当)。
+関連クラス数|そのプログラムに属する内部クラス・Lambda・配列クラスの合計数。
+テスト前 個数|テスト前の合計インスタンス数。
+テスト後 個数|テスト後の合計インスタンス数。
+テスト前 (MB)|テスト前の合計浅いサイズ (MB)。
+テスト後 (MB)|テスト後の合計浅いサイズ (MB)。
+増加 (MB)|テスト前後の合計浅いサイズ増減 (MB)。
+増加率|テスト前に対するサイズ増加率 (テスト前 0 の場合は「新規」)。
+パッケージ・内訳|パッケージ名と主な関連内部クラス。
+@AUX|メモリリーク分析|クラス別ヒストグラム 前後比較（アプリ|クラス別ヒストグラム 前後比較（アプリ・業務 / ミドルウェア上位）
+（全体）|JDK 標準クラスやプリミティブ配列を除き、アプリ固有クラスを優先してサイズ増加の大きい上位 50 クラスをテスト前後比較した表。
+順位|優先順位。
+疑い度|クラス単位のリーク疑い度 (■ 高 / ▲ 中 / ● 低)。
+種別|アプリ / 業務候補 または ミドルウェア / ライブラリ。
+クラス名|Java 形式にデコードしたクラス名。
+テスト前 個数|テスト前のインスタンス数。
+テスト後 個数|テスト後のインスタンス数。
+増加個数|テスト前後のインスタンス数増減。
+テスト前 (MB)|テスト前の浅いサイズ (MB)。
+テスト後 (MB)|テスト後の浅いサイズ (MB)。
+増加 (MB)|テスト前後の浅いサイズ増減 (MB)。
+増加率|テスト前に対するサイズ増加率。
+確認ポイント・備考|HPROF 由来の保持サイズ増減と、確認ポイント。
+@AUX|メモリリーク分析|クラス別ヒストグラム 前後比較（全クラス|クラス別ヒストグラム 前後比較（全クラス 増加量上位）
+（全体）|byte[]・String・HashMap$Node 等の JDK 標準クラス・配列を含む全クラスのうち、サイズ増加の大きい上位 50 クラス。
+順位|増加サイズ降順の順位。
+種別|アプリ / 業務候補・ミドルウェア / ライブラリ・JDK / 配列。
+モジュール|JDK モジュール名 (java.base 等)。アプリ・ライブラリクラスは「未名 (アプリ/ライブラリ)」。
+クラス名|Java 形式にデコードしたクラス名。
+テスト前 個数|テスト前のインスタンス数。
+テスト後 個数|テスト後のインスタンス数。
+増加個数|テスト前後のインスタンス数増減。
+テスト前 (MB)|テスト前の浅いサイズ (MB)。
+テスト後 (MB)|テスト後の浅いサイズ (MB)。
+増加 (MB)|テスト前後の浅いサイズ増減 (MB)。
+増加寄与率|ヒープ全体の増加サイズに対して、そのクラスの増加が占める割合。
+増加率・備考|増加率と、HPROF から特定した主な保持元クラス・フィールド。
+@AUX|メモリリーク分析|ヒープダンプ解析: 保持サイズ|ヒープダンプ解析: 保持サイズ（Retained Size）上位・Static 保持元
+（全体）|ヒープダンプの強参照 Dominator Tree から算出した、保持サイズ (Retained Size) の大きい Static フィールド・オブジェクトの上位一覧。|WeakReference / SoftReference を除外した強参照で算出します。
+順位|保持サイズ増加 (単一時点の場合は保持サイズ) 降順の順位。
+種別|保持元の分類 (アプリ / 業務候補・ミドルウェア / ライブラリ・JDK / 配列)。
+保持元オブジェクト / Static フィールド|保持元となっている Static フィールド (クラス名.フィールド名) またはオブジェクト。
+保持 前 (MB)|テスト前ヒープダンプでの保持サイズ (MB)。
+保持 後 (MB)|テスト後ヒープダンプでの保持サイズ (MB)。
+保持増加 (MB)|テスト前後の保持サイズ増減 (MB)。
+ヒープ占有率|到達可能ヒープ全体に対する保持サイズの割合。
+GC ルートからの参照経路（Path to GC Roots）|GC ルートからその保持元までの最短強参照経路。
+@AUX|メモリリーク分析|ヒープダンプ解析: 増加クラスの参照元|ヒープダンプ解析: 増加クラスの参照元（保持元クラス・フィールド）
+（全体）|サイズ増加の大きいクラスを直接保持しているクラス・フィールド名と、GC ルートからの参照経路の代表例。
+順位|対象クラスの増加量および参照サイズ順。
+保持元種別|直接参照元クラスの分類。
+増加クラス名|増加している対象クラス名 (byte[]・String・アプリクラス等)。
+増加 (MB)|対象クラスの浅いサイズ増加量 (MB)。
+直接参照元（保持クラス.フィールド）|対象クラスを直接保持しているクラス名とフィールド名。
+参照件数|そのクラス・フィールドから対象クラスへの参照本数。
+GC ルートからの参照経路（代表例）|GC ルートから対象クラスまでの代表的な最短強参照経路。
+@AUX|メモリリーク分析|肥大化コレクション検出|肥大化コレクション検出
+（全体）|要素数が多い (200 件以上) またはテスト前後で増加した Map / List / Queue 等のコレクション一覧と所有者。
+順位|保持サイズ・要素増加数順。
+コレクション型|java.util.HashMap・ConcurrentHashMap・ArrayList 等のコレクションクラス名。
+所有者（Static / 保持クラス.フィールド）|そのコレクションを保持している Static フィールドまたは親クラス・フィールド。
+要素数（前）|テスト前のコレクション要素数。
+要素数（後）|テスト後のコレクション要素数。
+要素増加数|テスト前後のコレクション要素数増減。
+保持 (MB)|そのコレクションが保持している合計サイズ (Retained Size、MB)。
+GC ルート経路・備考|GC ルートからそのコレクションまでの参照経路。
+@AUX|メモリリーク分析|ClassLoader・重複ロードクラス検出|ClassLoader・重複ロードクラス検出
+（全体）|同名クラスが複数の ClassLoader に重複ロードされているケースや、多数のクラスをロードしている ClassLoader の一覧。
+順位|重複度・保持サイズ順。
+検出種別|重複ロードクラス または ClassLoader。
+ClassLoader / 重複クラス名|重複ロードされているクラス名、または ClassLoader のクラス名。
+前|テスト前の重複度 (またはロード数)。
+後|テスト後の重複度 (またはロード数)。
+増加数|テスト前後の増加数。
+代表アプリクラス・確認ポイント|ロードしている代表的なアプリクラスと確認ポイント。
+@AUX|メモリリーク分析|Eclipse MAT での詳細確認コマンド|Eclipse MAT での詳細確認コマンド（参考）
+（全体）|検出した .hprof ファイルを Eclipse Memory Analyzer (MAT) でさらに詳細解析するための参考コマンド。
+No.|コマンド番号。
+コマンド（B 列をコピー）|実行するコマンド (B 列をコピー)。
+目的・注意|コマンドの用途と MAT のヒープ (-Xmx) 設定の注意。
 @META
 perf.version|収集に使った perf-metrics.sh の版。
 perf.start_time|収集を始めた時刻 (コンテナの時刻)。
@@ -12063,7 +15330,10 @@ RDS Proxy|アプリと DB の間で DB 接続をプールし、多重化する A
 クラス別ヒストグラム|jcmd <PID> GC.class_histogram の結果。クラスごとのインスタンスの数とバイト数の一覧で、時間をおいて比べると増え続けるクラスが分かります (-all を付けないと Full GC を伴います)。|メモリリーク調査
 OldObjectSample|JFR が抜き出して追跡する、長く生き残っているオブジェクトのサンプル (jdk.OldObjectSample)。JFR.dump の path-to-gc-roots=true で、GC ルートからの参照の経路も書き出します。|メモリリーク調査
 GC ルート|GC がたどり始める参照 (static フィールド・スレッドのスタック・JNI など)。ここから参照がつながっているオブジェクトは回収されません。|メモリリーク調査
-ヒープダンプ|ヒープの中のすべてのオブジェクトと参照をファイルにしたもの (jcmd <PID> GC.heap_dump)。Eclipse MAT で調べます。取る間 JVM が止まり、個人情報を含み得ます。|メモリリーク調査
+ヒープダンプ|ヒープの中のすべてのオブジェクトと参照をファイルにしたもの (jcmd <PID> GC.heap_dump)。Eclipse MAT や本ツールの -MemoryLeakAnalysis で調べます。取る間 JVM が止まり、個人情報を含み得ます。|メモリリーク調査・メモリリーク分析
+浅いサイズ（Shallow Size）|オブジェクト自体が消費するメモリサイズ。参照先のオブジェクト (配下の byte[] や String など) のサイズは含みません。|メモリリーク分析
+保持サイズ（Retained Size）|あるオブジェクトが GC で回収されたときに、連鎖的に解放されるすべてのオブジェクトの合計サイズ。小さなキャッシュ管理オブジェクトが数百 MB の配列を保持している場合、保持サイズに数百 MB と表れます。|メモリリーク分析
+Dominator Tree|ヒープ内の参照グラフから「あるオブジェクト X を経由しないと GC ルートに到達できないオブジェクト群」を木構造で表したもの。メモリリークの真の保持元 (解放を妨げている親) を特定できます。|メモリリーク分析
 サブプール|1 つの XA データソースの接続を、トランザクションに参加する用途と参加しない用途で分けて保管する場所です。max-pool-size が 20 なら合計保管上限は 40 本です。CSV の統計はデータソース全体の値です。|①DB接続プール・サマリー
 WaitCount の区間差分 (Δ)|前回の有効な計測から今回までに、接続取得を待ったリクエストの件数です。使用中 (InUseCount)・アクティブ (ActiveCount)・アイドル (IdleCount)・取得可能 (AvailableCount) は今回の計測時点の値です。|①DB接続プール・グラフ・サマリー
 区間|前回の取得から今回の取得までの間。累計のカウンタは前回からの増分 (Δ) を区間の値にします。値が取れなかった回は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。値が減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。|データシート全般
@@ -12867,15 +16137,15 @@ function Write-GuideBook($gwMans, $gwCmp, [string]$gwPath) {
     GwAdd $gwG '所見の重要度・詳細分析の評価の基準・データシートで強調表示される条件。' '■ 要対応・▲ 注意 の根拠を確かめる'
 
     # ==== 用語集 ====
-    $gwLeakOn = (@($gwMans | ForEach-Object { $_.Sheets } | Where-Object { $_.Name -eq 'メモリリーク調査' }).Count -gt 0)
+    $gwLeakOn = (@($gwMans | ForEach-Object { $_.Sheets } | Where-Object { $_.Name -in @('メモリリーク調査', 'メモリリーク分析') }).Count -gt 0)
     $gwG = Gd-New '用語集' @(30, 86, 44) $G_NAVY 'landscape'
     Gd-Title $gwG '用語集' 'レポートで使う用語です。'
     $gwRows = New-Object System.Collections.Generic.List[object]
     foreach ($gwR in $Gd.Glos) {
         # 「追加を推奨するメトリクス」の欄でだけ使う用語 (ECS Exec) は、欄が無いときは載せない
         if (-not $gwNeedOn -and ([string]$gwR[2]).Contains('追加を推奨するメトリクス')) { continue }
-        # 「メモリリーク調査」でだけ使う用語は、そのシートのあるブックが無いときは載せない
-        if (-not $gwLeakOn -and ([string]$gwR[2]).Contains('メモリリーク調査')) { continue }
+        # 「メモリリーク調査」「メモリリーク分析」でだけ使う用語は、それらのシートのあるブックが無いときは載せない
+        if (-not $gwLeakOn -and (([string]$gwR[2]).Contains('メモリリーク調査') -or ([string]$gwR[2]).Contains('メモリリーク分析'))) { continue }
         $gwRows.Add(@([string]$gwR[0], (GwNeed ([string]$gwR[1])), [string]$gwR[2]))
     }
     Gd-Table $gwG @(@('用語', 'key', 1), @('説明', 'text', 1), @('主なシート', 'small', 1)) $gwRows 0 $true $true
@@ -12898,6 +16168,7 @@ function Write-GuideBook($gwMans, $gwCmp, [string]$gwPath) {
     if ($NoRecommendedMetrics) { $gwKv.Add(@('追加を推奨するメトリクス', 'サマリーに出力していません (-NoRecommendedMetrics)。', $false)) }
     if ($script:ChartTimeUnitEff -ne 'auto') { $gwKv.Add(@('グラフ横軸の時間単位', ((Get-ChartTimeUnitLabel $script:ChartTimeUnitEff) + ' (-ChartTimeUnit ' + $script:ChartTimeUnitEff + ')'), $false)) }
     if ($NoTxSeparatePool -ne 'auto') { $gwKv.Add(@('XA 接続プールの出力条件', ('no-tx-separate-pool=' + $NoTxSeparatePool), $false)) }
+    if ($MemoryLeakAnalysis) { $gwKv.Add(@('メモリリーク調査の実行', '有効 (-MemoryLeakAnalysis: 対象ファイルがあるコンテナに「メモリリーク分析」シートを出力)。', $false)) }
     if ($gwMulti) { $gwKv.Add(@('「ブック」の列', 'その項目があるブックの数 / 作成したタスクのブックの数。ブックによって元のデータが違うため、一部のブックにしか無い項目もあります。', $false)) }
     Gd-KV $gwG $gwKv
     Gd-Heading $gwG 'この説明書のシート'
@@ -13008,12 +16279,50 @@ function Get-CsvTimeRangeFromStream([IO.Stream]$stream, [double]$recOffset, [str
 
 $InspectTsOrder = @('cpu_sched.csv', 'cli_jvm.csv', 'jvm_jstat_gc.csv', 'cli_datasource.csv') + @($TsNames | Where-Object { @('cpu_sched', 'cli_jvm', 'jvm_jstat_gc', 'cli_datasource') -notcontains $_ } | ForEach-Object { $_ + '.csv' })
 
-function Inspect-PerfDirEntryMap($fileMap, [string]$dirInZip, [string]$arcLabel, [bool]$hasJfrFiles) {
+function Test-ZipEntryIsHistogram($entry) {
+    $es = $null; $sr = $null
+    try {
+        $es = $entry.Open()
+        $sr = New-Object IO.StreamReader($es, $Utf8, $true)
+        $sawHeader = $false
+        for ($li = 0; $li -lt 35; $li++) {
+            $ln = $sr.ReadLine()
+            if ($null -eq $ln) { break }
+            if ($ln -match '^\s*num\s+#instances\s+#bytes\b') { $sawHeader = $true; continue }
+            if ($ln -match '^\s*(\d+):\s+\d+\s+\d+\s+\S+') {
+                if ($sawHeader -or $Matches[1] -eq '1') { return $true }
+            }
+        }
+    } catch { } finally {
+        if ($null -ne $sr) { $sr.Dispose() }
+        if ($null -ne $es) { $es.Dispose() }
+    }
+    return $false
+}
+
+function Test-EntryMapLeakFiles($fileMap, $subLeakMap = $null) {
+    $hasHisto = $false; $hasHprof = $false
+    foreach ($fm in @($fileMap, $subLeakMap)) {
+        if ($null -eq $fm) { continue }
+        foreach ($fk in $fm.Keys) {
+            if ($fk.EndsWith('.hprof') -or $fk.EndsWith('.hprof.gz')) { $hasHprof = $true }
+            elseif (-not $hasHisto -and $fk.EndsWith('.txt') -and $fk -ne 'jvm_info.txt') {
+                if (Test-ZipEntryIsHistogram $fm[$fk]) { $hasHisto = $true }
+            }
+        }
+        if ($hasHisto -and $hasHprof) { break }
+    }
+    return [pscustomobject]@{ HasHisto = $hasHisto; HasHprof = $hasHprof }
+}
+
+function Inspect-PerfDirEntryMap($fileMap, [string]$dirInZip, [string]$arcLabel, [bool]$hasJfrFiles, $subLeakMap = $null) {
     $hasDataFile = $false
     foreach ($df in $DataFiles) {
         if ($fileMap.ContainsKey($df)) { $hasDataFile = $true; break }
     }
-    if (-not $hasDataFile) { return $null }
+    $lkInfo = Test-EntryMapLeakFiles $fileMap $subLeakMap
+    $hasLeakAny = ($lkInfo.HasHisto -or $lkInfo.HasHprof)
+    if (-not $hasDataFile -and -not $hasLeakAny) { return $null }
 
     $meta = [ordered]@{}
     if ($fileMap.ContainsKey('perf_meta.csv')) {
@@ -13035,7 +16344,7 @@ function Inspect-PerfDirEntryMap($fileMap, [string]$dirInZip, [string]$arcLabel,
         }
     }
     if (-not $hasTsData) {
-        if (-not ($ConvertJfr -and $hasJfrFiles)) { return $null }
+        if (-not ($ConvertJfr -and $hasJfrFiles) -and -not $hasLeakAny) { return $null }
     }
 
     $st = Resolve-StartTimeFromCpuRange $cpuTr $meta
@@ -13054,11 +16363,34 @@ function Inspect-PerfDirEntryMap($fileMap, [string]$dirInZip, [string]$arcLabel,
         MaxEp = $maxEp
         PeriodSrc = $periodSrc
         RecOffset = $recOffset
+        HasLeakHisto = $lkInfo.HasHisto
+        HasLeakHprof = $lkInfo.HasHprof
     }
 }
 
 function Inspect-PerfDirOnDisk([string]$dir, [string]$label) {
-    if (-not (Test-PerfDir $dir)) { return $null }
+    $hasLeakHisto = $false; $hasLeakHprof = $false
+    foreach ($sd in @($dir, (Join-Path $dir 'leak'))) {
+        if (-not (Test-Path -LiteralPath $sd -PathType Container)) { continue }
+        foreach ($fi in @(Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue)) {
+            $fl = $fi.Name.ToLowerInvariant()
+            if ($fl.EndsWith('.hprof') -or $fl.EndsWith('.hprof.gz')) { $hasLeakHprof = $true }
+            elseif (-not $hasLeakHisto -and $fl.EndsWith('.txt') -and $fl -ne 'jvm_info.txt') {
+                $sr = $null
+                try {
+                    $sr = New-Object IO.StreamReader($fi.FullName, $Utf8, $true)
+                    $sawH = $false
+                    for ($li = 0; $li -lt 35; $li++) {
+                        $ln = $sr.ReadLine(); if ($null -eq $ln) { break }
+                        if ($ln -match '^\s*num\s+#instances\s+#bytes\b') { $sawH = $true; continue }
+                        if ($ln -match '^\s*(\d+):\s+\d+\s+\d+\s+\S+' -and ($sawH -or $Matches[1] -eq '1')) { $hasLeakHisto = $true; break }
+                    }
+                } catch { } finally { if ($null -ne $sr) { $sr.Dispose() } }
+            }
+        }
+    }
+    $hasLeakAny = ($hasLeakHisto -or $hasLeakHprof)
+    if (-not (Test-PerfDir $dir) -and -not $hasLeakAny) { return $null }
     $meta = Read-Meta $dir
     $recOffset = Get-RecOffsetFromMeta $meta
     $hasTsData = $false; $minEp = $null; $maxEp = $null; $periodSrc = ''
@@ -13076,7 +16408,7 @@ function Inspect-PerfDirOnDisk([string]$dir, [string]$label) {
     if (-not $hasTsData) {
         $jfrDir = Join-Path $dir 'jfr'
         $hasJfr = $ConvertJfr -and (Test-Path -LiteralPath (Join-Path $jfrDir 'PerfJfrCsv.java')) -and (@(Get-ChildItem -LiteralPath $jfrDir -Recurse -File -Filter '*.jfr' -ErrorAction SilentlyContinue).Count -gt 0)
-        if (-not $hasJfr) { return $null }
+        if (-not $hasJfr -and -not $hasLeakAny) { return $null }
     }
     $who = Get-Who $meta $dir $label
     return [pscustomobject]@{
@@ -13087,6 +16419,8 @@ function Inspect-PerfDirOnDisk([string]$dir, [string]$label) {
         MaxEp = $maxEp
         PeriodSrc = $periodSrc
         RecOffset = $recOffset
+        HasLeakHisto = $hasLeakHisto
+        HasLeakHprof = $hasLeakHprof
     }
 }
 
@@ -13178,17 +16512,29 @@ function Inspect-ZipArchive([IO.Compression.ZipArchive]$za, [string]$arcLabel, [
     }
 
     $perfParents = @{}
+    $seenPerfDirs = @{}
     foreach ($dir in ($dirFiles.Keys | Sort-Object)) {
         $fmap = $dirFiles[$dir]
         $hasData = $false
         foreach ($df in $DataFiles) { if ($fmap.ContainsKey($df)) { $hasData = $true; break } }
-        if (-not $hasData) { continue }
+        $subLeakKey = $(if ($dir -eq '') { 'leak' } else { $dir + '/leak' })
+        $subLeakMap = $(if ($dirFiles.ContainsKey($subLeakKey)) { $dirFiles[$subLeakKey] } else { $null })
+        if (-not $hasData) {
+            # perf/leak/ のサブディレクトリは親ディレクトリ側で扱う
+            $ps0 = $dir.LastIndexOf('/')
+            $pdir0 = $(if ($ps0 -ge 0) { $dir.Substring(0, $ps0) } else { '' })
+            $leaf0 = $(if ($ps0 -ge 0) { $dir.Substring($ps0 + 1) } else { $dir })
+            if ($leaf0.ToLowerInvariant() -eq 'leak' -and $seenPerfDirs.ContainsKey($pdir0)) { continue }
+            $lk0 = Test-EntryMapLeakFiles $fmap $null
+            if (-not ($lk0.HasHisto -or $lk0.HasHprof)) { continue }
+        }
+        $seenPerfDirs[$dir] = $true
         $ps = $dir.LastIndexOf('/')
         $pdir = $(if ($ps -ge 0) { $dir.Substring(0, $ps) } else { '' })
         if (-not $perfParents.ContainsKey($pdir)) { $perfParents[$pdir] = New-Object System.Collections.Generic.List[string] }
         $perfParents[$pdir].Add($dir)
         $hasJfr = ($jfrJavaDirs.ContainsKey($dir) -and $jfrFileDirs.ContainsKey($dir))
-        $tk = Inspect-PerfDirEntryMap $fmap $dir $arcLabel $hasJfr
+        $tk = Inspect-PerfDirEntryMap $fmap $dir $arcLabel $hasJfr $subLeakMap
         if ($null -ne $tk) { $tasks.Add($tk) }
     }
 
@@ -13452,8 +16798,14 @@ function Get-SelectionAggregate($selectedZips, [bool]$useRecorded = $false) {
     $compSvcMap = [ordered]@{}
     $unknownSvcCount = 0
     $minDt = $null; $maxDt = $null
+    $leakHistoTasks = 0; $leakHprofTasks = 0; $leakAnyTasks = 0
 
     foreach ($tk in $dedup) {
+        $hasH = ($null -ne $tk.PSObject.Properties['HasLeakHisto'] -and [bool]$tk.HasLeakHisto)
+        $hasD = ($null -ne $tk.PSObject.Properties['HasLeakHprof'] -and [bool]$tk.HasLeakHprof)
+        if ($hasH) { $leakHistoTasks++ }
+        if ($hasD) { $leakHprofTasks++ }
+        if ($hasH -or $hasD) { $leakAnyTasks++ }
         $c = $tk.Who.Comp
         $cDisp = $(if ($c -eq 'front') { 'フロント' } elseif ($c -eq 'back') { 'バック' } elseif ($c -ne '') { $c } else { '不明' })
         if ($c -ne '' -and -not $compSet.Contains($c)) { $compSet.Add($c) }
@@ -13516,6 +16868,9 @@ function Get-SelectionAggregate($selectedZips, [bool]$useRecorded = $false) {
         MinDt = $minDt
         MaxDt = $maxDt
         PeriodText = $periodText
+        LeakHistoTasks = $leakHistoTasks
+        LeakHprofTasks = $leakHprofTasks
+        LeakAnyTasks = $leakAnyTasks
     }
 }
 
@@ -13536,7 +16891,8 @@ function Test-InteractiveOptions(
     [string]$chartTimeUnit = 'auto',
     [string]$noTxSeparatePool = 'auto',
     $premiseText = $null,
-    [bool]$memoryLeakGuide = $false
+    [bool]$memoryLeakGuide = $false,
+    [bool]$memoryLeakAnalysis = $false
 ) {
     $fail = {
         param([string]$msg, [string]$field)
@@ -13629,6 +16985,7 @@ function Test-InteractiveOptions(
             NoTxSeparatePool = $noTxSeparatePool.ToLowerInvariant()
             Premise = $pv.Premise
             MemoryLeakGuide = $memoryLeakGuide
+            MemoryLeakAnalysis = $memoryLeakAnalysis
         }
     }
 }
@@ -14456,6 +17813,35 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
     [void]$g10.Inner.Controls.Add($fl10)
     [void]$stack.Controls.Add($g10.Box)
 
+    # --- 11. メモリリーク調査の実行 (-MemoryLeakAnalysis)。実ファイルのヒストグラム・ヒープダンプ分析 ---
+    $g11 = New-OptGroup '11. メモリリーク調査の実行 (-MemoryLeakAnalysis)'
+    $l11 = New-Object System.Windows.Forms.Label
+    $lkAny = $(if ($null -ne $agg.PSObject.Properties['LeakAnyTasks']) { [int]$agg.LeakAnyTasks } else { 0 })
+    $lkHst = $(if ($null -ne $agg.PSObject.Properties['LeakHistoTasks']) { [int]$agg.LeakHistoTasks } else { 0 })
+    $lkHpr = $(if ($null -ne $agg.PSObject.Properties['LeakHprofTasks']) { [int]$agg.LeakHprofTasks } else { 0 })
+    $lkStatusLine = $(if ($lkAny -gt 0) {
+            "選択中データ内の検出状況: 計 {0} タスクで対象ファイルを検出（ヒストグラム {1} / ヒープダンプ {2}）" -f $lkAny, $lkHst, $lkHpr
+        } else {
+            '選択中データ内の検出状況: 対象ファイル（ヒストグラム .txt / ヒープダンプ .hprof）は未検出'
+        })
+    $l11.Text = "perf 配下の GC.class_histogram (.txt) と GC.heap_dump (.hprof) を取得・分析し、`nメモリリーク疑いのあるプログラム・クラスを確認できる「メモリリーク分析」シートを出力しますか？`n（対象ファイルがあるコンテナにのみシートを出力します。ファイルサイズが大きい場合は処理に時間がかかります）`n" + $lkStatusLine
+    $l11.AutoSize = $true
+    [void]$g11.Inner.Controls.Add($l11)
+    $fl11 = New-FlowRow
+    $rbLeakAnaNo = New-Object System.Windows.Forms.RadioButton
+    $rbLeakAnaNo.Text = '実行しない（既定）'
+    $rbLeakAnaNo.AutoSize = $true
+    $rbLeakAnaNo.Margin = New-Object System.Windows.Forms.Padding(4, 3, 20, 3)
+    $rbLeakAnaYes = New-Object System.Windows.Forms.RadioButton
+    $rbLeakAnaYes.Text = '実行する（対象コンテナに「メモリリーク分析」シートを出力）'
+    $rbLeakAnaYes.AutoSize = $true
+    $rbLeakAnaYes.Margin = New-Object System.Windows.Forms.Padding(4, 3, 8, 3)
+    $initLeakAna = $(if ($state.ContainsKey('MemoryLeakAnalysis')) { [bool]$state.MemoryLeakAnalysis } else { $false })
+    if ($initLeakAna) { $rbLeakAnaYes.Checked = $true } else { $rbLeakAnaNo.Checked = $true }
+    [void]$fl11.Controls.AddRange(@($rbLeakAnaNo, $rbLeakAnaYes))
+    [void]$g11.Inner.Controls.Add($fl11)
+    [void]$stack.Controls.Add($g11.Box)
+
     [void]$pnlScroll.Controls.Add($stack)
 
     # Dock order: Fill first, then Bottom, then Top
@@ -14488,6 +17874,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
             NoTxSeparatePool = $selPool
             PremiseText = (& $c.CapturePremise $c)
             MemoryLeakGuide = $c.RbLeakYes.Checked
+            MemoryLeakAnalysis = $c.RbLeakAnaYes.Checked
         }
     }
     # 構成の前提の入力欄 → Test-PremiseInput に渡す文字 (ConvertTo-PremiseText と同じ形)
@@ -14528,7 +17915,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
         $st = & $c.CaptureState $c
         return Test-InteractiveOptions $c.Agg.AvailableServices $st.SelectedServices $st.LatestPerService `
             $st.IncreaseMaxRows $st.MaxRowsText $c.DefaultMaxRows $st.CreateItemGuide $st.IncludeRecommendedMetrics `
-            $st.SpecifyTimeRange $st.From $st.To $c.Agg.MinDt $c.Agg.MaxDt $st.ChartTimeUnit $st.NoTxSeparatePool $st.PremiseText $st.MemoryLeakGuide
+            $st.SpecifyTimeRange $st.From $st.To $c.Agg.MinDt $c.Agg.MaxDt $st.ChartTimeUnit $st.NoTxSeparatePool $st.PremiseText $st.MemoryLeakGuide $st.MemoryLeakAnalysis
     }
 
     $ctx = @{
@@ -14546,6 +17933,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
         PreProxy = $cbProxy; PreShared = $cbShared; PreGlobal = $cbGlobal
         PreToggle = $preToggle; CapturePremise = $capturePremise; ApplyPremise = $applyPremise
         RbLeakYes = $rbLeakYes; RbLeakNo = $rbLeakNo
+        RbLeakAnaYes = $rbLeakAnaYes; RbLeakAnaNo = $rbLeakAnaNo
         BtnBack = $btnBack; BtnRun = $btnRun; BtnCancel = $btnCancel
         CaptureState = $captureState; ValidateAndCollect = $validateAndCollect
         ResultOptions = $null; CapturedState = $null
@@ -14723,7 +18111,8 @@ function New-InteractiveInitialState(
     [string]$chartTimeUnit = 'auto',
     [string]$noTxSeparatePool = 'auto',
     [bool]$noPremise = $false,
-    [bool]$memoryLeakGuide = $false
+    [bool]$memoryLeakGuide = $false,
+    [bool]$memoryLeakAnalysis = $false
 ) {
     $hasBound = ($null -ne $boundParams)
     $initLatest = $(if ($hasBound -and $boundParams.ContainsKey('LatestPerService')) { $latestPerService } else { $DefaultInteractiveLatestPerService })
@@ -14750,6 +18139,8 @@ function New-InteractiveInitialState(
         PremiseText = (ConvertTo-PremiseText $(if ($noPremise) { New-DisabledPremise } else { New-DefaultPremise }))
         # メモリリーク調査の追記 (出力条件画面の 10.)。既定は「追記しない」(-MemoryLeakGuide のときは「追記する」)
         MemoryLeakGuide = $memoryLeakGuide
+        # メモリリーク調査の実行 (出力条件画面の 11.)。既定は「実行しない」(-MemoryLeakAnalysis のときは「実行する」)
+        MemoryLeakAnalysis = $memoryLeakAnalysis
     }
 }
 
@@ -14818,6 +18209,7 @@ function New-DigestPayload($d) {
         findings = $d.Find
         ana = $d.Ana
         premise = $(if ($d.PSObject.Properties['Premise']) { $d.Premise } else { $null })
+        leakAna = $(if ($d.PSObject.Properties['LeakAna']) { $d.LeakAna } else { $null })
     }
 }
 function ConvertFrom-JsonStrict([string]$json) {
@@ -14945,6 +18337,8 @@ function ConvertFrom-TaskDigestJson([string]$json) {
         UseRecorded = [bool](Get-NodeProp $root 'useRecorded')
         # 構成の前提 (3.10.0 から。以前のブックには無い = $null)
         Premise = (ConvertTo-PsNote (Get-NodeProp $root 'premise'))
+        # メモリリーク分析の要約 (3.12.0 から。対象外・以前のブックは $null)
+        LeakAna = (ConvertTo-PsNote (Get-NodeProp $root 'leakAna'))
     }
 }
 # 比較用の情報もシートと同じ一時ブック内に書き、すべての書き込みが成功してから公開する。
@@ -15488,7 +18882,7 @@ if (-not [string]::IsNullOrWhiteSpace($SummaryFrom)) {
 $InputPaths = @()
 $InputLabels = @()
 if ($InteractiveMode) {
-    $initState = New-InteractiveInitialState $BootBoundParams $SvcSel $LatestPerService $MaxRows ([bool]$NoItemGuide) ([bool]$NoRecommendedMetrics) $From $To $ChartTimeUnit $NoTxSeparatePool ([bool]$NoPremise) ([bool]$MemoryLeakGuide)
+    $initState = New-InteractiveInitialState $BootBoundParams $SvcSel $LatestPerService $MaxRows ([bool]$NoItemGuide) ([bool]$NoRecommendedMetrics) $From $To $ChartTimeUnit $NoTxSeparatePool ([bool]$NoPremise) ([bool]$MemoryLeakGuide) ([bool]$MemoryLeakAnalysis)
     $effOutPreview = $OutputPath
     if (-not [IO.Path]::IsPathRooted($effOutPreview)) { $effOutPreview = Join-Path (Get-Location).ProviderPath $effOutPreview }
     $wiz = Show-InteractiveWizard $DefaultInputDir $effOutPreview $initState ([bool]$UseRecordedTime)
@@ -15514,6 +18908,7 @@ if ($InteractiveMode) {
     $NoTxSeparatePool = [string]$wiz.Options.NoTxSeparatePool
     if ($null -ne $wiz.Options.PSObject.Properties['Premise'] -and $null -ne $wiz.Options.Premise) { $script:Premise = $wiz.Options.Premise; $script:CmpPremise = $script:Premise }
     if ($null -ne $wiz.Options.PSObject.Properties['MemoryLeakGuide']) { $MemoryLeakGuide = [switch]([bool]$wiz.Options.MemoryLeakGuide) }
+    if ($null -ne $wiz.Options.PSObject.Properties['MemoryLeakAnalysis']) { $MemoryLeakAnalysis = [switch]([bool]$wiz.Options.MemoryLeakAnalysis) }
 
     Write-Info ('選択した zip: ' + ((@($wiz.SelectedZips | ForEach-Object { $_.RelPath })) -join ', '))
     Write-Info ('出力先: ' + $effOutPreview)
@@ -15524,12 +18919,15 @@ if ($InteractiveMode) {
         ' / 追加推奨メトリクス ' + $(if ($NoRecommendedMetrics) { '出力しない' } else { '出力する' }) +
         $(if ($From -ne '' -or $To -ne '') { ' / 期間 ' + (Get-RangeArgText) } else { ' / 期間 全期間' }) +
         ' / グラフ時間軸 ' + (Get-ChartTimeUnitLabel $ChartTimeUnit) + ' / no-tx-separate-pool ' + $NoTxSeparatePool +
-        ' / メモリリーク調査 ' + $(if ($MemoryLeakGuide) { '追記する' } else { '追記しない' }))
+        ' / メモリリーク追記 ' + $(if ($MemoryLeakGuide) { '追記する' } else { '追記しない' }) +
+        ' / メモリリーク調査 ' + $(if ($MemoryLeakAnalysis) { '実行する' } else { '実行しない' }))
 } else {
     $InputPaths = @($InputPath)
 }
 Write-Info (Format-PremiseSummary $script:Premise)
 if ($MemoryLeakGuide) { Write-Info 'メモリリーク調査: サマリーに「メモリリークの兆候」「原因のプログラムを特定するために必要なメトリクス」を追記し、「メモリリーク調査」シートを追加します (-MemoryLeakGuide)。' }
+if ($MemoryLeakAnalysis) { Write-Info 'メモリリーク調査の実行: perf/ 配下の GC.class_histogram (.txt) と GC.heap_dump (.hprof / .hprof.gz) を自動分析し、対象コンテナのブックに「メモリリーク分析」シートを追加します (-MemoryLeakAnalysis)。' }
+$script:LeakAnalyzedTasks = 0
 $script:ChartTimeUnitEff = $ChartTimeUnit
 
 $totalSw = [Diagnostics.Stopwatch]::StartNew()
@@ -15654,6 +19052,9 @@ try {
             $failedList.Add('項目説明書')
             Write-Warning ("項目説明書を作成できませんでした: {0}" -f $_.Exception.Message)
         }
+    }
+    if ($MemoryLeakAnalysis -and $script:LeakAnalyzedTasks -eq 0 -and $script:Created.Count -gt 0) {
+        Write-Warning 'メモリリーク調査の実行 (-MemoryLeakAnalysis) が有効でしたが、対象ファイル (GC.class_histogram / GC.heap_dump) が見つかったコンテナはありませんでした。'
     }
     if ($multi) { Write-Info ("完了: {0} 個のブックを作成しました{1}" -f $script:Created.Count, $(if ($failedList.Count -gt 0) { '。' + $failedList.Count + ' 個は作成できませんでした' } else { '' })) }
     $finMsg = $(if ($script:Created.Count -gt 0) {

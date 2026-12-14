@@ -551,6 +551,60 @@ try {
         Ok ($ctxLB.RbLeakYes.Checked -and -not $ctxLB.RbLeakNo.Checked) 'Step 2 memory leak guide choice survives Back (rebuilt form)'
     } finally { $ctxLB.Form.Dispose() }
 
+    Write-Host '== 5b3. Memory leak analysis (-MemoryLeakAnalysis): options, zip detection, initial state and dialog group 11'
+    $vLa0 = Test-InteractiveOptions @('sf-api') @('sf-api') 6 $false '' 200000 $false $false $false '' '' $minD $maxD
+    $vLa1 = Test-InteractiveOptions @('sf-api') @('sf-api') 6 $false '' 200000 $false $false $false '' '' $minD $maxD 'auto' 'auto' $null $false $true
+    Ok ($vLa0.Valid -and $vLa0.Options.MemoryLeakAnalysis -eq $false -and $vLa1.Valid -and $vLa1.Options.MemoryLeakAnalysis -eq $true) 'Test-InteractiveOptions: MemoryLeakAnalysis is off by default and on when requested'
+    $stLa0 = New-InteractiveInitialState @{} @() 0 200000 $false $false '' ''
+    $stLa1 = New-InteractiveInitialState @{ MemoryLeakAnalysis = $true } @() 0 200000 $false $false '' '' 'auto' 'auto' $false $false $true
+    Ok ($stLa0.MemoryLeakAnalysis -eq $false -and $stLa1.MemoryLeakAnalysis -eq $true) 'New-InteractiveInitialState: memory leak analysis off by default, on with -MemoryLeakAnalysis'
+    Ok ($agg.LeakAnyTasks -eq 0 -and $agg.LeakHistoTasks -eq 0 -and $agg.LeakHprofTasks -eq 0) 'Get-SelectionAggregate reports 0 leak files for standard metric-only zips'
+    # Build a zip containing 2 tasks: taskA has histogram + hprof, taskB has neither
+    $leakStage = Join-Path $work 'stage_leak_zip'
+    $pLeakA = Join-Path $leakStage 'front\logs\intra-web\mid\leaktask01\perf'
+    $pLeakB = Join-Path $leakStage 'front\logs\intra-web\mid\leaktask02\perf'
+    Copy-Perf $pLeakA 'front' 'intra-web' 'leaktask01'
+    Copy-Perf $pLeakB 'front' 'intra-web' 'leaktask02'
+    foreach ($pTmp in @($pLeakA, $pLeakB)) {
+        foreach ($f in (Get-ChildItem -LiteralPath $pTmp)) { if ($SIX -notcontains $f.Name) { Remove-Item -LiteralPath $f.FullName -Recurse -Force } }
+    }
+    [IO.File]::WriteAllText((Join-Path $pLeakA 'before_heap_histogram_20261214_100000.txt'), " num     #instances         #bytes  class name`n-------------------------------------------------------`n   1:           100           4096  com.example.App`nTotal           100           4096`n", $Utf8NoBom)
+    [IO.File]::WriteAllBytes((Join-Path $pLeakA 'heap_20261214_100500_after.hprof'), ([Text.Encoding]::ASCII.GetBytes("JAVA PROFILE 1.0.2") + [byte[]]@(0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0)))
+    $leakZipPath = Join-Path $work 'leak_detect_test.zip'
+    New-TestZip $leakStage $leakZipPath
+    $zLeakInfo = Inspect-PerfZipFile $leakZipPath $work
+    $aggLeak = Get-SelectionAggregate @($zLeakInfo)
+    Ok ($aggLeak.LeakAnyTasks -eq 1 -and $aggLeak.LeakHistoTasks -eq 1 -and $aggLeak.LeakHprofTasks -eq 1) ('Get-SelectionAggregate detects histogram + hprof in 1 of 2 tasks (any=' + $aggLeak.LeakAnyTasks + ', histo=' + $aggLeak.LeakHistoTasks + ', hprof=' + $aggLeak.LeakHprofTasks + ')')
+    $UNFOUND_LBL = U 0x672A, 0x691C, 0x51FA
+    $ctxLA = New-ReportOptionsForm @($zLeakInfo) $aggLeak $stLa0 $outDirPreview $false
+    try {
+        $ctxLA.Form.Opacity = 0; $ctxLA.Form.ShowInTaskbar = $false; $ctxLA.Form.TopMost = $false
+        $ctxLA.Form.Show(); [System.Windows.Forms.Application]::DoEvents()
+        $gLeakAna = $ctxLA.RbLeakAnaYes.Parent.Parent.Parent
+        Ok ($gLeakAna -is [System.Windows.Forms.GroupBox] -and $gLeakAna.Text.StartsWith('11. ') -and $gLeakAna.Text.Contains('-MemoryLeakAnalysis')) 'Step 2 group 11 is the memory leak analysis (-MemoryLeakAnalysis)'
+        Ok ($ctxLA.RbLeakAnaNo.Checked -and -not $ctxLA.RbLeakAnaYes.Checked -and $ctxLA.RbLeakAnaNo.Text.Contains($DEFAULT_LBL) -and -not $ctxLA.RbLeakAnaYes.Text.Contains($DEFAULT_LBL)) 'Step 2 memory leak analysis defaults to Do Not Run with default label'
+        $lLeakAna = @($gLeakAna.Controls[0].Controls | Where-Object { $_ -is [System.Windows.Forms.Label] })[0]
+        Ok ((Test-CtrlInForm $ctxLA.Form $ctxLA.BtnRun) -and $null -ne $lLeakAna -and $lLeakAna.Right -le $gLeakAna.ClientSize.Width) 'Step 2 (memory leak analysis) footer buttons inside client area and group 11 label fits the group'
+        Ok ($null -ne $lLeakAna -and -not $lLeakAna.Text.Contains($UNFOUND_LBL) -and $lLeakAna.Text.Contains('1')) 'Step 2 group 11 displays detected task count when leak files exist'
+        $rLA0 = & $ctxLA.ValidateAndCollect $ctxLA
+        Ok ($rLA0.Valid -and $rLA0.Options.MemoryLeakAnalysis -eq $false) 'Step 2 untouched group 11 yields MemoryLeakAnalysis = false'
+        $ctxLA.RbLeakAnaYes.Checked = $true
+        $rLA1 = & $ctxLA.ValidateAndCollect $ctxLA
+        Ok ($rLA1.Valid -and $rLA1.Options.MemoryLeakAnalysis -eq $true) 'Step 2 choosing Run yields MemoryLeakAnalysis = true'
+        $stLaBack = & $ctxLA.CaptureState $ctxLA
+        Ok ($stLaBack.MemoryLeakAnalysis -eq $true) 'Step 2 captured state keeps the memory leak analysis choice'
+    } finally { $ctxLA.Form.Close(); $ctxLA.Form.Dispose() }
+    $ctxLANone = New-ReportOptionsForm @($zFront, $zBack) $agg $stLa0 $outDirPreview $false
+    try {
+        $gLA0 = $ctxLANone.RbLeakAnaYes.Parent.Parent.Parent
+        $lLA0 = @($gLA0.Controls[0].Controls | Where-Object { $_ -is [System.Windows.Forms.Label] })[0]
+        Ok ($null -ne $lLA0 -and $lLA0.Text.Contains($UNFOUND_LBL)) 'Step 2 group 11 displays not-detected status when selected zips have no leak files'
+    } finally { $ctxLANone.Form.Dispose() }
+    $ctxLAB = New-ReportOptionsForm @($zLeakInfo) $aggLeak $stLaBack $outDirPreview $false
+    try {
+        Ok ($ctxLAB.RbLeakAnaYes.Checked -and -not $ctxLAB.RbLeakAnaNo.Checked) 'Step 2 memory leak analysis choice survives Back (rebuilt form)'
+    } finally { $ctxLAB.Form.Dispose() }
+
     Write-Host '== 5c. ChartTimeUnit normalization and X-Scale calculation (auto/1h/3h/6h/12h)'
     Ok ((Normalize-ChartTimeUnit '') -eq 'auto' -and (Normalize-ChartTimeUnit $AUTO_LBL) -eq 'auto' -and (Normalize-ChartTimeUnit '1') -eq '1h' -and (Normalize-ChartTimeUnit ('3' + $HOUR_LBL + $UNIT_LBL)) -eq '3h' -and (Normalize-ChartTimeUnit $FW6_HOUR) -eq '6h' -and (Normalize-ChartTimeUnit '12H') -eq '12h' -and (Normalize-ChartTimeUnit '2h') -eq '') 'Normalize-ChartTimeUnit handles canonical, numeric, Japanese, full-width, and invalid values'
     $script:TMin = ([DateTime]::new(2026, 10, 24, 23, 11, 45)).ToOADate()

@@ -147,7 +147,8 @@ perf/ ディレクトリ (または pack の tar、perf/ を zip にまとめた
 サマリーの「追加を推奨するメトリクス」欄 (`-NoRecommendedMetrics`、既定は出力しない)・時刻範囲 (`-From` / `-To`)・
 グラフ横軸の時間単位 (`-ChartTimeUnit`、既定は自動、1時間 / 3時間 / 6時間 / 12時間単位に切替可)・
 XA 接続プールの `no-tx-separate-pool` (`-NoTxSeparatePool`)・**構成の前提** (評価項目・概要の記載に使う ECS・JVM・ALB・DB の構成。下の「構成の前提 (3.10.0)」。既定値を初期表示し、変更した値でレポートを作成)・
-**メモリリーク調査の追記** (`-MemoryLeakGuide`、既定は追記しない。下の「メモリリーク調査 (3.11.0)」) を指定でき、
+**メモリリーク調査の追記** (`-MemoryLeakGuide`、既定は追記しない。下の「メモリリーク調査 (3.11.0)」)・
+**メモリリーク調査の実行** (`-MemoryLeakAnalysis`、既定は実行しない。下の「メモリリーク分析 (3.12.0)」) を指定でき、
 既定で同階層の `report\output` にレポートを出力します。レポート出力処理中はコンソールに進捗率 (`[進捗 0%～100%]` およびプログレスバー) を表示します。
 
 ```powershell
@@ -262,11 +263,12 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 | `-NoItemGuide` | 項目説明書 (`perf_item_guide_*.xlsx`、2-6) を作らない (CLI 直接実行時の省略時は作成する。対話モードの出力条件画面では既定は作成しない) |
 | `-NoPremise` | 構成の前提 (下の「構成の前提 (3.10.0)」) を使わず、メトリクスだけで評価する (CLI 直接実行時・対話モードとも省略時は既定の前提を使う。対話モードでは出力条件画面の「9. 構成の前提」で値を変更でき、このスイッチを付けると「この構成を前提にする」のチェックが外れた状態で表示する)。`-SummaryFrom` と一緒に付けると、比較サマリーの「構成の前提に基づく横断確認」を出さない |
 | `-MemoryLeakGuide` | メモリリークを起こしているプログラムを特定するための追記を出力する (下の「メモリリーク調査 (3.11.0)」。サマリーに「メモリリークの兆候」「原因のプログラムを特定するために必要なメトリクス」を追記し、「メモリリーク調査」シートを足す)。CLI 直接実行時・対話モードとも省略時は出力しない (対話モードでは出力条件画面の「10. メモリリーク調査の追記」で選ぶ) |
+| `-MemoryLeakAnalysis` | `perf/` 配下の実ファイル (`jcmd GC.class_histogram` の `.txt` / `jcmd GC.heap_dump` の `.hprof`・`.hprof.gz`) を自動解析し、メモリリークの疑いがあるプログラム・クラスファイルを特定する「メモリリーク分析」シートを出力する (下の「メモリリーク分析 (3.12.0)」)。対象ファイルが存在するコンテナにだけシートを追加し、存在しないコンテナでは省略する。CLI 直接実行時・対話モードとも省略時は実行しない (対話モードでは出力条件画面の「11. メモリリーク調査の実行」で選ぶ) |
 | `-SummaryFrom` | 出力済みのタスクのレポートがあるディレクトリ。配下のレポートから比較サマリーだけを後から再出力する (タスクのブックは作り直さない。`-InputPath` とは同時に指定できない)。含めるレポートは画面で選ぶ (既定は対象をすべて選択)。比較サマリー・項目説明書・比較用の情報を含まないファイルは選択に出ない。比較サマリーはこのディレクトリに作成する (同名があるときは `_2`、`_3` …) |
 | `-SummaryAll` | `-SummaryFrom` のとき、画面を出さず、含められるレポートをすべて対象にする |
 | `-SummaryFiles` | `-SummaryFrom` のとき、含めるレポートのファイル名またはディレクトリからの相対パス (カンマ区切り。画面は出さない) |
 
-**シート (最大 30)**: サマリー (概要（要旨）・雑感・所見・④ の判定・構成の前提とメトリクスの照合 (3.10.0)・詳細分析・追加を推奨するメトリクス・メモリリークの兆候と原因のプログラムを特定するために必要なメトリクス (3.11.0、`-MemoryLeakGuide` のとき)・主要指標・データソース別・リスナー別) / グラフ (取得できた指標の時系列、時間軸は共通、各グラフの下に概況) / メモリリーク調査 (3.11.0、`-MemoryLeakGuide` のとき) /
+**シート (最大 31)**: サマリー (概要（要旨）・雑感・所見・④ の判定・構成の前提とメトリクスの照合 (3.10.0)・詳細分析・追加を推奨するメトリクス・メモリリークの兆候と原因のプログラムを特定するために必要なメトリクス (3.11.0、`-MemoryLeakGuide` のとき)・メモリリーク分析結果 (3.12.0、`-MemoryLeakAnalysis` かつ対象ファイルがあるとき)・主要指標・データソース別・リスナー別) / グラフ (取得できた指標の時系列、時間軸は共通、各グラフの下に概況) / メモリリーク調査 (3.11.0、`-MemoryLeakGuide` のとき) / メモリリーク分析 (3.12.0、`-MemoryLeakAnalysis` かつ対象ファイルがあるとき) /
 ①DB接続プール・HTTP・セッション・スレッドプール・IOワーカー・トランザクション・JVM（CLI） /
 ②ヒープ・GC（jstat）・ヒープ（jcmd）・コードキャッシュ・NMT・スレッド状態・GC（JFR）・JVM統計（JFR）・JFR上位・JFR記録 /
 ③top概要・topプロセス・topスレッド・ps・JBossスレッド・FD・TCP・CPUスケジューリング / ④CPU判定 / 収集ログ・収集情報・凡例。
@@ -339,6 +341,17 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
   - **方法 2: perf-metrics.sh と切り離した別のシェル `perf-leak.sh`** — メモリリークの調査に必要なデータだけを集める単独のスクリプト (全文)。エントリポイントの最後の `exec` の前に 4 行を足し、タスク定義の `PERF_LEAK_ENABLED=true` のときだけ `perf-leak.sh start` で JVM の起動を待ってから定期取得を始めます (出力は JBoss のログと同じ EFS のタスク専用ディレクトリの `leak/`)。`status`・`stop`・`histo`・`heapdump`・`jfr-dump`・`nmt-diff`・`report` (最初と最後のヒストグラムの比較。JVM は不要) を持ちます。
 - どちらも標準運用 (`readonlyRootFilesystem: true` のまま ECS Exec を使わない) で、起動時から自動で集めて EFS に書き出せます。サンプルは、Red Hat build of OpenJDK 21 (21.0.12) の UBI 9 の rootfs で、メモリリークするテスト用の JVM に対して動かし (ヒストグラム・GC ルートへの経路付きの JFR・ヒープダンプ・NMT の差分・JVM の終了で止まること・`pack` がヒープダンプを除くこと)、`dash -n`・ShellCheck で確かめました。シートの 1-2 のコマンドも、書いてあるとおりに 1 つのシェルで順に実行して確かめています。方法 1 の断片は perf-metrics.sh 3.3.1 の写しに当てて確かめました (このリポジトリの perf-metrics.sh は変更していません)。
 - 注意: `GC.class_histogram` は毎回 Full GC (アプリの停止) を伴い、ヒープダンプは JVM が止まり、利用者の個人情報を含み得ます。性能を評価する試験とは分けるか、取得の時刻を JMeter の結果と突き合わせて除いてください。
+
+**メモリリーク分析 (3.12.0、2026-12-14)**: ECS Exec 等で性能テストの実施前後に特定コンテナの `/mnt/logs/<front|back>/logs/<サービス>/mid/<タスクID>/perf/` 配下へ出力した実ファイル (`jcmd <PID> GC.class_histogram` の `.txt` および `jcmd <PID> GC.heap_dump` の `.hprof` / `.hprof.gz`) を読み込み、メモリリークしている疑いのあるプログラム・クラスファイルを自動特定します。出力条件画面の「11. メモリリーク調査の実行」または CLI の `-MemoryLeakAnalysis` で実行有無を制御できます (既定は実行しない)。
+
+- **対象コンテナの自動選別**: すべてのコンテナに出力するのではなく、対象ファイル (`GC.class_histogram` / `GC.heap_dump`) が存在するコンテナのブックにだけ「メモリリーク分析」シート・サマリー要約を追加し、対象ファイルがないコンテナでは自動で省略します。`-MemoryLeakAnalysis` が無効のときは `.hprof` / `.hprof.gz` のアーカイブ展開自体もスキップします。また CSV が無くヒストグラム・ヒープダンプだけが置かれた `perf/` ディレクトリも、`-MemoryLeakAnalysis` 指定時は単独で分析できます。
+- **`before` / `after` の柔軟な自動判定**: ファイル名中の `before` / `after` (`pre` / `post`・`テスト前` / `テスト後` も可) がどの位置にあっても (例: `before_heap_histogram_...txt`・`heap_histogram_..._after.txt`・`heap_before_...hprof`・`heap_..._after.hprof`) 自動認識してテスト前・テスト後をペアリングします。ファイル名に前後語が無い場合は HPROF ヘッダーの生成タイムスタンプ → ファイル名中の日時 (`yyyyMMdd_HHmmss` 等) → 更新日時の順に時系列判定します (前後ラベルと時刻が逆転している場合は警告を表示)。テスト前のみ / テスト後のみの単独ファイルでもスナップショット解析を行います。
+- **「メモリリーク分析」シートの内容**:
+  - **総合判定・分析サマリー / 検出・分析対象ファイル一覧**: 総合判定 (`■ リーク疑い（高）` / `▲ 要確認（増加傾向）` / `○ 顕著な増加なし` / `単一時点分析（前後比較なし）`) とヒープ全体の前後増減・使用ファイル・警告。
+  - **メモリリーク疑い候補（プログラム・クラスファイル特定）**: ヒストグラム差分とヒープダンプ解析を統合スコア化し、業務アプリ / ミドルウェア / JDK を分類してソースクラス (`OuterClass`・`.java` 推定) や保持元 Static フィールド・GC ルート参照経路を提示します。
+  - **プログラム（ソースクラス）・パッケージ別 増加集計 / クラス別ヒストグラム前後比較**: 無名クラス・インナークラス (`$1`・`$$Lambda` 等) をソースクラス単位へ集約し、パッケージ別・クラス別のインスタンス数とバイト数の前後差分を表示します (複数 ClassLoader にまたがる同名クラス行も正しく合算)。
+  - **ヒープダンプ解析（HPROF 1.0.2 / `.hprof.gz` 対応）**: 強参照グラフから Cooper-Harvey-Kennedy 法の Dominator Tree を構築し、保持サイズ (Retained Size) 上位オブジェクト・Static フィールド保持元・GC ルートからの最短参照経路 (`Path to GC Roots`)・増加クラスの直接参照元 (`クラス.フィールド`)・肥大化コレクション (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等のテスト前後要素数増減)・ClassLoader / 重複ロードクラスを抽出します (`WeakReference` / `SoftReference` の弱参照を除外しつつ `ThreadLocalMap$Entry.value` の強参照リークは維持)。250 万オブジェクト超の巨大ヒープダンプではメモリ上限付きのストリーミング解析モードへ自動切替します。
+  - **サマリー・比較サマリー・項目説明書との連携**: 対象コンテナのサマリーに「メモリリーク分析結果（ヒストグラム・ヒープダンプ）」と所見・次の一手を追加し、複数タスクの比較サマリーにも「メモリリーク分析結果（対象コンテナ一覧）」を掲載します (`-SummaryFrom` の再出力でも保持)。項目説明書にも全セクション・全列の説明を収録します。
 
 **レポート 3.9.6 の修正 (2026-12-12)**: `test/fixtures/perf_sample` から作ったブックの期間の値を、元の CSV から別のプログラムで計算し直して照合しました (CPU・GC・HTTP・CPU の処理あたり・平均応答時間の推定・DB 接続プール・トランザクション・IO ワーカーの値はすべて一致)。食い違った次の点を直しました (収集側の perf-metrics.sh は変更なし)。
 
@@ -479,7 +492,7 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 | サマリーの項目 | サマリーのセクション、表の列と行 (詳細分析の項目など)、主要指標の行 |
 | グラフの項目 | グラフごとの縦軸・線 (系列と線の種類: 実線 → 破線 → 点線 …)・元のシート・見方・注意する形 |
 | データシートの項目 | 列ごとの分類・見出し・元の列名・表示形式・計算方法・説明・強調表示の条件 |
-| 補助シートの項目 | ②JFR上位・②JFR記録・④CPU判定・メモリリーク調査 (3.11.0)・収集情報のセクションと項目、perf_meta.csv のキー、cpu_env.csv の値 |
+| 補助シートの項目 | ②JFR上位・②JFR記録・④CPU判定・メモリリーク調査 (3.11.0)・メモリリーク分析 (3.12.0)・収集情報のセクションと項目、perf_meta.csv のキー、cpu_env.csv の値 |
 | 比較サマリーの項目 | (比較サマリーを作ったとき) シート・比べ方・定義 49 指標 (実ブックでは取得できた指標) の求め方・向き・下限 |
 | 判定基準 | 所見の判定・詳細分析の考え方・データシートで強調表示される条件 |
 | 用語集 | レポートで使う用語 |
@@ -593,6 +606,7 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 | 2026-12-11 の再確認 (Windows 11、レポート 3.9.4) | 「レポート 3.9.4 の修正」(2-5) のあと。`test_report_overview.py` に 3 件 (統計が無効なデータソースを「未使用」にせず、比較サマリーでも使用状況に数えないこと・jstat の CGC を並行マーキングの回数と書かないこと・Young GC の平均停止を合計 ÷ 回数にすること・区間の GC 時間率とセーフポイント停止率を稼働秒で割ること・JFR だけのときに Old の回収が無ければライブデータ量を上限として扱うこと) を追加 (どれも修正前のスクリプトでは不合格になることを確認)。`test/fixtures/perf_sample` から作ったブックの DB 接続プール (使用中・平均待ちスレッド数・待ちの件数・必要な接続数と推奨値)・ヒープ (jstat・jboss-cli・jcmd)・GC (回数・時間率・平均停止・区間の時間率)・ライブデータ量を、CSV から別に計算した値と照合 (すべて一致) | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfInteractive.ps1` **PASS 102 / FAIL 0** (いずれも 5.1・7 とも)・`test_report_overview.py` 36 件 OK・`test_csv_headers.py` 10 件 OK (5.1・7 とも)・`check_report_script.py` OK・`make_report_item_guide.py --strict` OK・単体 **PASS 285 / FAIL 0** (WSL、gawk・mawk・busybox awk。収集側は変更なし)。Excel での確認・e2e は未実施 |
 | 2026-12-13 の確認 (Windows 11、レポート 3.10.0) | 「構成の前提 (3.10.0)」(2-5) の追加のあと。`test_report_overview.py` に 6 件 (メトリクスに無い値を前提で評価すること・メトリクスを優先して前提との違いを示すこと・`-NoPremise`・前提の -Xmx / -Xms を実測のヒープと照合すること・ECS の値が 1 つでも違えば ECS の前提を使わないこと・比較サマリーの横断確認と、`-SummaryFrom` での再出力・`-SummaryFrom -NoPremise`)、`Test-PerfInteractive.ps1` に 24 件 (値の単位と全角・入力の検証・サービス・コンテナの前提の取り出し・出力条件画面の「9. 構成の前提」の既定値・変更・既定値に戻す・無効化・戻るボタン) を追加。最初の全体実行で、cpu_env.csv にタスクの cpu が無くコンテナの cpu だけがある旧形式で前提がコンテナの cpu を上書きする誤りを見つけて直した (既存の `test_legacy_cpu_share_keeps_unit_precision` が検出) | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **54 件 OK**・`Test-PerfInteractive.ps1` **PASS 129 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` 10 件 OK (いずれも Windows PowerShell 5.1・PowerShell 7.7 とも)・`check_report_script.py` OK。収集側 (perf-metrics.sh) は変更なし。Excel での確認・e2e は未実施 |
 | 2026-12-13 の確認 (Windows 11、レポート 3.11.0) | 「メモリリーク調査 (3.11.0)」(2-5) の追加のあと。`test_report_overview.py` に 2 件 (`-MemoryLeakGuide` で、サマリーの兆候 (ヒープの増加 = リークの疑い・ファイル記述子の増加 = 要確認) と必要なメトリクスの優先度・次の一手・「メモリリーク調査」シート (このタスクの値を入れたコマンド・方法 1 の断片・方法 2 の全文を `sh -n`・等幅の書式)・項目説明書に説明の無い項目が無いこと。`-MemoryLeakGuide` なしでは何も足さないこと・増えていないデータでは「兆候なし」)、`Test-PerfInteractive.ps1` に 9 件 (出力条件画面の「10. メモリリーク調査の追記」の既定値・選択・戻るボタン) を追加。サンプルのシェルは、UBI 9 の rootfs の Red Hat OpenJDK 21 でメモリリークするテスト用の JVM に対して動かし、生成したシートの B 列から取り出したコードが確かめたファイルとバイト単位で同じことも確かめた。方法 1 を当てた perf-metrics.sh の写しで `perf_unit_test.sh` 300 件、方法 2 の 4 行を足したエントリポイントで `perf_hook_test.sh` 153 件が、元のものと同じく全件 PASS | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **56 件 OK**・`Test-PerfInteractive.ps1` **PASS 138 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` 10 件 OK (いずれも Windows PowerShell 5.1・PowerShell 7.7 とも)・`check_report_script.py` OK。6 つを同時に流した最初の全体実行は PC のメモリ不足で `Test-PerfMetricsReport.ps1`・`test_report_overview.py` が途中で止まったため、この 2 つは 1 本ずつ流し直した。収集側 (perf-metrics.sh)・エントリポイントは変更なし。Excel での確認・e2e は未実施 |
+| 2026-12-14 の確認 (Windows 11、レポート 3.12.0) | 「メモリリーク分析 (3.12.0)」(2-5) の追加のあと。`test_report_overview.py` に 2 件 (`-MemoryLeakAnalysis` でのヒストグラム + `.hprof` / `.hprof.gz` 複合解析・`before` / `after` 語順違いファイル名・特定コンテナのみ出力・`-MemoryLeakAnalysis` 無効時は未出力・WeakReference 除外と `ThreadLocalMap$Entry.value` 強参照検出・肥大化コレクション・重複 ClassLoader・比較サマリーおよび `-SummaryFrom` 再出力連携・項目説明書の説明漏れ 0 件・日時順フォールバック・逆転警告・単一時点分析・増加なし・ヒストグラム単独 `perf/`)、`Test-PerfInteractive.ps1` に 13 件 (zip 内ヒストグラム / ヒープダンプ検出・出力条件画面の「11. メモリリーク調査の実行」の既定値・検出件数表示・選択・戻るボタン) を追加。あわせて実機 JDK 17 の `jcmd GC.class_histogram` / `GC.heap_dump` 出力に対して詳細グラフ解析モードと大規模ヒープ向けストリーミング解析モードの両方を実測検証 | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **70 件 OK** (JDK 17 の `test_b1_b2` は `JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF-8` で確認)・`Test-PerfInteractive.ps1` **PASS 151 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` **10 件 OK** (いずれも Windows PowerShell 5.1・PowerShell 7 とも)・`check_report_script.py` OK。収集側 (perf-metrics.sh)・エントリポイントは変更なし。Excel アプリ (`-Excel`) での確認・e2e は未実施 |
 | `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致・スレッドの用途の定義 (C# の ThreadGroup) が perf-metrics.sh の tgroup と同じ (3.9.2) | OK |
 
 レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒 (以前の版での計測)。

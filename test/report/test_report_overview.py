@@ -1,9 +1,11 @@
 """Generate small reports and verify their opening analysis. Pass powershell.exe or pwsh as argv[1]."""
 import csv
+import gzip
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2238,6 +2240,408 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("-XX:ActiveProcessorCount=2", full_txt)
         # 4. OOM without GC data still proposes raising container memory
         self.assertIn("コンテナの memory を 1,536 MiB 以上に引き上げ", full_txt)
+
+    @staticmethod
+    def _build_hprof(path, ts_ms, payload_count, extra_duplicate_loader=False, gzip_out=False):
+        """Build a valid HPROF 1.0.2 binary (optionally gzipped) with static HashMap leak,
+        ThreadLocalMap$Entry strong value leak, WeakReference exclusion, and optional duplicate ClassLoader."""
+        strings = {}
+        next_sid = [1]
+        def sid(text):
+            if text not in strings:
+                strings[text] = next_sid[0]
+                next_sid[0] += 1
+            return strings[text]
+
+        next_oid = [0x1000]
+        def oid():
+            v = next_oid[0]
+            next_oid[0] += 8
+            return v
+
+        load_classes = []
+        class_serial = [1]
+        def reg_class(internal_name):
+            cid = oid()
+            load_classes.append((class_serial[0], cid, sid(internal_name)))
+            class_serial[0] += 1
+            return cid
+
+        c_obj = reg_class("java/lang/Object")
+        c_cl = reg_class("java/lang/ClassLoader")
+        c_app_cl = reg_class("com/example/loader/AppClassLoader")
+        c_ref = reg_class("java/lang/ref/Reference")
+        c_wref = reg_class("java/lang/ref/WeakReference")
+        c_tl_entry = reg_class("java/lang/ThreadLocal$ThreadLocalMap$Entry")
+        c_tl_map = reg_class("java/lang/ThreadLocal$ThreadLocalMap")
+        c_thread = reg_class("java/lang/Thread")
+        c_hashmap = reg_class("java/util/HashMap")
+        c_cache = reg_class("com/example/order/OrderCache")
+        c_payload = reg_class("com/example/order/OrderPayload")
+        c_session = reg_class("com/example/order/SessionLeak")
+        c_weak_blob = reg_class("com/example/order/WeakCachedBlob")
+        c_obj_arr = reg_class("[Ljava/lang/Object;")
+        c_entry_arr = reg_class("[Ljava/lang/ThreadLocal$ThreadLocalMap$Entry;")
+        c_payload_dup = reg_class("com/example/order/OrderPayload") if extra_duplicate_loader else None
+
+        # Pre-allocate key object IDs
+        loader1 = oid()
+        loader2 = oid()
+        hmap_id = oid()
+        table_arr_id = oid()
+        thread_id = oid()
+        tl_map_id = oid()
+        tl_arr_id = oid()
+        tl_entry_id = oid()
+        wref_id = oid()
+        weak_blob_id = oid()
+        weak_bytes_id = oid()
+
+        # Payloads inside static HashMap (payload_count * 4KB)
+        payload_ids = []
+        payload_bytes_ids = []
+        for _ in range(payload_count):
+            payload_ids.append(oid())
+            payload_bytes_ids.append(oid())
+
+        # Session leak retained via ThreadLocalMap$Entry.value (strong ref, 64KB)
+        sess_id = oid()
+        sess_bytes_id = oid()
+
+        heap_parts = []
+        def add_root_sticky(cid):
+            heap_parts.append(b"\x05" + struct.pack(">Q", cid))
+        def add_root_thread(tid, tser):
+            heap_parts.append(b"\x08" + struct.pack(">QII", tid, tser, 0))
+        def add_class_dump(cid, super_cid, loader_id, inst_size, statics, inst_fields):
+            buf = bytearray()
+            buf.append(0x20)
+            buf += struct.pack(">QIQQ", cid, 0, super_cid, loader_id)
+            buf += struct.pack(">QQQQI", 0, 0, 0, 0, inst_size)
+            buf += struct.pack(">H", 0)  # cp count
+            buf += struct.pack(">H", len(statics))
+            for fn, ftype, fval in statics:
+                buf += struct.pack(">QB", sid(fn), ftype) + fval
+            buf += struct.pack(">H", len(inst_fields))
+            for fn, ftype in inst_fields:
+                buf += struct.pack(">QB", sid(fn), ftype)
+            heap_parts.append(bytes(buf))
+        def add_instance(obj_id, cid, data):
+            heap_parts.append(b"\x21" + struct.pack(">QIQI", obj_id, 0, cid, len(data)) + data)
+        def add_obj_array(obj_id, arr_cid, elems):
+            buf = bytearray(b"\x22" + struct.pack(">QIIQ", obj_id, 0, len(elems), arr_cid))
+            for e in elems:
+                buf += struct.pack(">Q", e)
+            heap_parts.append(bytes(buf))
+        def add_byte_array(obj_id, nbytes):
+            heap_parts.append(b"\x23" + struct.pack(">QIIB", obj_id, 0, nbytes, 8) + (b"\x00" * nbytes))
+
+        # GC roots
+        add_root_sticky(c_cache)
+        add_root_sticky(c_app_cl)
+        add_root_thread(thread_id, 1)
+
+        # Class dumps (HPROF types: 2=OBJECT, 10=INT)
+        add_class_dump(c_obj, 0, 0, 0, [], [])
+        add_class_dump(c_cl, c_obj, 0, 0, [], [])
+        add_class_dump(c_app_cl, c_cl, 0, 0, [], [])
+        add_class_dump(c_ref, c_obj, 0, 8, [], [("referent", 2)])
+        add_class_dump(c_wref, c_ref, 0, 8, [], [])
+        add_class_dump(c_tl_entry, c_wref, 0, 16, [], [("value", 2)])
+        add_class_dump(c_tl_map, c_obj, 0, 8, [], [("table", 2)])
+        add_class_dump(c_thread, c_obj, 0, 8, [], [("threadLocals", 2)])
+        add_class_dump(c_hashmap, c_obj, 0, 12, [], [("table", 2), ("size", 10)])
+        add_class_dump(c_cache, c_obj, loader1, 0, [
+            ("CACHE", 2, struct.pack(">Q", hmap_id)),
+            ("WEAK_HOLD", 2, struct.pack(">Q", wref_id)),
+        ], [])
+        add_class_dump(c_payload, c_obj, loader1, 8, [], [("data", 2)])
+        add_class_dump(c_session, c_obj, loader1, 8, [], [("buf", 2)])
+        add_class_dump(c_weak_blob, c_obj, loader1, 8, [], [("raw", 2)])
+        if c_payload_dup is not None:
+            add_class_dump(c_payload_dup, c_obj, loader2, 8, [], [("data", 2)])
+
+        # ClassLoader instances
+        add_instance(loader1, c_app_cl, b"")
+        add_instance(loader2, c_app_cl, b"")
+
+        # Static HashMap -> Object[] -> OrderPayload -> byte[4096]
+        add_instance(hmap_id, c_hashmap, struct.pack(">QI", table_arr_id, payload_count))
+        add_obj_array(table_arr_id, c_obj_arr, payload_ids)
+        for pid, bid in zip(payload_ids, payload_bytes_ids):
+            add_instance(pid, c_payload, struct.pack(">Q", bid))
+            add_byte_array(bid, 4096)
+
+        # WeakReference -> WeakCachedBlob -> byte[131072] (must NOT be strongly retained)
+        add_instance(wref_id, c_wref, struct.pack(">Q", weak_blob_id))
+        add_instance(weak_blob_id, c_weak_blob, struct.pack(">Q", weak_bytes_id))
+        add_byte_array(weak_bytes_id, 131072)
+
+        # Thread -> ThreadLocalMap -> Entry[] -> Entry (value=sess_id strong, referent=0) -> SessionLeak -> byte[65536]
+        add_instance(thread_id, c_thread, struct.pack(">Q", tl_map_id))
+        add_instance(tl_map_id, c_tl_map, struct.pack(">Q", tl_arr_id))
+        add_obj_array(tl_arr_id, c_entry_arr, [tl_entry_id])
+        # Own field (value) first, then superclass Reference field (referent)
+        add_instance(tl_entry_id, c_tl_entry, struct.pack(">QQ", sess_id, 0))
+        add_instance(sess_id, c_session, struct.pack(">Q", sess_bytes_id))
+        add_byte_array(sess_bytes_id, 65536)
+
+        # Assemble HPROF stream
+        out = bytearray()
+        out += b"JAVA PROFILE 1.0.2\x00"
+        out += struct.pack(">IQ", 8, ts_ms)
+        def add_rec(tag, body):
+            out.append(tag)
+            out.extend(struct.pack(">II", 0, len(body)))
+            out.extend(body)
+        for text, s_id in strings.items():
+            add_rec(0x01, struct.pack(">Q", s_id) + text.encode("utf-8"))
+        for ser, cid, name_sid in load_classes:
+            add_rec(0x02, struct.pack(">IQIQ", ser, cid, 0, name_sid))
+        heap_blob = b"".join(heap_parts)
+        add_rec(0x1C, heap_blob)
+
+        if gzip_out:
+            with gzip.open(path, "wb") as f:
+                f.write(out)
+        else:
+            Path(path).write_bytes(bytes(out))
+
+    @staticmethod
+    def _histo_text(rows, include_module=True):
+        """Format OpenJDK GC.class_histogram output."""
+        lines = [
+            " num     #instances         #bytes  class name (module)" if include_module else " num     #instances         #bytes  class name",
+            "-------------------------------------------------------",
+        ]
+        total_inst = 0
+        total_bytes = 0
+        for idx, (inst, nbytes, cname, mod) in enumerate(rows, 1):
+            total_inst += inst
+            total_bytes += nbytes
+            suffix = f" ({mod})" if (include_module and mod) else ""
+            lines.append(f"{idx:4d}: {inst:13d} {nbytes:14d}  {cname}{suffix}")
+        lines.append(f"Total {total_inst:13d} {total_bytes:14d}")
+        return "\n".join(lines) + "\n"
+
+    def test_3120_memory_leak_analysis_end_to_end_and_selective_containers(self):
+        """3.12.0: -MemoryLeakAnalysis analyzes histogram + HPROF (.hprof / .hprof.gz) with flexible before/after
+        filename order, outputs メモリリーク分析 ONLY for containers with target files, integrates with summary,
+        comparison summary (-SummaryFrom roundtrip), and item guide (0 missing items), and outputs nothing when OFF."""
+        root = self.out.parent / "leak3120_e2e"
+        stage = root / "stage"
+        p_leak = stage / "front/logs/intra-web/mid/leak01/perf"
+        p_clean = stage / "back/logs/intra-api/mid/clean02/perf"
+        p_leak.mkdir(parents=True)
+        p_clean.mkdir(parents=True)
+        t0 = 1792800000
+        mb = 1048576
+        for pdir, tid in ((p_leak, "leak01"), (p_clean, "clean02")):
+            write_csv(pdir / "cpu_sched.csv", "epoch,jboss_cpu_cores", [(t0 + s, 0.25) for s in (0, 10, 20, 30)])
+            write_csv(pdir / "cli_jvm.csv", "epoch,cli_ok,heap_used,heap_committed,heap_max",
+                      [(t0 + s, 1, 200 * mb, 512 * mb, 512 * mb) for s in (0, 10, 20, 30)])
+            write_csv(pdir / "perf_meta.csv", "category,key,value", [
+                ("perf", "utc_offset", "+0900"),
+                ("container", "log_id", tid),
+            ])
+
+        # Swapped before/after filename orders + duplicate ClassLoader rows in after + .hprof.gz on leak01 ONLY
+        histo_before = self._histo_text([
+            (120, 520000, "[B", "java.base@21.0.1"),
+            (50, 1600, "com.example.order.OrderPayload", ""),
+            (40, 2560, "java.util.HashMap$Node", "java.base@21.0.1"),
+            (200, 16000, "java.lang.String", "java.base@21.0.1"),
+        ])
+        histo_after = self._histo_text([
+            (1400, 12800000, "[B", "java.base@21.0.1"),
+            (450, 14400, "com.example.order.OrderPayload", ""),
+            (200, 6400, "com.example.order.OrderPayload", ""),
+            (650, 41600, "java.util.HashMap$Node", "java.base@21.0.1"),
+            (210, 16800, "java.lang.String", "java.base@21.0.1"),
+            (15, 720, "com.example.order.OrderPayload$InnerItem", ""),
+        ])
+        (p_leak / "before_heap_histogram_20261214_100000.txt").write_text(histo_before, encoding="utf-8")
+        (p_leak / "heap_histogram_20261214_100500_after.txt").write_text(histo_after, encoding="utf-8")
+        self._build_hprof(p_leak / "before_heap_20261214_100000.hprof", ts_ms=1797242400000, payload_count=50)
+        self._build_hprof(p_leak / "heap_20261214_100500_after.hprof.gz", ts_ms=1797242700000, payload_count=650,
+                          extra_duplicate_loader=True, gzip_out=True)
+
+        # Pack into a zip to also verify zip extraction skips/includes .hprof based on -MemoryLeakAnalysis
+        zip_in = root / "perf_bundle.zip"
+        with ZipFile(zip_in, "w") as zf:
+            for f in sorted(stage.rglob("*")):
+                if f.is_file():
+                    zf.write(f, f.relative_to(stage).as_posix())
+
+        # 1) OFF (default): neither book gets メモリリーク分析, summary & guide stay clean
+        out_off = root / "out_off"
+        stdout_off = run_report("-InputPath", zip_in, "-OutputPath", out_off, "-UseRecordedTime", "-NoPremise")
+        self.assertNotIn("説明の無い項目", stdout_off)
+        self.assertNotIn("メモリリーク分析", stdout_off)
+        b_leak_off = next(out_off.rglob("*leak01.xlsx"))
+        b_clean_off = next(out_off.rglob("*clean02.xlsx"))
+        s_leak_off = read_sheets(b_leak_off)
+        s_clean_off = read_sheets(b_clean_off)
+        self.assertNotIn("メモリリーク分析", s_leak_off)
+        self.assertNotIn("メモリリーク分析", s_clean_off)
+        self.assertNotIn("メモリリーク分析結果", "\n".join(s_leak_off["サマリー"].values()))
+        cmp_off = read_sheets(next(out_off.rglob("perf_summary_*.xlsx")))
+        self.assertNotIn("メモリリーク分析結果", "\n".join(cmp_off["サマリー"].values()))
+        gd_off_txt = "\n".join(v for sh in read_sheets(next(out_off.rglob("perf_item_guide_*.xlsx"))).values() for v in sh.values())
+        self.assertNotIn("メモリリーク分析", gd_off_txt)
+
+        # 2) ON (-MemoryLeakAnalysis): ONLY leak01 gets メモリリーク分析, clean02 omits it cleanly
+        out_on = root / "out_on"
+        stdout_on = run_report("-InputPath", zip_in, "-OutputPath", out_on, "-UseRecordedTime", "-NoPremise", "-MemoryLeakAnalysis")
+        self.assertNotIn("説明の無い項目", stdout_on)
+        b_leak_on = next(out_on.rglob("*leak01.xlsx"))
+        b_clean_on = next(out_on.rglob("*clean02.xlsx"))
+        s_leak_on = read_sheets(b_leak_on)
+        s_clean_on = read_sheets(b_clean_on)
+        self.assertIn("メモリリーク分析", s_leak_on)
+        self.assertNotIn("メモリリーク分析", s_clean_on)
+
+        # Check style count invariant (<cellXfs count="34">)
+        with ZipFile(b_leak_on) as zf:
+            styles_xml = zf.read("xl/styles.xml").decode("utf-8")
+        self.assertIn('<cellXfs count="34">', styles_xml)
+
+        leak_sheet = s_leak_on["メモリリーク分析"]
+        leak_txt = "\n".join(leak_sheet.values())
+        self.assertIn("■ リーク疑い（高）", leak_txt)
+        # Swapped before/after filenames properly paired
+        self.assertIn("before_heap_histogram_20261214_100000.txt", leak_txt)
+        self.assertIn("heap_histogram_20261214_100500_after.txt", leak_txt)
+        self.assertIn("before_heap_20261214_100000.hprof", leak_txt)
+        self.assertIn("heap_20261214_100500_after.hprof.gz", leak_txt)
+        # Program / class identification & static retainer & GC root path
+        self.assertIn("com.example.order.OrderCache", leak_txt)
+        self.assertIn("com.example.order.OrderPayload", leak_txt)
+        self.assertIn("[Static] com.example.order.OrderCache.CACHE", leak_txt)
+        # ThreadLocal strong value retained while WeakReference referent is excluded from Dominator Tree (Section 7)
+        self.assertIn("ThreadLocal$ThreadLocalMap$Entry.value", leak_txt)
+        sec7_start = leak_txt.index("■ ヒープダンプ解析: 保持サイズ（Retained Size）上位・Static 保持元")
+        sec7_end = leak_txt.index("■ ヒープダンプ解析: 増加クラスの参照元", sec7_start)
+        sec7_txt = leak_txt[sec7_start:sec7_end]
+        self.assertIn("com.example.order.SessionLeak", sec7_txt)
+        self.assertNotIn("WeakCachedBlob", sec7_txt)
+        self.assertNotIn("WEAK_HOLD", sec7_txt)
+        # Oversized collection growth 50 -> 650 (+600)
+        self.assertIn("java.util.HashMap", leak_txt)
+        # Duplicate loaded class across 2 ClassLoaders detected in Section 9b
+        self.assertIn("重複ロードクラス", leak_txt)
+        self.assertIn("com.example.loader.AppClassLoader", leak_txt)
+
+        # Summary & Legend integration on leak01
+        sum_on_txt = "\n".join(s_leak_on["サマリー"].values())
+        self.assertIn("メモリリーク分析結果（ヒストグラム・ヒープダンプ）", sum_on_txt)
+        self.assertIn("メモリリーク分析", "\n".join(s_leak_on["凡例"].values()))
+
+        # Comparison summary contains leak01 with container/service populated, NOT clean02
+        cmp_on_path = next(out_on.rglob("perf_summary_*.xlsx"))
+        cmp_on_txt = "\n".join(read_sheets(cmp_on_path)["サマリー"].values())
+        self.assertIn("メモリリーク分析結果（対象コンテナ一覧）", cmp_on_txt)
+        self.assertIn("leak01", cmp_on_txt)
+        self.assertIn("■ リーク疑い（高）", cmp_on_txt)
+        self.assertIn("com.example.order.OrderPayload", cmp_on_txt)
+
+        # Item guide has 0 missing items and documents メモリリーク分析
+        gd_on_txt = "\n".join(v for sh in read_sheets(next(out_on.rglob("perf_item_guide_*.xlsx"))).values() for v in sh.values())
+        self.assertNotIn("説明はまだありません", gd_on_txt)
+        self.assertIn("メモリリーク分析", gd_on_txt)
+        self.assertIn("Retained Size", gd_on_txt)
+
+        # -SummaryFrom rebuild preserves leak analysis summary table via customXml digest
+        run_report("-SummaryFrom", out_on, "-SummaryAll", "-NoPremise")
+        rebuilt_summaries = sorted(out_on.rglob("perf_summary_*.xlsx"), key=lambda p: p.stat().st_mtime)
+        self.assertGreaterEqual(len(rebuilt_summaries), 2)
+        rebuilt_txt = "\n".join(read_sheets(rebuilt_summaries[-1])["サマリー"].values())
+        self.assertIn("メモリリーク分析結果（対象コンテナ一覧）", rebuilt_txt)
+        self.assertIn("leak01", rebuilt_txt)
+        self.assertIn("■ リーク疑い（高）", rebuilt_txt)
+
+    def test_3120_memory_leak_analysis_edge_cases(self):
+        """3.12.0: edge cases — timestamp-only HPROF pairing (reverse lexical names), reversed timestamp warning,
+        single-side snapshot, healthy/no-growth baseline, and standalone leak-only perf/ directory without CSVs."""
+        root = self.out.parent / "leak3120_edges"
+        t0 = 1792800000
+        mb = 1048576
+
+        def mk_base(sub, tid):
+            p = root / sub / "front/logs/intra-web/mid" / tid / "perf"
+            p.mkdir(parents=True)
+            write_csv(p / "cpu_sched.csv", "epoch,jboss_cpu_cores", [(t0, 0.1), (t0 + 10, 0.1)])
+            write_csv(p / "cli_jvm.csv", "epoch,cli_ok,heap_used,heap_committed,heap_max",
+                      [(t0, 1, 100 * mb, 512 * mb, 512 * mb), (t0 + 10, 1, 100 * mb, 512 * mb, 512 * mb)])
+            write_csv(p / "perf_meta.csv", "category,key,value", [("perf", "utc_offset", "+0900")])
+            return p
+
+        # A. No before/after tokens; z_snap.hprof is OLDER than a_snap.hprof by HPROF header timestamp
+        p_a = mk_base("case_a", "edgeA")
+        self._build_hprof(p_a / "z_snap.hprof", ts_ms=1797242400000, payload_count=20)
+        self._build_hprof(p_a / "a_snap.hprof", ts_ms=1797242700000, payload_count=520)
+        out_a = root / "out_a"
+        run_report("-InputPath", root / "case_a", "-OutputPath", out_a, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
+        s_a = read_sheets(next(out_a.rglob("perf_report_*.xlsx")))["メモリリーク分析"]
+        txt_a = "\n".join(s_a.values())
+        self.assertIn("z_snap.hprof", txt_a)
+        self.assertIn("a_snap.hprof", txt_a)
+        # Positive growth proves z_snap (20) was paired as BEFORE and a_snap (520) as AFTER
+        self.assertIn("■ リーク疑い（高）", txt_a)
+
+        # B. Reversed timestamps (before timestamp > after timestamp) -> emits warning
+        p_b = mk_base("case_b", "edgeB")
+        (p_b / "heap_histogram_before_20261214_110000.txt").write_text(self._histo_text([
+            (100, 100000, "com.example.order.Item", ""),
+        ]), encoding="utf-8")
+        (p_b / "heap_histogram_after_20261214_100000.txt").write_text(self._histo_text([
+            (900, 9000000, "com.example.order.Item", ""),
+        ]), encoding="utf-8")
+        out_b = root / "out_b"
+        run_report("-InputPath", root / "case_b", "-OutputPath", out_b, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
+        txt_b = "\n".join(read_sheets(next(out_b.rglob("perf_report_*.xlsx")))["メモリリーク分析"].values())
+        self.assertIn("より新しいため", txt_b)
+
+        # C. Single-side snapshot only (after only)
+        p_c = mk_base("case_c", "edgeC")
+        (p_c / "heap_histogram_after_20261214_100500.txt").write_text(self._histo_text([
+            (500, 4000000, "com.example.order.SingleOnly", ""),
+        ]), encoding="utf-8")
+        out_c = root / "out_c"
+        run_report("-InputPath", root / "case_c", "-OutputPath", out_c, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
+        txt_c = "\n".join(read_sheets(next(out_c.rglob("perf_report_*.xlsx")))["メモリリーク分析"].values())
+        self.assertIn("単一時点分析（前後比較なし）", txt_c)
+        self.assertIn("片側のスナップショットのみのため", txt_c)
+        self.assertIn("com.example.order.SingleOnly", txt_c)
+
+        # D. Healthy / no-growth baseline -> ○ 顕著な増加なし
+        p_d = mk_base("case_d", "edgeD")
+        same_h = self._histo_text([
+            (100, 200000, "com.example.order.Steady", ""),
+            (500, 500000, "[B", "java.base@21.0.1"),
+        ])
+        (p_d / "heap_histogram_before_20261214_100000.txt").write_text(same_h, encoding="utf-8")
+        (p_d / "heap_histogram_after_20261214_100500.txt").write_text(same_h, encoding="utf-8")
+        out_d = root / "out_d"
+        run_report("-InputPath", root / "case_d", "-OutputPath", out_d, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
+        s_d = read_sheets(next(out_d.rglob("perf_report_*.xlsx")))
+        self.assertIn("○ 顕著な増加なし", "\n".join(s_d["メモリリーク分析"].values()))
+        self.assertNotIn("■ リーク疑い（高）", "\n".join(s_d["サマリー"].values()))
+
+        # E. Standalone leak-only perf/ directory (no CSVs at all)
+        p_e = root / "case_e/back/logs/sf-api/mid/edgeE/perf"
+        p_e.mkdir(parents=True)
+        (p_e / "before_histo_20261214_100000.txt").write_text(self._histo_text([
+            (50, 50000, "com.example.sf.SyncBuffer", ""),
+        ]), encoding="utf-8")
+        (p_e / "after_histo_20261214_100500.txt").write_text(self._histo_text([
+            (2500, 8500000, "com.example.sf.SyncBuffer", ""),
+        ]), encoding="utf-8")
+        out_e = root / "out_e"
+        run_report("-InputPath", root / "case_e", "-OutputPath", out_e, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
+        s_e = read_sheets(next(out_e.rglob("perf_report_*.xlsx")))
+        self.assertIn("メモリリーク分析", s_e)
+        self.assertIn("com.example.sf.SyncBuffer", "\n".join(s_e["メモリリーク分析"].values()))
 
 
 if __name__ == "__main__":
