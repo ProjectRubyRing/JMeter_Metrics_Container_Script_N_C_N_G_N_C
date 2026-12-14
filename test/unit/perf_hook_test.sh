@@ -219,6 +219,13 @@ SS
   check "9 語幹と --db-token と引用符付き秘匿値を **** で伏せ、-p 8080 と空値は保持" \
     '[ -n "$EXEC_LINE" ] && ( for v in s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 "q val"; do grep -qF "$v" <<<"$EXEC_LINE" && exit 1; done; true ) && grep -qF -- "-Dpassword=****" <<<"$EXEC_LINE" && grep -qF -- "--db-token ****" <<<"$EXEC_LINE" && grep -qF -- "-Dempty.password=" <<<"$EXEC_LINE" && ! grep -qF -- "-Dempty.password=****" <<<"$EXEC_LINE" && grep -qF -- "-p 8080" <<<"$EXEC_LINE"'
   rm -rf "$R"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=false -- "$JH/bin/standalone.sh" \
+    "jdbc:mysql://db/app?user=u&password=zzLeakA1" -Dx=a,token=zzLeakB2 -Djboss.opts=--password=zzLeakC3 -Dpassword=**** -p 8080
+  EXEC_LINE=$(grep 'preflight OK\. starting:' <<<"$OUT" || true)
+  check "NC-01: 値の中の password=/token=/--password= も伏せ、伏せ済みの値と -p 8080 は保持" \
+    '[ -n "$EXEC_LINE" ] && ! grep -qF "zzLeak" <<<"$EXEC_LINE" && grep -qF -- "?user=u&password=****" <<<"$EXEC_LINE" && grep -qF -- "-Dx=a,token=****" <<<"$EXEC_LINE" && grep -qF -- "-Djboss.opts=--password=****" <<<"$EXEC_LINE" && grep -qF -- "-Dpassword=**** " <<<"$EXEC_LINE" && grep -qF -- "-p 8080" <<<"$EXEC_LINE"'
+  rm -rf "$R"
 
   echo "  [15] 回帰: -Djboss.server.log.dir の後勝ち評価 (JAVA_OPTS vs 引数) と PRESERVE_JAVA_OPTS+PERF_JFR=false"
   mkroot

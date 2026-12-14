@@ -286,16 +286,16 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.0'
+$Version = '3.12.1'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
 $DefaultMaxRows = 200000
 $DefaultInteractiveLatestPerService = 6
 $ExcelMaxDataRows = 1048570
-# perf-metrics.sh 3.0.0 ～ 3.3.2 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
-#   1 件目: 3.0.0 ～ 3.3.0 旧版 (2026-12-06 まで) / 2 件目: 3.3.0 以降 / 3 件目: 3.3.1 (チャンク引き継ぎ・CodeCache 境界補正) / 4 件目: 3.3.2 (集計を JVM ごとに分離し jvm_start_ms 列を追加)
-$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.2'
+# perf-metrics.sh 3.0.0 ～ 3.3.3 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
+#   1 件目: 3.0.0 ～ 3.3.0 旧版 (2026-12-06 まで) / 2 件目: 3.3.0 以降 / 3 件目: 3.3.1 (チャンク引き継ぎ・CodeCache 境界補正) / 4 件目: 3.3.2 (集計を JVM ごとに分離し jvm_start_ms 列を追加。3.3.3 も同じ)
+$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.3'
 $JfrJavaSha256 = @(
     'FF12E2218FF562D8E4F849FF0C749A757FC7E334F068121A845CC4A8BA5CCA7A',
     '7DDD6FD2E4FB43F4B4C329EB4745E4ECE572999B122A5F8B13D4E212E3556446',
@@ -633,7 +633,12 @@ function Row([int]$r, [string]$cells, [double]$ht) {
 }
 function Ws-Begin([string]$tab, [bool]$fit, [int]$xs, [int]$ys, [bool]$selected, [int]$zoom) {
     $s = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<worksheet ' + $NS + '>'
-    $s += '<sheetPr><tabColor rgb="' + $tab + '"/>' + $(if ($fit) { '<pageSetUpPr fitToPage="1"/>' } else { '' }) + '</sheetPr>'
+    # tabColor は 8 桁の 16 進 (ARGB) だけを書く。Build-Report の説明文用ローカル変数 $t1～$t4 が
+    # 大文字小文字を区別しない PowerShell でタブ色 (旧 $T1～$T4) を隠し、説明文が rgb に入っていた (3.12.1 で修正)。
+    $tabXml = ''
+    if ($tab -match '^[0-9A-Fa-f]{8}$') { $tabXml = '<tabColor rgb="' + (X $tab) + '"/>' }
+    elseif ($tab -ne '') { Write-Warning ('シートのタブ色が ARGB の 16 進 8 桁ではないため省略しました: ' + $(if ($tab.Length -gt 40) { $tab.Substring(0, 40) + '...' } else { $tab })) }
+    $s += '<sheetPr>' + $tabXml + $(if ($fit) { '<pageSetUpPr fitToPage="1"/>' } else { '' }) + '</sheetPr>'
     $s += '<sheetViews><sheetView' + $(if ($selected) { ' tabSelected="1"' } else { '' }) + ' showGridLines="0" zoomScale="' + $zoom + '" zoomScaleNormal="' + $zoom + '" workbookViewId="0">'
     if ($xs -gt 0 -or $ys -gt 0) {
         $tl = $COLN[$xs + 1] + ($ys + 1)
@@ -3705,7 +3710,7 @@ $AllNames = @('cpu_env', 'jfr_hot_methods', 'jfr_contention', 'jfr_io', 'jfr_vm_
 $TGL = [ordered]@{ 'all' = '全体'; 'http-task' = 'HTTP 処理'; 'http-io' = 'HTTP I/O'; 'ee-ejb' = 'EE・EJB'; 'jboss' = 'JBoss 内部'; 'gc' = 'GC'; 'jit' = 'JIT'; 'jfr' = 'JFR'; 'vm' = 'JVM 内部'; 'jvm' = 'JVM 内部'; 'other' = 'その他'; 'db-pool-wait' = 'DB 接続待ち' }
 function TG([string]$g) { $x = $TGL[$g]; if ($null -eq $x) { return $g }; return $x }
 $POOLL = @{ 'ejb3' = 'EJB'; 'ee-executor' = 'EE 管理エグゼキューター'; 'ee-scheduled' = 'EE スケジュール' }
-$T1 = 'FF404040'; $T2 = 'FF595959'; $T3 = 'FF7F7F7F'; $T4 = 'FF262626'; $T0 = 'FFA6A6A6'
+$TabC1 = 'FF404040'; $TabC2 = 'FF595959'; $TabC3 = 'FF7F7F7F'; $TabC4 = 'FF262626'; $TabC0 = 'FFA6A6A6'
 $MB = 1.0 / 1048576; $KM = 1.0 / 1024
 
 # 連続して基準を満たす観測点を探す。長い欠測の直後の値は、欠測中を含む区間平均になり得る。
@@ -4071,7 +4076,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             (C 'jn' '設定' 'JNDI 名' 'jndi_name' 'text' 30 'raw' 'jndi_name'),
             (C 'se' '設定' '統計' 'statistics_enabled' 'textc' 7 'raw' 'statistics_enabled')
         )
-        $sh = Build-Sheet $dsTable '①DB接続プール' 'DB 接続プール（データソース別の時系列）' $dsNote 2 $T1 $specs @('ds_type', 'ds_name')
+        $sh = Build-Sheet $dsTable '①DB接続プール' 'DB 接続プール（データソース別の時系列）' $dsNote 2 $TabC1 $specs @('ds_type', 'ds_name')
         $dsMaxCol = $(if ($split) { 'spmx' } else { 'mx' })
         $dsUseCol = $(if ($split) { 'spus' } else { 'us' })
         Add-CF $sh $dsUseCol 'bar' '1' 0; Add-CF $sh $dsUseCol 'ge' '0.8' 1; Add-CF $sh 'wd' 'gt' '0' 1; Add-CF $sh 'fd' 'gt' '0' 0; Add-CF $sh 'bw' 'ge' '1' 1
@@ -4079,7 +4084,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('cli_undertow')) {
         Write-Info '集計: ① HTTP'
-        $sh = Build-Sheet $TB['cli_undertow'] '①HTTP' 'HTTP リスナー（Undertow、リスナー別の時系列）' ('① jboss-cli の /subsystem=undertow/server=*/http-listener=* など。エラーは Undertow のリスナーが返した HTTP 500 応答の数 (error-count) です (502/503/504 や ALB 等のエラー応答は含まないため、全体のエラーは JMeter やロードバランサーのログでも確認してください)。平均・最大処理時間は、リスナーの record-request-start-time=true のときだけ値が入ります (既定は false のため空欄。応答時間は JMeter の結果で確認してください)。送受信バイト数は Container Insights のネットワーク転送量と重なるため取得していません。') 2 $T1 @(
+        $sh = Build-Sheet $TB['cli_undertow'] '①HTTP' 'HTTP リスナー（Undertow、リスナー別の時系列）' ('① jboss-cli の /subsystem=undertow/server=*/http-listener=* など。エラーは Undertow のリスナーが返した HTTP 500 応答の数 (error-count) です (502/503/504 や ALB 等のエラー応答は含まないため、全体のエラーは JMeter やロードバランサーのログでも確認してください)。平均・最大処理時間は、リスナーの record-request-start-time=true のときだけ値が入ります (既定は false のため空欄。応答時間は JMeter の結果で確認してください)。送受信バイト数は Container Insights のネットワーク転送量と重なるため取得していません。') 2 $TabC1 @(
             (CT), (C 'l' '基本' 'リスナー' 'server / type / listener' 'text' 30 'join' 'server,listener_type,listener'),
             (C 'rq' 'リクエスト（区間）' '件数' 'Δ request-count' 'int' 11 'delta' 'request-count'),
             (C 'rps' 'リクエスト（区間）' '毎秒' 'Δ request-count÷経過' 'dec2' 12 'rate' 'request-count'),
@@ -4097,7 +4102,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('cli_session')) {
         Write-Info '集計: ① セッション'
-        $sh = Build-Sheet $TB['cli_session'] '①セッション' 'HTTP セッション（デプロイメント別の時系列）' '① jboss-cli の /deployment=*/subsystem=undertow。上限 -1 は無制限です。生存時間は期限切れになったセッションの値です (秒)。セッションはヒープを使うため、作成数が多いときはヒープ使用量と合わせて確認してください。' 2 $T1 @(
+        $sh = Build-Sheet $TB['cli_session'] '①セッション' 'HTTP セッション（デプロイメント別の時系列）' '① jboss-cli の /deployment=*/subsystem=undertow。上限 -1 は無制限です。生存時間は期限切れになったセッションの値です (秒)。セッションはヒープを使うため、作成数が多いときはヒープ使用量と合わせて確認してください。' 2 $TabC1 @(
             (CT), (C 'dep' '基本' 'デプロイメント' 'deployment' 'text' 22 'raw' 'deployment'), (C 'ctx' '基本' 'コンテキスト' 'context-root' 'text' 14 'raw' 'context-root'),
             (C 'act' 'セッション数' 'アクティブ' 'active-sessions' 'int' 10 'raw' 'active-sessions'),
             (C 'hi' 'セッション数' '最大（累計）' 'highest-session-count' 'int' 10 'raw' 'highest-session-count'),
@@ -4115,7 +4120,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('cli_threadpool')) {
         Write-Info '集計: ① スレッドプール'
-        $sh = Build-Sheet $TB['cli_threadpool'] '①スレッドプール' 'EE・EJB のスレッドプール（プール別の時系列）' '① jboss-cli の /subsystem=ejb3/thread-pool=* と /subsystem=ee/managed-executor-service=*・managed-scheduled-executor-service=*。EJB は「最大到達」= largest-thread-count、EE は max-thread-count です。拒否は EJB だけ、ハング (hung-task-threshold 超過) は EE だけの項目です。HTTP の処理スレッドは「①IOワーカー」を見てください。' 2 $T1 @(
+        $sh = Build-Sheet $TB['cli_threadpool'] '①スレッドプール' 'EE・EJB のスレッドプール（プール別の時系列）' '① jboss-cli の /subsystem=ejb3/thread-pool=* と /subsystem=ee/managed-executor-service=*・managed-scheduled-executor-service=*。EJB は「最大到達」= largest-thread-count、EE は max-thread-count です。拒否は EJB だけ、ハング (hung-task-threshold 超過) は EE だけの項目です。HTTP の処理スレッドは「①IOワーカー」を見てください。' 2 $TabC1 @(
             (CT), (C 'ty' '基本' '種類' 'pool_type' 'text' 12 'raw' 'pool_type'), (C 'pl' '基本' 'プール' 'pool' 'text' 16 'raw' 'pool'),
             (C 'ac' 'スレッド' '実行中' 'active' 'int' 8 'raw' 'active'), (C 'cu' 'スレッド' '現在' 'current' 'int' 7 'raw' 'current'),
             (C 'lg' 'スレッド' '最大到達' 'largest' 'int' 8 'raw' 'largest'), (C 'mx' 'スレッド' '上限' 'max' 'int' 7 'raw' 'max'),
@@ -4128,7 +4133,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('cli_io_worker')) {
         Write-Info '集計: ① IO ワーカー'
-        $sh = Build-Sheet $TB['cli_io_worker'] '①IOワーカー' 'IO ワーカー（HTTP の処理スレッド、ワーカー別の時系列）' '① jboss-cli の /subsystem=io/worker=*。タスクスレッド = HTTP リクエストを処理するスレッド (スレッド名 default task-N)。使用中が上限に達するとリクエストはキューで待ちます。I/O スレッド数 (既定 CPU 数 × 2) と上限 (既定 CPU 数 × 16) は、JVM が認識した CPU 数から決まります (④ を参照)。' 2 $T1 @(
+        $sh = Build-Sheet $TB['cli_io_worker'] '①IOワーカー' 'IO ワーカー（HTTP の処理スレッド、ワーカー別の時系列）' '① jboss-cli の /subsystem=io/worker=*。タスクスレッド = HTTP リクエストを処理するスレッド (スレッド名 default task-N)。使用中が上限に達するとリクエストはキューで待ちます。I/O スレッド数 (既定 CPU 数 × 2) と上限 (既定 CPU 数 × 16) は、JVM が認識した CPU 数から決まります (④ を参照)。' 2 $TabC1 @(
             (CT), (C 'wk' '基本' 'ワーカー' 'worker' 'text' 10 'raw' 'worker'),
             (C 'bt' 'タスクスレッド' '使用中' 'busy-task-thread-count' 'int' 8 'raw' 'busy-task-thread-count'),
             (C 'mp' 'タスクスレッド' '上限' 'max-pool-size' 'int' 7 'raw' 'max-pool-size'),
@@ -4146,7 +4151,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('cli_transactions')) {
         Write-Info '集計: ① トランザクション'
-        $sh = Build-Sheet $TB['cli_transactions'] '①トランザクション' 'トランザクション（Narayana、時系列）' '① jboss-cli の /subsystem=transactions。「区間」は前回の取得からの増分です。平均コミット時間は統計の有効化以降の平均 (ナノ秒の値をミリ秒に換算) です。タイムアウト・ヒューリスティックは濃淡で表示します。' 1 $T1 @(
+        $sh = Build-Sheet $TB['cli_transactions'] '①トランザクション' 'トランザクション（Narayana、時系列）' '① jboss-cli の /subsystem=transactions。「区間」は前回の取得からの増分です。平均コミット時間は統計の有効化以降の平均 (ナノ秒の値をミリ秒に換算) です。タイムアウト・ヒューリスティックは濃淡で表示します。' 1 $TabC1 @(
             (CT),
             (C 'n' '区間' '開始' 'Δ number-of-transactions' 'int' 8 'delta' 'number-of-transactions'),
             (C 'c' '区間' 'コミット' 'Δ committed' 'int' 8 'delta' 'number-of-committed-transactions'),
@@ -4168,7 +4173,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('cli_jvm')) {
         Write-Info '集計: ① JVM（jboss-cli）'
-        $sh = Build-Sheet $TB['cli_jvm'] '①JVM（CLI）' 'JVM・サーバーの状態（jboss-cli、時系列）' '① jboss-cli で読む platform-mbean (スレッド・クラス・メモリ・NIO バッファ) と、サーバーの状態・処理中のリクエスト数 (request-controller)。OS スレッドは同じ時刻の /proc/<pid>/status の Threads です。応答 0 の行は jboss-cli が応答しなかった回 (高負荷・GC 停止・停止中) で、OS スレッド数だけを記録しています。その次に応答した回の「区間」の値は、前に応答した回からの増分です。' 1 $T1 @(
+        $sh = Build-Sheet $TB['cli_jvm'] '①JVM（CLI）' 'JVM・サーバーの状態（jboss-cli、時系列）' '① jboss-cli で読む platform-mbean (スレッド・クラス・メモリ・NIO バッファ) と、サーバーの状態・処理中のリクエスト数 (request-controller)。OS スレッドは同じ時刻の /proc/<pid>/status の Threads です。応答 0 の行は jboss-cli が応答しなかった回 (高負荷・GC 停止・停止中) で、OS スレッド数だけを記録しています。その次に応答した回の「区間」の値は、前に応答した回からの増分です。' 1 $TabC1 @(
             (CT),
             (C 'ok' '取得' '応答 (1=成功)' 'cli_ok' 'int' 7 'raw' 'cli_ok'),
             (C 'ms' '取得' '応答時間(ms)' 'cli_ms' 'int' 9 'raw' 'cli_ms'),
@@ -4202,7 +4207,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # ==================== ② jstat / jcmd / JFR ====================
     if ($TB.ContainsKey('jvm_jstat_gc')) {
         Write-Info '集計: ② ヒープ・GC（jstat）'
-        $sh = Build-Sheet $TB['jvm_jstat_gc'] '②ヒープ・GC（jstat）' 'ヒープ・GC・セーフポイント・JIT（jstat、時系列）' ('② jstat' + (MT 'jvm.jstat_option' ' ({0})') + '。容量・使用量は MB、GC の「区間」は前回の行からの増分、GC 時間率 = 区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安。経過時間は JVM の稼働秒の差) です。Concurrent は G1 の並行マーキングの中でアプリを止める停止 (Remark・Cleanup。1 回の並行マーキングで 2 回) の回数・時間で、並行して動く時間は含みません。セーフポイント停止は GC 以外 (コードの最適化の取り消し・スレッドダンプなど) の停止も含みます。Full GC・Old 使用率 85% 以上・GC 時間率 5% 以上は濃淡で表示します。') 1 $T2 @(
+        $sh = Build-Sheet $TB['jvm_jstat_gc'] '②ヒープ・GC（jstat）' 'ヒープ・GC・セーフポイント・JIT（jstat、時系列）' ('② jstat' + (MT 'jvm.jstat_option' ' ({0})') + '。容量・使用量は MB、GC の「区間」は前回の行からの増分、GC 時間率 = 区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安。経過時間は JVM の稼働秒の差) です。Concurrent は G1 の並行マーキングの中でアプリを止める停止 (Remark・Cleanup。1 回の並行マーキングで 2 回) の回数・時間で、並行して動く時間は含みません。セーフポイント停止は GC 以外 (コードの最適化の取り消し・スレッドダンプなど) の停止も含みます。Full GC・Old 使用率 85% 以上・GC 時間率 5% 以上は濃淡で表示します。') 1 $TabC2 @(
             (CT), (C 'up' '基本' 'JVM 稼働(秒)' 'uptime_s' 'dec1' 10 'raw' 'uptime_s'),
             (C 'hu' 'ヒープ（MB）' '使用（合計）' 'EU+S0U+S1U+OU' 'dec1' 10 'sum' 'EU,S0U,S1U,OU' $KM),
             (C 'hc' 'ヒープ（MB）' '容量（合計）' 'EC+S0C+S1C+OC' 'dec1' 10 'sum' 'EC,S0C,S1C,OC' $KM),
@@ -4247,7 +4252,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('jvm_jcmd_heap')) {
         Write-Info '集計: ② ヒープ（jcmd）'
-        $sh = Build-Sheet $TB['jvm_jcmd_heap'] '②ヒープ（jcmd）' 'ヒープ・メタスペースの詳細（jcmd GC.heap_info、時系列）' ('② jcmd <pid> GC.heap_info' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + '。G1 はリージョン (区画) 単位で管理し、Young・Survivor に使っているリージョン数が分かります。クラス空間 (Compressed Class Space) はメタスペースの一部です。使っている GC に無い項目・この収集データに値の無い項目の列は省いています (JDK 21 の G1 の予約は、perf-metrics.sh 3.2.0 からヒープの範囲のアドレスで求めます)。') 1 $T2 @(
+        $sh = Build-Sheet $TB['jvm_jcmd_heap'] '②ヒープ（jcmd）' 'ヒープ・メタスペースの詳細（jcmd GC.heap_info、時系列）' ('② jcmd <pid> GC.heap_info' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + '。G1 はリージョン (区画) 単位で管理し、Young・Survivor に使っているリージョン数が分かります。クラス空間 (Compressed Class Space) はメタスペースの一部です。使っている GC に無い項目・この収集データに値の無い項目の列は省いています (JDK 21 の G1 の予約は、perf-metrics.sh 3.2.0 からヒープの範囲のアドレスで求めます)。') 1 $TabC2 @(
             (CT), (C 'gc' '基本' 'GC' 'gc' 'textc' 8 'raw' 'gc'),
             (C 'ht' 'ヒープ（MB）' '確保' 'heap_total_kb' 'dec1' 9 'scale' 'heap_total_kb' $KM),
             (C 'hu' 'ヒープ（MB）' '使用' 'heap_used_kb' 'dec1' 9 'scale' 'heap_used_kb' $KM),
@@ -4275,7 +4280,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('jvm_codecache')) {
         Write-Info '集計: ② コードキャッシュ'
-        $sh = Build-Sheet $TB['jvm_codecache'] '②コードキャッシュ' 'コードキャッシュ（JIT でコンパイルしたコードの置き場、セグメント別の時系列）' '② jcmd <pid> Compiler.codecache。満杯になると JIT コンパイルが止まり、処理が遅くなります (満杯の回数 > 0 は要対応)。profiled = 途中段階のコード、non-profiled = 最適化済みのコード、non-nmethods = JVM 内部のコードです。' 2 $T2 @(
+        $sh = Build-Sheet $TB['jvm_codecache'] '②コードキャッシュ' 'コードキャッシュ（JIT でコンパイルしたコードの置き場、セグメント別の時系列）' '② jcmd <pid> Compiler.codecache。満杯になると JIT コンパイルが止まり、処理が遅くなります (満杯の回数 > 0 は要対応)。profiled = 途中段階のコード、non-profiled = 最適化済みのコード、non-nmethods = JVM 内部のコードです。' 2 $TabC2 @(
             (CT), (C 'sg' '基本' 'セグメント' 'segment' 'text' 22 'raw' 'segment'),
             (C 'sz' '容量（MB）' 'サイズ' 'size_kb' 'dec1' 8 'scale' 'size_kb' $KM),
             (C 'us' '容量（MB）' '使用' 'used_kb' 'dec1' 8 'scale' 'used_kb' $KM),
@@ -4307,7 +4312,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $specs = @((CT), (C 'tr' '合計（MB）' '予約' 'Total reserved' 'dec1' 9 'scale' 'Total.reserved_kb' $KM), (C 'tc' '合計（MB）' 'コミット' 'Total committed' 'dec1' 9 'scale' 'Total.committed_kb' $KM))
         foreach ($cat in $nmtOrder) { $specs += C ('nmt:' + $cat) 'コミット（MB、大きい順）' $cat $cat 'dec1' ([Math]::Max(8, [Math]::Min(14, (Units $cat) * 0.9))) 'scale' ($cat + '.committed_kb') $KM }
         if ($pv.Groups.Count -eq 0) { $specs = @((CT)) }
-        $sh = Build-Sheet $pv.T '②NMT' 'ネイティブメモリ（Native Memory Tracking、分類別の時系列）' '② jcmd <pid> VM.native_memory summary (PERF_NMT=summary のときだけ)。コミット = 実際に確保したメモリ。Java Heap = ヒープ、Class = クラスの情報 (メタスペース)、Thread = スレッドのスタック、Code = JIT のコード、GC = GC の管理領域、Internal・Other = JVM 内部・ダイレクトバッファなど。コンテナのメモリが足りなくなるとき、どこが増えているかを確認します。' 1 $T2 $specs
+        $sh = Build-Sheet $pv.T '②NMT' 'ネイティブメモリ（Native Memory Tracking、分類別の時系列）' '② jcmd <pid> VM.native_memory summary (PERF_NMT=summary のときだけ)。コミット = 実際に確保したメモリ。Java Heap = ヒープ、Class = クラスの情報 (メタスペース)、Thread = スレッドのスタック、Code = JIT のコード、GC = GC の管理領域、Internal・Other = JVM 内部・ダイレクトバッファなど。コンテナのメモリが足りなくなるとき、どこが増えているかを確認します。' 1 $TabC2 $specs
         $sh | Add-Member -NotePropertyName Order -NotePropertyValue $nmtOrder
         Put 'nmt' $sh
     }
@@ -4328,7 +4333,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         if ($pv.Groups.Count -eq 0) { $specs = @((CT)) }
         $tsSplit = $pv.Groups.Contains('jit') -or $pv.Groups.Contains('jfr')
-        $sh = Build-Sheet $pv.T '②スレッド状態' 'Java スレッドの状態（jcmd Thread.print、用途別の時系列）' ('② jcmd <pid> Thread.print' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + ' を用途別に数えたもの。処理中 = 仕事を待っていない (アイドルのスレッドプールの待ちを除いた) スレッド、ブロック = ロック (synchronized) の取得待ち、DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッドです。用途はスレッド名で分類しています (HTTP 処理 = default task-N、HTTP I/O = default I/O-N。分類は ③JBossスレッド と同じ)。数えるのは Java スレッドだけで、GC のスレッド・VM Thread は Java の状態を持たないため含みません (CPU は ③JBossスレッド を見てください)。' + $(if (-not $tsSplit -and $pv.Groups.Contains('jvm')) { 'この収集データ (perf-metrics.sh 3.1.0 まで) では、JIT コンパイラーと JFR のスレッドを「JVM 内部」に含めています。' } else { '' })) 1 $T2 $specs
+        $sh = Build-Sheet $pv.T '②スレッド状態' 'Java スレッドの状態（jcmd Thread.print、用途別の時系列）' ('② jcmd <pid> Thread.print' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + ' を用途別に数えたもの。処理中 = 仕事を待っていない (アイドルのスレッドプールの待ちを除いた) スレッド、ブロック = ロック (synchronized) の取得待ち、DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッドです。用途はスレッド名で分類しています (HTTP 処理 = default task-N、HTTP I/O = default I/O-N。分類は ③JBossスレッド と同じ)。数えるのは Java スレッドだけで、GC のスレッド・VM Thread は Java の状態を持たないため含みません (CPU は ③JBossスレッド を見てください)。' + $(if (-not $tsSplit -and $pv.Groups.Contains('jvm')) { 'この収集データ (perf-metrics.sh 3.1.0 まで) では、JIT コンパイラーと JFR のスレッドを「JVM 内部」に含めています。' } else { '' })) 1 $TabC2 $specs
         Add-CF $sh 'ab' 'gt' '0' 1; Add-CF $sh 'dbw' 'gt' '0' 0; Add-CF $sh 'http-task.k' 'gt' '0' 1
         Put 'ts' $sh
     }
@@ -4343,7 +4348,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         $jgcNote = '② JFR (Flight Recorder) の GC イベント 1 件 = 1 行。停止 = アプリのスレッドが止まった時間 (最長 = 1 回の停止の最大)。所要 = GC の開始から終了まで (G1 の並行マーキングなど、アプリと並行して動く時間を含む)。アプリと並行して動く GC (G1Old など) の GC 前・GC 後は開始時・終了時のヒープのため、回収はその間に作られたオブジェクトの分だけ少なく (負の値にも) なります。最長停止 200 ms 以上は濃淡で表示します (G1 の停止目標 MaxGCPauseMillis の既定値 200 ms)。'
         if ($jgcMissingStart -gt 0) { $jgcNote += ' ※jvm_start_ms が空欄の行が ' + $jgcMissingStart + ' 件あります (jdk.JVMInformation 欠如等。割り当て速度の計算では JVM 境界の誤結合を防ぐため除外します)。' }
-        $sh = Build-Sheet $TB['jfr_gc'] '②GC（JFR）' 'GC ごとの停止時間とヒープ（JFR jdk.GarbageCollection）' $jgcNote 1 $T2 @(
+        $sh = Build-Sheet $TB['jfr_gc'] '②GC（JFR）' 'GC ごとの停止時間とヒープ（JFR jdk.GarbageCollection）' $jgcNote 1 $TabC2 @(
             $(if ($TB['jfr_gc'].I.ContainsKey('epoch_ms')) { C 't' '基本' '日時' 'epoch_ms' 'dtms' 22 'timems' 'epoch_ms' } else { CT }),
             (C 'id' '基本' 'GC 番号' 'gc_id' 'int' 8 'raw' 'gc_id'),
             (C 'nm' '基本' '種類' 'name' 'text' 13 'raw' 'name'),
@@ -4363,7 +4368,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('jfr_stats')) {
         Write-Info '集計: ② JVM 統計（JFR）'
-        $sh = Build-Sheet $TB['jfr_stats'] '②JVM統計（JFR）' 'JVM の統計（JFR の定期イベント、時系列）' ('② JFR の定期イベント' + $(if ((M 'perf.jfr_interval') -ne '' -or (M 'perf.jfr_note') -ne '') { ' (' + ((@((MT 'perf.jfr_interval' '{0} 秒間隔'), (M 'perf.jfr_note')) | Where-Object { $_ -ne '' }) -join '、') + ')' } else { '' }) + '。CPU は JVM プロセスの user / system (この JVM が見ている CPU 全体を 100%)、例外 = 作られた Throwable の数 (スタックトレースの作成は重い)、コンテキストスイッチ = OS 全体の 1 秒あたりの切り替え回数。CPU 制限の列は JVM がコンテナと判定したとき (cgroup に上限がある) だけ値が入ります。値の無い列は省いています。') 1 $T2 @(
+        $sh = Build-Sheet $TB['jfr_stats'] '②JVM統計（JFR）' 'JVM の統計（JFR の定期イベント、時系列）' ('② JFR の定期イベント' + $(if ((M 'perf.jfr_interval') -ne '' -or (M 'perf.jfr_note') -ne '') { ' (' + ((@((MT 'perf.jfr_interval' '{0} 秒間隔'), (M 'perf.jfr_note')) | Where-Object { $_ -ne '' }) -join '、') + ')' } else { '' }) + '。CPU は JVM プロセスの user / system (この JVM が見ている CPU 全体を 100%)、例外 = 作られた Throwable の数 (スタックトレースの作成は重い)、コンテキストスイッチ = OS 全体の 1 秒あたりの切り替え回数。CPU 制限の列は JVM がコンテナと判定したとき (cgroup に上限がある) だけ値が入ります。値の無い列は省いています。') 1 $TabC2 @(
             (CT),
             (C 'ju' 'CPU（%、全 CPU）' 'JVM user' 'jvm_user_pct' 'dec1' 8 'raw' 'jvm_user_pct'),
             (C 'js' 'CPU（%、全 CPU）' 'JVM system' 'jvm_system_pct' 'dec1' 8 'raw' 'jvm_system_pct'),
@@ -4413,7 +4418,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $roleSum = Sum-ByEpoch $TB['os_top_process'] 'role' 'cpu_pct' $roleMap $roleCols
         }
         $t = Join-ByEpoch $TB['os_top_summary'] $roleSum
-        $sh = Build-Sheet $t '③top概要' 'top の概要（ロードアベレージ・タスク・CPU の内訳、時系列）' ('③ ' + $(if ((M 'os.top_source') -ne '') { M 'os.top_source' } else { 'top' }) + '。CPU（%、全 CPU）は VM 全体の CPU 時間の内訳 (us = アプリ、sy = カーネル、wa = I/O 待ち、st = steal: ほかの VM に CPU を取られた時間)。プロセス別 CPU は top の %CPU の合計 (1 コア = 100%) で、収集処理 = jboss-cli・jstat・jcmd・perf-metrics (このレポートのための収集の負荷) です。メモリは参考 (Container Insights で確認できます)。') 1 $T3 @(
+        $sh = Build-Sheet $t '③top概要' 'top の概要（ロードアベレージ・タスク・CPU の内訳、時系列）' ('③ ' + $(if ((M 'os.top_source') -ne '') { M 'os.top_source' } else { 'top' }) + '。CPU（%、全 CPU）は VM 全体の CPU 時間の内訳 (us = アプリ、sy = カーネル、wa = I/O 待ち、st = steal: ほかの VM に CPU を取られた時間)。プロセス別 CPU は top の %CPU の合計 (1 コア = 100%) で、収集処理 = jboss-cli・jstat・jcmd・perf-metrics (このレポートのための収集の負荷) です。メモリは参考 (Container Insights で確認できます)。') 1 $TabC3 @(
             (CT),
             (C 'l1' 'ロードアベレージ' '1 分' 'load1' 'dec2' 7 'raw' 'load1'), (C 'l5' 'ロードアベレージ' '5 分' 'load5' 'dec2' 7 'raw' 'load5'), (C 'l15' 'ロードアベレージ' '15 分' 'load15' 'dec2' 7 'raw' 'load15'),
             (C 'tt' 'タスク（プロセス）' '合計' 'tasks_total' 'int' 7 'raw' 'tasks_total'), (C 'tr' 'タスク（プロセス）' '実行中' 'tasks_running' 'int' 7 'raw' 'tasks_running'),
@@ -4433,7 +4438,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('os_top_process')) {
         Write-Info '集計: ③ top（プロセス）'
-        $sh = Build-Sheet $TB['os_top_process'] '③topプロセス' 'top のプロセス一覧（取得ごと）' ('③ ' + $(if ((M 'os.top_source') -ne '') { M 'os.top_source' } else { 'top' }) + '。CPU% は取得間隔の平均 (1 コア = 100%)。役割: jboss = JBoss の JVM、jboss-cli・jstat・jcmd・perf-metrics = 収集処理、standalone.sh = 起動スクリプト、other = その他。オートフィルターで役割・PID を絞り込めます。') 1 $T3 @(
+        $sh = Build-Sheet $TB['os_top_process'] '③topプロセス' 'top のプロセス一覧（取得ごと）' ('③ ' + $(if ((M 'os.top_source') -ne '') { M 'os.top_source' } else { 'top' }) + '。CPU% は取得間隔の平均 (1 コア = 100%)。役割: jboss = JBoss の JVM、jboss-cli・jstat・jcmd・perf-metrics = 収集処理、standalone.sh = 起動スクリプト、other = その他。オートフィルターで役割・PID を絞り込めます。') 1 $TabC3 @(
             (CT), (C 'pid' '基本' 'PID' 'pid' 'int' 7 'raw' 'pid'), (C 'rl' '基本' '役割' 'role' 'textc' 12 'raw' 'role'), (C 'us' '基本' 'ユーザー' 'user' 'text' 9 'raw' 'user'),
             (C 'st' '状態' '状態' 'state' 'textc' 5 'raw' 'state'), (C 'pr' '状態' '優先度' 'pr' 'textc' 6 'raw' 'pr'), (C 'ni' '状態' 'nice' 'ni' 'int' 5 'raw' 'ni'),
             (C 'cpu' '使用量' 'CPU%' 'cpu_pct' 'dec1' 7 'raw' 'cpu_pct'), (C 'mem' '使用量' 'メモリ%' 'mem_pct' 'dec1' 7 'raw' 'mem_pct'),
@@ -4445,7 +4450,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('os_top_threads')) {
         Write-Info '集計: ③ top（スレッド）'
-        $sh = Build-Sheet $TB['os_top_threads'] '③topスレッド' 'JBoss の CPU 使用率が高いスレッド（top -H、取得ごとの上位）' ('③ JBoss の JVM のスレッドを CPU 使用率の高い順に' + $(if ((M 'perf.top_threads') -ne '') { ' ' + (M 'perf.top_threads') + ' 件' } else { '記録したもの' }) + ' (1 コア = 100%)。スレッド名は Linux の制限で 15 文字までです。用途はスレッド名から分類しています (C2 / C1 CompilerThre = JIT、GC Thread・G1 = GC、default task = HTTP 処理、default I/O = HTTP I/O)。スレッドダンプ (threaddump/) の nid (16 進) と TID (10 進) で突き合わせられます。') 1 $T3 @(
+        $sh = Build-Sheet $TB['os_top_threads'] '③topスレッド' 'JBoss の CPU 使用率が高いスレッド（top -H、取得ごとの上位）' ('③ JBoss の JVM のスレッドを CPU 使用率の高い順に' + $(if ((M 'perf.top_threads') -ne '') { ' ' + (M 'perf.top_threads') + ' 件' } else { '記録したもの' }) + ' (1 コア = 100%)。スレッド名は Linux の制限で 15 文字までです。用途はスレッド名から分類しています (C2 / C1 CompilerThre = JIT、GC Thread・G1 = GC、default task = HTTP 処理、default I/O = HTTP I/O)。スレッドダンプ (threaddump/) の nid (16 進) と TID (10 進) で突き合わせられます。') 1 $TabC3 @(
             (CT), (C 'rk' '基本' '順位' 'rank' 'int' 5 'raw' 'rank'), (C 'tid' '基本' 'TID' 'tid' 'int' 7 'raw' 'tid'),
             (C 'nm' '基本' 'スレッド名' 'thread' 'text' 18 'raw' 'thread'), (C 'gp' '基本' '用途' '(スレッド名から)' 'textc' 9 'tgroup' 'thread'),
             (C 'st' '状態' '状態' 'state' 'textc' 5 'raw' 'state'), (C 'cpu' '使用量' 'CPU%' 'cpu_pct' 'dec1' 7 'raw' 'cpu_pct'), (C 'tm' '使用量' 'CPU 時間' 'time' 'textc' 10 'raw' 'time')
@@ -4455,7 +4460,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('os_ps')) {
         Write-Info '集計: ③ ps'
-        $sh = Build-Sheet $TB['os_ps'] '③ps' 'ps のプロセス一覧（取得ごと）' ('③ ' + $(if ((M 'os.ps_source') -ne '') { M 'os.ps_source' } else { 'ps' }) + '。%CPU は ps の定義どおり「起動からの平均」です (今の負荷は ③topプロセス を見てください)。スレッド数 (NLWP)・経過秒・親プロセスで、収集処理やスクリプトの起動状況を確認できます。') 1 $T3 @(
+        $sh = Build-Sheet $TB['os_ps'] '③ps' 'ps のプロセス一覧（取得ごと）' ('③ ' + $(if ((M 'os.ps_source') -ne '') { M 'os.ps_source' } else { 'ps' }) + '。%CPU は ps の定義どおり「起動からの平均」です (今の負荷は ③topプロセス を見てください)。スレッド数 (NLWP)・経過秒・親プロセスで、収集処理やスクリプトの起動状況を確認できます。') 1 $TabC3 @(
             (CT), (C 'pid' '基本' 'PID' 'pid' 'int' 7 'raw' 'pid'), (C 'ppid' '基本' '親 PID' 'ppid' 'int' 7 'raw' 'ppid'), (C 'rl' '基本' '役割' 'role' 'textc' 12 'raw' 'role'),
             (C 'us' '基本' 'ユーザー' 'user' 'text' 9 'raw' 'user'), (C 'st' '状態' '状態' 'stat' 'textc' 6 'raw' 'stat'), (C 'nl' '状態' 'スレッド数' 'nlwp' 'int' 8 'raw' 'nlwp'),
             (C 'rss' '使用量' 'RSS(MB)' 'rss_kb' 'dec1' 8 'scale' 'rss_kb' $KM), (C 'vsz' '使用量' 'VSZ(MB)' 'vsz_kb' 'dec1' 9 'scale' 'vsz_kb' $KM),
@@ -4477,13 +4482,13 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         foreach ($g in $pv.Groups) { if ($g -ne 'all') { $specs += C ($g + '.n') 'スレッド数（用途別）' (TG $g) ($g + '.threads') 'int' 8 'raw' ($g + '.threads') } }
         foreach ($g in @('http-task', 'gc')) { if ($pv.Groups.Contains($g)) { $specs += C ($g + '.v') '非自発的切替/秒（用途別）' (TG $g) ($g + '.nonvol_ctxsw_per_sec') 'dec1' 10 'raw' ($g + '.nonvol_ctxsw_per_sec') } }
         if ($pv.Groups.Count -eq 0) { $specs = @((CT)) }
-        $sh = Build-Sheet $pv.T '③JBossスレッド' 'JBoss のスレッドの用途別 CPU・状態（/proc、時系列）' ('③ /proc/<JBoss の PID>/task/* を' + (MT 'perf.proc_interval' ' {0} 秒ごとに') + '読み、スレッド名で用途別に集計。CPU（コア）= 区間の CPU 時間 ÷ 経過時間 (1.0 = 1 コアを使い切り)。非自発的切替 = 実行中に CPU を取り上げられた回数 (多いと CPU 不足)。GC・JIT のスレッド数は JVM が認識した CPU 数から決まります (④ を参照)。') 1 $T3 $specs
+        $sh = Build-Sheet $pv.T '③JBossスレッド' 'JBoss のスレッドの用途別 CPU・状態（/proc、時系列）' ('③ /proc/<JBoss の PID>/task/* を' + (MT 'perf.proc_interval' ' {0} 秒ごとに') + '読み、スレッド名で用途別に集計。CPU（コア）= 区間の CPU 時間 ÷ 経過時間 (1.0 = 1 コアを使い切り)。非自発的切替 = 実行中に CPU を取り上げられた回数 (多いと CPU 不足)。GC・JIT のスレッド数は JVM が認識した CPU 数から決まります (④ を参照)。') 1 $TabC3 $specs
         $sh | Add-Member -NotePropertyName TGroups -NotePropertyValue $pv.Groups
         Put 'jt' $sh
     }
     if ($TB.ContainsKey('os_jboss_proc')) {
         Write-Info '集計: ③ FD・TCP'
-        $sh = Build-Sheet $TB['os_jboss_proc'] '③FD・TCP' 'JBoss のファイル記述子・TCP 接続・RSS（/proc、時系列）' '③ /proc/<pid>/fd・/proc/net/tcp(6)・/proc/<pid>/status。TCP は JBoss が持っているソケットだけを数えます (受信側 = JBoss が待ち受けているポートへの接続、送信側 = JBoss から DB などへの接続)。TIME_WAIT は持ち主のプロセスが無いためタスク全体の数です。CLOSE_WAIT = 相手が切断したのに JBoss 側でまだ閉じていない接続 (増え続けるならクローズ漏れ)。' 1 $T3 @(
+        $sh = Build-Sheet $TB['os_jboss_proc'] '③FD・TCP' 'JBoss のファイル記述子・TCP 接続・RSS（/proc、時系列）' '③ /proc/<pid>/fd・/proc/net/tcp(6)・/proc/<pid>/status。TCP は JBoss が持っているソケットだけを数えます (受信側 = JBoss が待ち受けているポートへの接続、送信側 = JBoss から DB などへの接続)。TIME_WAIT は持ち主のプロセスが無いためタスク全体の数です。CLOSE_WAIT = 相手が切断したのに JBoss 側でまだ閉じていない接続 (増え続けるならクローズ漏れ)。' 1 $TabC3 @(
             (CT), (C 'pid' '基本' 'PID' 'pid' 'int' 7 'raw' 'pid'), (C 'th' '基本' 'スレッド' 'threads' 'int' 8 'raw' 'threads'),
             (C 'fd' 'ファイル記述子' '使用中' 'fd_count' 'int' 8 'raw' 'fd_count'), (C 'fl' 'ファイル記述子' '上限' 'fd_limit' 'int' 10 'raw' 'fd_limit'),
             (C 'fr' 'ファイル記述子' '使用率' '使用中÷上限' 'pct' 8 'ratio' 'fd_count,fd_limit'),
@@ -4504,7 +4509,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # ==================== ③ CPU スケジューリング (proc の収集が書く cpu_sched.csv) ====================
     if ($TB.ContainsKey('cpu_sched')) {
         Write-Info '集計: ③ CPU スケジューリング'
-        $sh = Build-Sheet $TB['cpu_sched'] '③CPUスケジューリング' 'CPU の使い方と待ち（/proc・cgroup、時系列）' ('③ /proc/stat・/proc/loadavg・/proc/<pid>/task・cgroup の cpu.stat と PSI。JBoss の CPU（コア）= JBoss のプロセスが区間に使った CPU 時間 ÷ 経過時間 (アプリ = HTTP 処理・HTTP I/O・EE・その他のスレッド)。アプリ・GC・JIT は用途別の内訳の一部で、JBoss 内部 (管理・トランザクションなど)・JVM 内部・JFR のスレッドはどれにも入らないため、合計とは一致しません (全部の用途は ③JBossスレッド)。JBoss の CPU の空欄は、前回の値が無く計算できない区間 (JBoss の起動直後など) です。取り分 = タスク定義から求めたこのコンテナの CPU (vCPU)、JVM の CPU 数 = JVM が前提にしている CPU の数 (cpu_env.csv)。実行可能 = CPU を使っている・待っているスレッドの数 (VM 全体)。steal・PSI (CPU を待った時間の割合)・スロットリング (cgroup の CPU 上限で止められた時間) は、空欄 = この環境では取得できない項目です。') 1 $T4 @(
+        $sh = Build-Sheet $TB['cpu_sched'] '③CPUスケジューリング' 'CPU の使い方と待ち（/proc・cgroup、時系列）' ('③ /proc/stat・/proc/loadavg・/proc/<pid>/task・cgroup の cpu.stat と PSI。JBoss の CPU（コア）= JBoss のプロセスが区間に使った CPU 時間 ÷ 経過時間 (アプリ = HTTP 処理・HTTP I/O・EE・その他のスレッド)。アプリ・GC・JIT は用途別の内訳の一部で、JBoss 内部 (管理・トランザクションなど)・JVM 内部・JFR のスレッドはどれにも入らないため、合計とは一致しません (全部の用途は ③JBossスレッド)。JBoss の CPU の空欄は、前回の値が無く計算できない区間 (JBoss の起動直後など) です。取り分 = タスク定義から求めたこのコンテナの CPU (vCPU)、JVM の CPU 数 = JVM が前提にしている CPU の数 (cpu_env.csv)。実行可能 = CPU を使っている・待っているスレッドの数 (VM 全体)。steal・PSI (CPU を待った時間の割合)・スロットリング (cgroup の CPU 上限で止められた時間) は、空欄 = この環境では取得できない項目です。') 1 $TabC4 @(
             (CT), (C 'cpus' '基本' 'CPU 数（OS）' 'cpus' 'int' 8 'raw' 'cpus'),
             (C 'jc' 'JBoss の CPU（コア）' '合計' 'jboss_cpu_cores' 'dec2' 8 'raw' 'jboss_cpu_cores'),
             (C 'ap' 'JBoss の CPU（コア）' 'アプリ' 'app_cpu_cores' 'dec2' 8 'raw' 'app_cpu_cores'),
@@ -4547,7 +4552,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $lt.Rows.Add([string[]]@($m.Groups[1].Value, $m.Groups[2].Value, $level, $msg))
             } else { $lt.Rows.Add([string[]]@('', '', '', $l)) }
         }
-        $shLog = Build-Sheet $lt '収集ログ' '収集ログ（perf/collector.log）' 'perf-metrics.sh の動作ログです。WARN = 一時的な失敗や設定の注意 (収集は続けています)、RESULT = ④ の判定結果。時刻はコンテナの時刻のままです。' 0 $T0 @(
+        $shLog = Build-Sheet $lt '収集ログ' '収集ログ（perf/collector.log）' 'perf-metrics.sh の動作ログです。WARN = 一時的な失敗や設定の注意 (収集は続けています)、RESULT = ④ の判定結果。時刻はコンテナの時刻のままです。' 0 $TabC0 @(
             (C 'tm' '基本' '時刻（コンテナ）' 'time' 'textc' 19 'raw' 'time'), (C 'cp' '基本' '収集' 'component' 'textc' 10 'raw' 'component'),
             (C 'lv' '基本' 'レベル' 'level' 'textc' 8 'raw' 'level'), (C 'ms' '内容' '内容' 'message' 'text' 160 'raw' 'message')
         )
@@ -8236,10 +8241,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $xUnitNote = $(if ($script:ChartTimeUnitEff -eq '1h') { '、横軸目盛: 1時間単位（横広 1 列レイアウト）' } elseif ($script:ChartTimeUnitEff -ne 'auto') { '、横軸目盛: ' + (Get-ChartTimeUnitLabel $script:ChartTimeUnitEff) } else { '' })
                 Add-TextEntry $zip $ent (Write-ChartsSheet $zip $idx $b.Name ('グラフ　' + $who.Label + '　' + $who.LogId) ('時系列グラフの時間軸は全グラフ共通 (' + $range + '、' + $tzNote + $xUnitNote + ')。モノトーン表示のため、折れ線は線の種類 (実線 → 破線 → 点線 → 長破線 → 一点鎖線 の順)、棒グラフは濃淡で系列を区別しています。各グラフの下の「概況」は、そのグラフのデータから読み取れる状況です。元データは各シートにあります。') $true)
             }
-            'jfrtop' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の上位（CPU・ロック・I/O・VM の操作）' ('② JFR (Flight Recorder) の記録全体の集計 (perf-metrics.sh jfr-csv)。' + $(if ($filtered) { '-From / -To の期間指定は反映されません。' } else { '' }) + $jfrNote) @(6, 14, 10, 12, 10, 10, 60, 64) $secJfrTop $T2 'landscape' $false) }
-            'jfrrec' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の記録' '② JFR の記録ファイル・JVM の情報・イベントの件数。.jfr は JDK Mission Control で開けます。' @(14, 40, 12, 19, 19, 80) $secJfrRec $T2 'landscape' $false) }
-            'cpujudge' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name '④ -XX:ActiveProcessorCount の要否' '④ Fargate は CPU を上限 (クォータ) ではなく CPU シェア (取り分の比率) で配分するため、JVM は cgroup から CPU の上限を読めず、タスクの VM の CPU 数をそのまま使います (JDK 19 以降と、17.0.5・11.0.17 以降の更新版は CPU シェアを CPU 数の計算に使いません: JDK-8281181。元に戻すオプション UseContainerCpuShares も JDK 21 では削除済み)。JVM が CPU を多く見積もると、GC・JIT・Undertow のスレッドが取り分に対して多すぎて CPU を奪い合います。perf-metrics.sh はタスク定義 (ECS タスクメタデータ v4) から取り分を求め、JVM が認識した CPU 数と比べて判定しています。' @(42, 18, 12, 12, 12, 12, 70) $secCpu $T4 'landscape' $false) }
-            'leak' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'メモリリーク調査（原因のプログラムを特定するデータの集め方）' ('このブックのデータ (perf-metrics.sh の既定の収集) で分かるのは「メモリが増え続けているか」までで (サマリーの「メモリリークの兆候」)、「何が (どのクラスが) 増え、どのコードが作り、どこから参照されて離されないのか」は分かりません。このシートは、それを特定するために追加で集めるデータのコマンドと、perf-metrics.sh で集める実装のサンプルを 2 通り示します: 方法 1 = いまの perf-metrics.sh に収集 leak を組み込む (2-1〜2-3)、方法 2 = perf-metrics.sh と切り離した別のシェル perf-leak.sh で、メモリリークの調査に必要なデータだけを集める (3-1〜3-3)。どちらも標準運用 (readonlyRootFilesystem: true のまま、ECS Exec を使わない) で、起動時から自動で集めて EFS に書き出します。コードは B 列の範囲を選んでコピーし、テキストエディターに貼り付けてください (1 行 = 1 セル。長い行は折り返して表示しますが、コピーすると 1 行です)。') @(14, 100, 60) $secLeak $T0 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId)) }
+            'jfrtop' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の上位（CPU・ロック・I/O・VM の操作）' ('② JFR (Flight Recorder) の記録全体の集計 (perf-metrics.sh jfr-csv)。' + $(if ($filtered) { '-From / -To の期間指定は反映されません。' } else { '' }) + $jfrNote) @(6, 14, 10, 12, 10, 10, 60, 64) $secJfrTop $TabC2 'landscape' $false) }
+            'jfrrec' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の記録' '② JFR の記録ファイル・JVM の情報・イベントの件数。.jfr は JDK Mission Control で開けます。' @(14, 40, 12, 19, 19, 80) $secJfrRec $TabC2 'landscape' $false) }
+            'cpujudge' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name '④ -XX:ActiveProcessorCount の要否' '④ Fargate は CPU を上限 (クォータ) ではなく CPU シェア (取り分の比率) で配分するため、JVM は cgroup から CPU の上限を読めず、タスクの VM の CPU 数をそのまま使います (JDK 19 以降と、17.0.5・11.0.17 以降の更新版は CPU シェアを CPU 数の計算に使いません: JDK-8281181。元に戻すオプション UseContainerCpuShares も JDK 21 では削除済み)。JVM が CPU を多く見積もると、GC・JIT・Undertow のスレッドが取り分に対して多すぎて CPU を奪い合います。perf-metrics.sh はタスク定義 (ECS タスクメタデータ v4) から取り分を求め、JVM が認識した CPU 数と比べて判定しています。' @(42, 18, 12, 12, 12, 12, 70) $secCpu $TabC4 'landscape' $false) }
+            'leak' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'メモリリーク調査（原因のプログラムを特定するデータの集め方）' ('このブックのデータ (perf-metrics.sh の既定の収集) で分かるのは「メモリが増え続けているか」までで (サマリーの「メモリリークの兆候」)、「何が (どのクラスが) 増え、どのコードが作り、どこから参照されて離されないのか」は分かりません。このシートは、それを特定するために追加で集めるデータのコマンドと、perf-metrics.sh で集める実装のサンプルを 2 通り示します: 方法 1 = いまの perf-metrics.sh に収集 leak を組み込む (2-1〜2-3)、方法 2 = perf-metrics.sh と切り離した別のシェル perf-leak.sh で、メモリリークの調査に必要なデータだけを集める (3-1〜3-3)。どちらも標準運用 (readonlyRootFilesystem: true のまま、ECS Exec を使わない) で、起動時から自動で集めて EFS に書き出します。コードは B 列の範囲を選んでコピーし、テキストエディターに貼り付けてください (1 行 = 1 セル。長い行は折り返して表示しますが、コピーすると 1 行です)。') @(14, 100, 60) $secLeak $TabC0 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId)) }
             'leakanalysis' {
                 $laSheetTitle = 'メモリリーク分析（' + $leakAna.SourceLabel + $(if ($leakAna.HasPair) { '前後比較' } else { '単一時点' }) + '）'
                 $laSheetDesc = if ($leakAna.HasHprof) {
@@ -8247,7 +8252,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 } else {
                     'perf フォルダ内の ' + $leakAna.SourceFilesText + ' を' + $(if ($leakAna.HasPair) { 'テスト前後で比較・' } else { '単一時点で' }) + '解析した結果です。アプリ固有クラスやパッケージ別の' + $(if ($leakAna.HasPair) { '増加' } else { '占有状況' }) + 'から、メモリリークの疑いがあるプログラム・クラスファイルを特定できます（保持サイズ・GC ルート参照経路の解析には GC.heap_dump (.hprof) を併せて配置してください）。'
                 }
-                Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name $laSheetTitle $laSheetDesc @(6, 13, 16, 40, 13, 13, 13, 12, 12, 12, 12, 44) $leakAna.Sections $T2 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId))
+                Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name $laSheetTitle $laSheetDesc @(6, 13, 16, 40, 13, 13, 13, 12, 12, 12, 12, 44) $leakAna.Sections $TabC2 'landscape' $false ($(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId))
             }
             'meta' { Add-TextEntry $zip $ent (Write-MetaSheet $idx $meta $dir $b.Hidden $metaOk $jvmInfoOk $metaRaw) }
             'legend' { Add-TextEntry $zip $ent (Write-LegendSheet $idx $Book $usedNote) }
@@ -8319,7 +8324,7 @@ function Write-MetaSheet([int]$sheetIdx, $meta, [string]$dir, [bool]$hidden, [bo
         $secs.Add($sec)
     }
     $note = $(if ($hidden) { '期待されるデータ (perf_meta.csv の収集条件・環境・ECS タスクメタデータの値、jvm_info.txt) が無いため、このシートは非表示にしています (凡例のシートの一覧にも載せていません)。' } else { '' })
-    return Write-SectionsSheet $sheetIdx '収集情報' '収集情報' $note $widths $secs $T0 'landscape' $false
+    return Write-SectionsSheet $sheetIdx '収集情報' '収集情報' $note $widths $secs $TabC0 'landscape' $false
 }
 
 #------------------------------------------------------------------------------
@@ -8456,7 +8461,7 @@ function Write-LegendSheet([int]$sheetIdx, $book, [string]$usedNote) {
         }
     }
     if ($null -ne $sec) { $secs.Add($sec) }
-    return Write-SectionsSheet $sheetIdx '凡例' '凡例・用語の説明' '' $widths $secs $T0 'landscape' $false
+    return Write-SectionsSheet $sheetIdx '凡例' '凡例・用語の説明' '' $widths $secs $TabC0 'landscape' $false
 }
 
 #------------------------------------------------------------------------------
@@ -9166,6 +9171,7 @@ public class PerfLeakReferrer {
 }
 
 public class PerfLeakCollection {
+    public bool StaticOwned;
     public string Key;
     public string CollectionType;
     public string OwnerLabel;
@@ -9190,6 +9196,7 @@ public class PerfLeakHprofResult {
     public string Warning;
     public string Mode;
     public bool IsDetailedGraph;
+    public string Limitation;
     public int IdSize;
     public long TimestampMs;
     public long FileBytes;
@@ -9578,9 +9585,220 @@ public static class PerfLeakAnalyzer {
 
     static Stream OpenHprofStream(string path, out bool isGzip) {
         isGzip = IsGzipFile(path);
-        FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.SequentialScan);
-        if (isGzip) return new GZipStream(fs, CompressionMode.Decompress, false);
-        return fs;
+        if (isGzip) return new ConcatGzipStream(path);
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.SequentialScan);
+    }
+
+    static int ReadFully(Stream s, byte[] buf, int off, int count) {
+        int total = 0;
+        while (total < count) {
+            int n = s.Read(buf, off + total, count - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    // gzip の最後のメンバーが途中で切れている (CRC32 / ISIZE が一致しない) ときに投げる
+    sealed class GzipTruncatedException : EndOfStreamException {
+        public GzipTruncatedException(string msg) : base(msg) { }
+    }
+
+    // ファイルの start から、次の gzip メンバーの候補 (1F 8B 08 で予約ビットが 0 のヘッダー。searchFrom 以降で最初のもの) の
+    // 手前までを返す読み取り専用ストリーム。Extend() で次の候補まで延ばす。ファイルを先読みしないので、ヘッダーだけ読む場合も軽い。
+    sealed class GzipMemberSlice : Stream {
+        readonly FileStream _fs;
+        readonly long _fileLen;
+        long _pos;
+        long _searchFrom;
+        long _limit;
+        byte[] _tmp = new byte[0];
+
+        public GzipMemberSlice(FileStream fs, long fileLen, long start, long searchFrom) {
+            _fs = fs;
+            _fileLen = fileLen;
+            _pos = start;
+            _searchFrom = searchFrom;
+            _limit = -1;
+        }
+
+        public long EndPos { get { return _pos; } }
+
+        public void Extend() {
+            _searchFrom = _pos + 1;
+            _limit = -1;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) {
+            if (count <= 0) return 0;
+            long end = _limit >= 0 ? _limit : _fileLen;
+            if (_pos >= end) return 0;
+            long want = Math.Min((long)count, end - _pos);
+            int look = (int)Math.Min(want + 3L, _fileLen - _pos);
+            if (_tmp.Length < look) _tmp = new byte[look];
+            if (_fs.Position != _pos) _fs.Position = _pos;
+            int n = ReadFully(_fs, _tmp, 0, look);
+            if (n <= 0) return 0;
+            int serve = (int)Math.Min(want, (long)n);
+            if (_limit < 0) {
+                int i0 = _searchFrom > _pos ? (int)Math.Min((long)serve, _searchFrom - _pos) : 0;
+                for (int i = i0; i < serve; i++) {
+                    if (_tmp[i] != 0x1F || i + 3 >= n) continue;
+                    if (_tmp[i + 1] == 0x8B && _tmp[i + 2] == 0x08 && (_tmp[i + 3] & 0xE0) == 0) {
+                        _limit = _pos + i;
+                        serve = i;
+                        break;
+                    }
+                }
+            }
+            if (serve > 0) Buffer.BlockCopy(_tmp, 0, buffer, offset, serve);
+            _pos += serve;
+            return serve;
+        }
+
+        public override bool CanRead { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { return _pos; } set { throw new NotSupportedException(); } }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+    }
+
+    // 連結された gzip メンバー (jcmd GC.heap_dump -gz=N は 1 MiB ごとのメンバーを連結して書く) をすべて読むストリーム。
+    // .NET Framework 4.x (Windows PowerShell 5.1) の GZipStream は最初のメンバーの終わりで EOF を返すため (連結対応は .NET Core 3.0 以降)、
+    // メンバーごとに GZipStream を作り直す。メンバーの終わりは、次の gzip ヘッダーの候補位置の直前 8 バイト (CRC32・ISIZE) が
+    // それまでに展開したデータと一致したときだけ認める。圧縮データの中の偶然の一致は CRC32・ISIZE で弾き、同じ GZipStream で
+    // 次の候補まで読み続ける (読み続けられない実装のときは、メンバーの先頭から作り直して返し済みの分を捨てる)。
+    // 最後のメンバーの CRC32・ISIZE が一致しない (途中で切れた) ときは GzipTruncatedException を投げる。
+    sealed class ConcatGzipStream : Stream {
+        static readonly uint[] CrcTable = MakeCrcTable();
+        readonly FileStream _fs;
+        readonly long _len;
+        FileStream _aux;
+        long _memberStart;
+        GzipMemberSlice _slice;
+        GZipStream _gz;
+        uint _crc;
+        long _emitted;
+        long _skip;
+        bool _progress;
+        bool _eof;
+        public int Members;
+
+        static uint[] MakeCrcTable() {
+            uint[] t = new uint[256];
+            for (uint n = 0; n < 256; n++) {
+                uint c = n;
+                for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                t[n] = c;
+            }
+            return t;
+        }
+
+        public ConcatGzipStream(string path) {
+            _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.SequentialScan);
+            _len = _fs.Length;
+            OpenMember(0);
+        }
+
+        void OpenMember(long start) {
+            _memberStart = start;
+            _crc = 0xFFFFFFFFu;
+            _emitted = 0;
+            _skip = 0;
+            OpenDecoder(start + 20);
+        }
+
+        void OpenDecoder(long searchFrom) {
+            if (_gz != null) { _gz.Dispose(); _gz = null; }
+            _slice = new GzipMemberSlice(_fs, _len, _memberStart, searchFrom);
+            _gz = new GZipStream(_slice, CompressionMode.Decompress, true);
+            _progress = false;
+        }
+
+        bool TrailerMatches(long end) {
+            if (end - _memberStart < 20) return false;
+            if (_aux == null) _aux = new FileStream(_fs.Name, FileMode.Open, FileAccess.Read, FileShare.Read, 4096);
+            byte[] t = new byte[8];
+            _aux.Position = end - 8;
+            if (ReadFully(_aux, t, 0, 8) != 8) return false;
+            uint crc = (uint)t[0] | ((uint)t[1] << 8) | ((uint)t[2] << 16) | ((uint)t[3] << 24);
+            uint isz = (uint)t[4] | ((uint)t[5] << 8) | ((uint)t[6] << 16) | ((uint)t[7] << 24);
+            return crc == (_crc ^ 0xFFFFFFFFu) && isz == (uint)(_emitted & 0xFFFFFFFFL);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) {
+            if (count <= 0) return 0;
+            while (!_eof) {
+                int n;
+                bool broken = false;
+                try {
+                    n = _gz.Read(buffer, offset, count);
+                } catch (InvalidDataException) {
+                    // 候補の位置で切った入力の終わりを不正なデータとして扱う実装もあるため、展開が進まなかったときと同じく作り直す
+                    n = 0;
+                    broken = true;
+                }
+                if (n > 0) {
+                    _progress = true;
+                    if (_skip > 0) {
+                        if (n <= _skip) { _skip -= n; continue; }
+                        int drop = (int)_skip;
+                        Buffer.BlockCopy(buffer, offset + drop, buffer, offset, n - drop);
+                        n -= drop;
+                        _skip = 0;
+                    }
+                    uint c = _crc;
+                    for (int i = 0; i < n; i++) c = CrcTable[(c ^ buffer[offset + i]) & 0xFF] ^ (c >> 8);
+                    _crc = c;
+                    _emitted += n;
+                    return n;
+                }
+                long end = _slice.EndPos;
+                if (_skip == 0 && !broken && TrailerMatches(end)) {
+                    Members++;
+                    _gz.Dispose();
+                    _gz = null;
+                    if (end >= _len) { _eof = true; break; }
+                    OpenMember(end);
+                    continue;
+                }
+                if (end >= _len) {
+                    throw new GzipTruncatedException("gzip のメンバー " + (Members + 1) + " 個目が途中で切れています (CRC32 / ISIZE が一致しません。展開できた量: " + (_emitted / 1048576L) + " MiB)");
+                }
+                if (_progress && !broken) {
+                    _slice.Extend();
+                    _progress = false;
+                    continue;
+                }
+                // 延ばしても展開が進まない: メンバーの先頭から作り直し、返し済みの分を捨てる (終わった候補より後ろだけを境界の候補にする)
+                _skip = _emitted;
+                OpenDecoder(end + 1);
+            }
+            return 0;
+        }
+
+        protected override void Dispose(bool disposing) {
+            if (disposing) {
+                if (_gz != null) { _gz.Dispose(); _gz = null; }
+                if (_aux != null) { _aux.Dispose(); _aux = null; }
+                _fs.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        public override bool CanRead { get { return true; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return false; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
     }
 
     static int HprofTypeSize(byte t, int idSize) {
@@ -9827,6 +10045,28 @@ public static class PerfLeakAnalyzer {
         }
     }
 
+    static void AddStreamCollection(Dictionary<string, PerfLeakCollection> colAgg, string ownLbl, string ownOrg, string ownPrg,
+                                    string typeName, int elemCount, string path, bool staticOwned) {
+        string ck = ownLbl + "|" + typeName;
+        PerfLeakCollection col;
+        if (!colAgg.TryGetValue(ck, out col)) {
+            col = new PerfLeakCollection();
+            col.Key = ck;
+            col.CollectionType = typeName;
+            col.OwnerLabel = ownLbl;
+            col.OwnerOrigin = ownOrg;
+            col.OwnerProgram = ownPrg;
+            col.ElementCount = elemCount;
+            col.RetainedBytes = 0;
+            col.PathToRoot = path;
+            col.StaticOwned = staticOwned;
+            colAgg[ck] = col;
+        } else if (elemCount > col.ElementCount) {
+            col.ElementCount = elemCount;
+            col.PathToRoot = path;
+        }
+    }
+
     public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects) {
         if (maxGraphObjects <= 0) maxGraphObjects = 2500000;
         PerfLeakHprofResult res = new PerfLeakHprofResult();
@@ -9834,6 +10074,7 @@ public static class PerfLeakAnalyzer {
         res.Valid = false;
         res.Warning = "";
         res.Mode = "";
+        res.Limitation = "";
         res.ByClass = new Dictionary<string, PerfLeakClassStat>(StringComparer.Ordinal);
         res.StaticRetainers = new List<PerfLeakRetainer>();
         res.TopDominators = new List<PerfLeakRetainer>();
@@ -9872,7 +10113,11 @@ public static class PerfLeakAnalyzer {
 
             int idSize = 8;
             bool truncated = false;
+            string truncatedMsg = "";
             bool unknownSub = false;
+            bool sawHeapSegment = false;
+            bool sawHeapDumpEnd = false;
+            string hprofVer = "";
 
             // ---------------- PASS 1: streaming metadata, histogram, roots, static fields ----------------
             bool gz1;
@@ -9887,6 +10132,7 @@ public static class PerfLeakAnalyzer {
                     res.Warning = "未対応の HPROF ID サイズです: " + idSize;
                     return res;
                 }
+                hprofVer = ver;
                 res.IdSize = idSize;
                 res.TimestampMs = (long)r.ReadU8();
 
@@ -9917,6 +10163,7 @@ public static class PerfLeakAnalyzer {
                             ulong nameId = r.ReadId(idSize);
                             loadClassNameId[cid] = nameId;
                         } else if (tag == 0x0C || tag == 0x1C) { // HEAP_DUMP / HEAP_DUMP_SEGMENT
+                            if (tag == 0x1C) sawHeapSegment = true;
                             long endPos = r.BytesRead + recLen;
                             while (r.BytesRead < endPos) {
                                 byte sub = r.ReadU1();
@@ -10076,17 +10323,34 @@ public static class PerfLeakAnalyzer {
                                 }
                             }
                         } else {
+                            if (tag == 0x2C) sawHeapDumpEnd = true; // HEAP_DUMP_END
                             r.Skip(recLen);
                         }
                     }
-                } catch (EndOfStreamException) {
+                } catch (EndOfStreamException eos) {
                     truncated = true;
+                    if (eos is GzipTruncatedException) truncatedMsg = eos.Message;
                 }
             }
 
-            if (truncated) {
-                res.Warning = "ヒープダンプの末尾が途中で切れています（読み込みできた範囲で集計しました）。";
-            } else if (unknownSub) {
+            // 不完全なヒープダンプ (途中で切れた・HEAP_DUMP_END が無い・オブジェクトが無い) は Valid にせず、前後比較と判定から外す。
+            // JDK の jcmd / jmap が書く HPROF 1.0.2 は HEAP_DUMP_SEGMENT の後に必ず HEAP_DUMP_END を書く。
+            bool missingEnd = !truncated && sawHeapSegment && !sawHeapDumpEnd && hprofVer == "JAVA PROFILE 1.0.2";
+            if (truncated || missingEnd) {
+                string why = truncated
+                    ? (truncatedMsg != "" ? truncatedMsg : "レコードの途中でファイルが終わっています")
+                    : "最後の HEAP DUMP END レコードがありません";
+                res.Warning = "ヒープダンプが途中で切れています (" + why + "。読めた範囲: オブジェクト "
+                    + res.TotalObjects.ToString("N0", CultureInfo.InvariantCulture) + " 個)。不完全なダンプは前後比較・判定から除外しました。採取し直してください。";
+                res.Mode = "不完全なヒープダンプ (解析対象外)";
+                return res;
+            }
+            if (res.TotalObjects <= 0) {
+                res.Warning = "ヒープダンプにオブジェクトがありません (ヘッダーだけ、または HEAP DUMP のレコードがありません)。前後比較・判定から除外しました。";
+                res.Mode = "オブジェクトなし (解析対象外)";
+                return res;
+            }
+            if (unknownSub) {
                 res.Warning = "一部未対応の HPROF サブレコードをスキップしました。";
             }
 
@@ -10906,6 +11170,7 @@ public static class PerfLeakAnalyzer {
                         col.ElementCount = nodeColSize[nd];
                         col.RetainedBytes = retained[nd];
                         col.PathToRoot = formatPath(nd);
+                        col.StaticOwned = own[0].StartsWith("[Static] ", StringComparison.Ordinal);
                         colAgg[ck] = col;
                     } else {
                         if (nodeColSize[nd] > col.ElementCount) col.ElementCount = nodeColSize[nd];
@@ -10977,6 +11242,24 @@ public static class PerfLeakAnalyzer {
                 Dictionary<string, PerfLeakReferrer> refAgg = new Dictionary<string, PerfLeakReferrer>(StringComparer.Ordinal);
                 Dictionary<string, PerfLeakCollection> colAgg = new Dictionary<string, PerfLeakCollection>(StringComparer.Ordinal);
 
+                // 3.12.1: ストリーミング解析では保持サイズを計算できないため、static フィールドの保持を次の 2 つで拾う。
+                //   - static フィールドが直接参照するオブジェクトの参照先 (1 段先) を記録する (staticChildOwner)
+                //   - 要素数 500 以上のコレクションと長さ 500 以上の配列を記録し、読み終えてから static の直接・1 段先と突き合わせる
+                //     (ダンプ内の順序に関係なく所有者を決めるため。配列は static の直接・1 段先のものだけを一覧に出す)
+                // 記録数には上限を設け、4〜5.4 GB のヒープでもメモリを使い過ぎないようにする。
+                const int MaxStaticChildren = 1000000;
+                const int MaxBigCollections = 500000;
+                const int MaxBigArrays = 1000000;
+                const int BigElemThreshold = 500;
+                bool streamCapHit = false;
+                Dictionary<ulong, string[]> staticChildOwner = new Dictionary<ulong, string[]>(4096);
+                List<ulong> bigColIds = new List<ulong>(1024);
+                List<ClassDef> bigColDefs = new List<ClassDef>(1024);
+                List<int> bigColSizes = new List<int>(1024);
+                List<ulong> bigArrIds = new List<ulong>(1024);
+                List<ulong> bigArrCls = new List<ulong>(1024);
+                List<uint> bigArrLens = new List<uint>(1024);
+
                 bool gz2;
                 byte[] instBuf = new byte[4096];
                 using (FastReader r = new FastReader(OpenHprofStream(path, out gz2), 262144)) {
@@ -11014,11 +11297,28 @@ public static class PerfLeakAnalyzer {
                                     if (nbytes > 0 && classDefs.TryGetValue(cid, out cd) && (cd.RefOffsets.Length > 0 || cd.IsCollection)) {
                                         if (nbytes > instBuf.Length) instBuf = new byte[nbytes];
                                         r.ReadExact(instBuf, 0, nbytes);
+                                        string[] stOwnInst;
+                                        if (!staticTargetOwner.TryGetValue(oid, out stOwnInst)) stOwnInst = null;
+                                        bool holderVisible = cd.Origin == "アプリ / 業務候補"
+                                            || (cd.Origin == "ミドルウェア / ライブラリ" && !cd.DecodedName.EndsWith("ClassLoader", StringComparison.Ordinal));
                                         for (int i = 0; i < cd.RefOffsets.Length; i++) {
                                             if (cd.RefIsWeak[i]) continue;
                                             int off = cd.RefOffsets[i];
                                             if (off + idSize > nbytes) break;
                                             ulong tid = ReadBigEndianId(instBuf, off, idSize);
+                                            if (tid != 0 && stOwnInst != null && !staticChildOwner.ContainsKey(tid)) {
+                                                if (staticChildOwner.Count < MaxStaticChildren) {
+                                                    string chFn = fieldNamePool[cd.RefFieldNameIds[i]];
+                                                    string chPath = stOwnInst[0] + " -> " + cd.DecodedName + "." + chFn;
+                                                    // 詳細グラフ解析の所有者の決め方 (findOwner) に合わせる: アプリ・ミドルウェアの保持クラスならそのフィールド、
+                                                    // JDK のラッパーなどは static フィールドを所有者にする (テスト前後で解析方式が違っても同じキーになる)
+                                                    staticChildOwner[tid] = holderVisible
+                                                        ? new string[] { cd.DecodedName + "." + chFn, cd.Origin, cd.ProgramName, chPath }
+                                                        : new string[] { stOwnInst[0], stOwnInst[1], stOwnInst[2], chPath };
+                                                } else {
+                                                    streamCapHit = true;
+                                                }
+                                            }
                                             string tCls;
                                             if (tid != 0 && sampledTargetMap.TryGetValue(tid, out tCls)) {
                                                 string fn = fieldNamePool[cd.RefFieldNameIds[i]];
@@ -11049,26 +11349,13 @@ public static class PerfLeakAnalyzer {
                                                 int iv = ReadBigEndianI4(instBuf, cd.ColSizeOffset);
                                                 csz = iv < 0 ? 0 : iv;
                                             }
-                                            if (csz >= 500) {
-                                                string[] stOwn;
-                                                string ownLbl = staticTargetOwner.TryGetValue(oid, out stOwn) ? stOwn[0] : "(インスタンス保持・大規模ヒープ)";
-                                                string ownOrg = (stOwn != null) ? stOwn[1] : "ミドルウェア / ライブラリ";
-                                                string ownPrg = (stOwn != null) ? stOwn[2] : "";
-                                                string ck = ownLbl + "|" + cd.DecodedName;
-                                                PerfLeakCollection col;
-                                                if (!colAgg.TryGetValue(ck, out col)) {
-                                                    col = new PerfLeakCollection();
-                                                    col.Key = ck;
-                                                    col.CollectionType = cd.DecodedName;
-                                                    col.OwnerLabel = ownLbl;
-                                                    col.OwnerOrigin = ownOrg;
-                                                    col.OwnerProgram = ownPrg;
-                                                    col.ElementCount = csz;
-                                                    col.RetainedBytes = 0;
-                                                    col.PathToRoot = ownLbl + " -> " + cd.DecodedName + " (要素数 " + csz + ")";
-                                                    colAgg[ck] = col;
-                                                } else if (csz > col.ElementCount) {
-                                                    col.ElementCount = csz;
+                                            if (csz >= BigElemThreshold) {
+                                                if (bigColIds.Count < MaxBigCollections) {
+                                                    bigColIds.Add(oid);
+                                                    bigColDefs.Add(cd);
+                                                    bigColSizes.Add(csz);
+                                                } else {
+                                                    streamCapHit = true;
                                                 }
                                             }
                                         }
@@ -11076,9 +11363,20 @@ public static class PerfLeakAnalyzer {
                                         r.Skip(nbytes);
                                     }
                                 } else if (sub == 0x22) {
-                                    r.Skip((long)idSize + 4L);
+                                    ulong aoid = r.ReadId(idSize);
+                                    r.Skip(4);
                                     uint nelem = r.ReadU4();
-                                    r.Skip((long)idSize + (long)nelem * (long)idSize);
+                                    ulong acid = r.ReadId(idSize);
+                                    r.Skip((long)nelem * (long)idSize);
+                                    if (nelem >= (uint)BigElemThreshold) {
+                                        if (bigArrIds.Count < MaxBigArrays) {
+                                            bigArrIds.Add(aoid);
+                                            bigArrCls.Add(acid);
+                                            bigArrLens.Add(nelem);
+                                        } else {
+                                            streamCapHit = true;
+                                        }
+                                    }
                                 } else if (sub == 0x23) {
                                     r.Skip((long)idSize + 4L);
                                     uint nelem = r.ReadU4();
@@ -11093,6 +11391,43 @@ public static class PerfLeakAnalyzer {
                         }
                     } catch (EndOfStreamException) { }
                 }
+
+                // 記録したコレクション・配列の所有者を決める (static の直接 → static の 1 段先 → それ以外)
+                int staticColCount = 0;
+                for (int i = 0; i < bigColIds.Count; i++) {
+                    ClassDef cd = bigColDefs[i];
+                    int csz = bigColSizes[i];
+                    string[] own;
+                    if (staticTargetOwner.TryGetValue(bigColIds[i], out own)) {
+                        AddStreamCollection(colAgg, own[0], own[1], own[2], cd.DecodedName, csz, own[0] + " -> " + cd.DecodedName + " (要素数 " + csz + ")", true);
+                        staticColCount++;
+                    } else if (staticChildOwner.TryGetValue(bigColIds[i], out own)) {
+                        AddStreamCollection(colAgg, own[0], own[1], own[2], cd.DecodedName, csz, own[3] + " -> " + cd.DecodedName + " (要素数 " + csz + ")", true);
+                        staticColCount++;
+                    } else {
+                        string ownLbl = "(インスタンス保持・大規模ヒープ)";
+                        AddStreamCollection(colAgg, ownLbl, "ミドルウェア / ライブラリ", "", cd.DecodedName, csz, ownLbl + " -> " + cd.DecodedName + " (要素数 " + csz + ")", false);
+                    }
+                }
+                for (int i = 0; i < bigArrIds.Count; i++) {
+                    string[] own;
+                    string ownPath;
+                    if (staticTargetOwner.TryGetValue(bigArrIds[i], out own)) ownPath = own[0];
+                    else if (staticChildOwner.TryGetValue(bigArrIds[i], out own)) ownPath = own[3];
+                    else continue;
+                    int cidx;
+                    string aCls = arrayClassIdToIdx.TryGetValue(bigArrCls[i], out cidx) ? classNamesByIdx[cidx] : "java.lang.Object[]";
+                    int alen = bigArrLens[i] > (uint)int.MaxValue ? int.MaxValue : (int)bigArrLens[i];
+                    AddStreamCollection(colAgg, own[0], own[1], own[2], aCls, alen, ownPath + " -> " + aCls + " (配列長 " + alen + ")", true);
+                    staticColCount++;
+                }
+                bigColIds = null; bigColDefs = null; bigColSizes = null; bigArrIds = null; bigArrCls = null; bigArrLens = null;
+                staticChildOwner = null;
+                res.Limitation = "ストリーミング解析（オブジェクト数 " + res.TotalObjects.ToString("N0", CultureInfo.InvariantCulture)
+                    + " 個が上限 " + maxGraphObjects.ToString("N0", CultureInfo.InvariantCulture) + " 個を超えたため）では、保持サイズ (Retained Size)・Dominator Tree・GC ルートからの経路を計算していません。"
+                    + "static フィールドによる保持は、static フィールドが直接または 1 段先で参照するコレクション（要素数 " + BigElemThreshold + " 以上）・配列（長さ " + BigElemThreshold + " 以上）の要素数で判定しています（該当 "
+                    + staticColCount + " 件。2 段以上先の保持・要素数の少ないコレクションは検出できません）。"
+                    + (streamCapHit ? "記録数の上限に達したため、一部のコレクション・配列・参照先を省略しました。" : "");
 
                 res.Referrers.AddRange(refAgg.Values);
                 res.Referrers.Sort(delegate(PerfLeakReferrer a, PerfLeakReferrer b) { return b.RefCount.CompareTo(a.RefCount); });
@@ -11457,6 +11792,27 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     $hasHprofAfter = ($null -ne $da -and $da.Valid)
     $hasHprofPair = ($hasHprofBefore -and $hasHprofAfter)
     $hasHprofAny = ($hasHprofBefore -or $hasHprofAfter)
+    # 解析できなかった (途中で切れた・オブジェクトが無い) ヒープダンプは前後比較・判定から外し、ファイル一覧にも理由を示す (3.12.1)
+    foreach ($bad in @(@($db, $found.HprofPair.Before, 'テスト前'), @($da, $found.HprofPair.After, 'テスト後'))) {
+        if ($null -ne $bad[0] -and -not $bad[0].Valid) {
+            $bad[1].SelectedRole = '読込不可（比較対象外）'
+            $bad[1].RoleNote = $bad[0].Warning
+            $warns.Add($bad[2] + 'のヒープダンプ ' + $bad[1].Name + ' は解析できなかったため、前後比較と判定に使っていません。' + $(if ($hasHprofBefore -or $hasHprofAfter) { 'もう一方のヒープダンプだけの単一時点の分析です。' } else { '' }))
+        }
+    }
+    # 保持サイズ (Retained Size) は詳細グラフ解析のときだけ求まる。ストリーミング解析の側は 0 ではなく「不明」として扱う (3.12.1)
+    $retBeforeOk = ($hasHprofBefore -and $db.IsDetailedGraph)
+    $retAfterOk = ($hasHprofAfter -and $da.IsDetailedGraph)
+    $retCmp = ($hasHprofPair -and $retBeforeOk -and $retAfterOk)
+    $streamUsed = (($hasHprofBefore -and -not $db.IsDetailedGraph) -or ($hasHprofAfter -and -not $da.IsDetailedGraph))
+    $streamNote = ''
+    if ($streamUsed) {
+        $limParts = @()
+        if ($hasHprofBefore -and -not $db.IsDetailedGraph) { $limParts += ('テスト前: ' + $db.Limitation) }
+        if ($hasHprofAfter -and -not $da.IsDetailedGraph) { $limParts += ('テスト後: ' + $da.Limitation) }
+        $streamNote = ($limParts -join "`n")
+        $warns.Add('大規模ヒープのためストリーミング解析で実行しました。保持サイズによる判定は行っていません。static フィールドの保持はコレクション・配列の要素数で判定しています (詳しくは「解析の制約」)。')
+    }
 
     # If no .txt histogram existed, synthesize class diff table from HPROF class stats!
     $classSrcLabel = 'クラス別ヒストグラム (GC.class_histogram)'
@@ -11491,8 +11847,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
 
     # Map HPROF per-class retained sizes & best referrer path for cross-referencing
     $retBeforeByCls = @{}; $retAfterByCls = @{}
-    if ($hasHprofBefore) { foreach ($k in $db.ByClass.Keys) { $retBeforeByCls[$k] = [long]$db.ByClass[$k].RetainedBytes } }
-    if ($hasHprofAfter) { foreach ($k in $da.ByClass.Keys) { $retAfterByCls[$k] = [long]$da.ByClass[$k].RetainedBytes } }
+    if ($retBeforeOk) { foreach ($k in $db.ByClass.Keys) { $retBeforeByCls[$k] = [long]$db.ByClass[$k].RetainedBytes } }
+    if ($retAfterOk) { foreach ($k in $da.ByClass.Keys) { $retAfterByCls[$k] = [long]$da.ByClass[$k].RetainedBytes } }
     $primaryHprof = $(if ($hasHprofAfter) { $da } elseif ($hasHprofBefore) { $db } else { $null })
     $bestRefByCls = @{}
     if ($null -ne $primaryHprof) {
@@ -11525,9 +11881,9 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         foreach ($sk in $sKeys) {
             $b = $sbMap[$sk]; $a = $saMap[$sk]
             $ref = $(if ($null -ne $a) { $a } else { $b })
-            $rb = $(if ($hasHprofBefore) { if ($null -ne $b) { [long]$b.RetainedBytes } else { 0L } } else { $null })
-            $ra = $(if ($hasHprofAfter) { if ($null -ne $a) { [long]$a.RetainedBytes } else { 0L } } else { $null })
-            $rd = $(if ($hasHprofPair) { [long]$ra - [long]$rb } else { $null })
+            $rb = $(if ($retBeforeOk) { if ($null -ne $b) { [long]$b.RetainedBytes } else { 0L } } else { $null })
+            $ra = $(if ($retAfterOk) { if ($null -ne $a) { [long]$a.RetainedBytes } else { 0L } } else { $null })
+            $rd = $(if ($retCmp) { [long]$ra - [long]$rb } else { $null })
             $cb = $(if ($null -ne $b) { [int]$b.CollectionSize } else { 0 })
             $ca = $(if ($null -ne $a) { [int]$a.CollectionSize } else { 0 })
             $staticDiff.Add([pscustomobject]@{
@@ -11535,7 +11891,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
                 TargetClass = $ref.TargetClass; ProgramName = $ref.ProgramName
                 RetBefore = $rb; RetAfter = $ra; RetDelta = $rd
                 ColBefore = $cb; ColAfter = $ca; PathToRoot = $ref.PathToRoot
-                SortKey = $(if ($hasHprofPair) { [long]$rd } elseif ($hasHprofAfter) { [long]$ra } else { [long]$rb })
+                SortKey = $(if ($retCmp) { [long]$rd } elseif ($retAfterOk) { [long]$ra } elseif ($retBeforeOk) { [long]$rb } else { 0L })
             })
         }
     }
@@ -11555,15 +11911,16 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
             $eb = $(if ($hasHprofBefore) { if ($null -ne $b) { [int]$b.ElementCount } else { 0 } } else { $null })
             $ea = $(if ($hasHprofAfter) { if ($null -ne $a) { [int]$a.ElementCount } else { 0 } } else { $null })
             $ed = $(if ($hasHprofPair) { [int]$ea - [int]$eb } else { $null })
-            $rb = $(if ($hasHprofBefore) { if ($null -ne $b) { [long]$b.RetainedBytes } else { 0L } } else { $null })
-            $ra = $(if ($hasHprofAfter) { if ($null -ne $a) { [long]$a.RetainedBytes } else { 0L } } else { $null })
-            $rd = $(if ($hasHprofPair) { [long]$ra - [long]$rb } else { $null })
+            $rb = $(if ($retBeforeOk) { if ($null -ne $b) { [long]$b.RetainedBytes } else { 0L } } else { $null })
+            $ra = $(if ($retAfterOk) { if ($null -ne $a) { [long]$a.RetainedBytes } else { 0L } } else { $null })
+            $rd = $(if ($retCmp) { [long]$ra - [long]$rb } else { $null })
             $colDiff.Add([pscustomobject]@{
                 Key = $ck; CollectionType = $ref.CollectionType; OwnerLabel = $ref.OwnerLabel
                 OwnerOrigin = $ref.OwnerOrigin; OwnerProgram = $ref.OwnerProgram
                 ElemBefore = $eb; ElemAfter = $ea; ElemDelta = $ed
                 RetBefore = $rb; RetAfter = $ra; RetDelta = $rd
                 PathToRoot = $ref.PathToRoot
+                StaticOwned = ([bool]$(if ($null -ne $a) { $a.StaticOwned } else { $false }) -or [bool]$(if ($null -ne $b) { $b.StaticOwned } else { $false }))
                 SortKey = $(if ($hasHprofPair) { if ($rd -gt 0) { [long]$rd } else { [long]$ed * 1024L } } elseif ($hasHprofAfter) { if ($ra -gt 0) { [long]$ra } else { [long]$ea * 1024L } } else { if ($rb -gt 0) { [long]$rb } else { [long]$eb * 1024L } })
             })
         }
@@ -11614,7 +11971,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         $instDelta = $(if ($null -ne $c.DeltaInst) { [long]$c.DeltaInst } else { 0L })
         $retB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
         $retA = $(if ($retAfterByCls.ContainsKey($c.ClassName)) { [long]$retAfterByCls[$c.ClassName] } else { 0L })
-        $retDeltaMB = $(if ($hasHprofPair) { ([double]($retA - $retB)) / $mb } else { 0.0 })
+        $retDeltaMB = $(if ($retCmp) { ([double]($retA - $retB)) / $mb } else { 0.0 })
         $effMB = [Math]::Max($shDeltaMB, $retDeltaMB)
         $isApp = ($c.Origin -eq 'アプリ / 業務候補')
         $isMwInd = ($c.Origin -eq 'ミドルウェア / ライブラリ' -and (Test-MiddlewareLeakIndicator $c.ClassName))
@@ -11706,7 +12063,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         $shMB = $(if ($hasClassPair) { [Math]::Round([double]$c.DeltaBytes / $mb, 2) } else { [Math]::Round([double]$c.SortBytes / $mb, 2) })
         $retB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
         $retA = $(if ($retAfterByCls.ContainsKey($c.ClassName)) { [long]$retAfterByCls[$c.ClassName] } else { 0L })
-        $retMB = $(if ($hasHprofPair) { [Math]::Round(([double]($retA - $retB)) / $mb, 2) } elseif ($hasHprofAfter -and $retA -gt 0) { [Math]::Round([double]$retA / $mb, 2) } elseif ($hasHprofBefore -and $retB -gt 0) { [Math]::Round([double]$retB / $mb, 2) } else { $null })
+        $retMB = $(if ($retCmp) { [Math]::Round(([double]($retA - $retB)) / $mb, 2) } elseif ($hasHprofPair) { $null } elseif ($hasHprofAfter -and $retA -gt 0) { [Math]::Round([double]$retA / $mb, 2) } elseif ($hasHprofBefore -and $retB -gt 0) { [Math]::Round([double]$retB / $mb, 2) } else { $null })
         $pathTx = ''
         if ($bestRefByCls.ContainsKey($c.ClassName)) {
             $rf = $bestRefByCls[$c.ClassName]
@@ -11722,23 +12079,27 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     foreach ($co in $colDiff) {
         $singleElem = $(if ($hasHprofAfter) { [int]$co.ElemAfter } else { [int]$co.ElemBefore })
         $ed = $(if ($hasHprofPair) { [int]$co.ElemDelta } else { $singleElem })
-        $rdMB = $(if ($hasHprofPair -and $null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } elseif ($hasHprofBefore -and $null -ne $co.RetBefore) { [double]$co.RetBefore / $mb } else { 0.0 })
-        if ($co.OwnerLabel.StartsWith('[Static] ', [StringComparison]::Ordinal)) { continue } # already covered by Static Retainers
+        # 前後の両方が詳細グラフ解析のときだけ保持サイズの増減を使う (片方がストリーミング解析なら保持サイズは不明。0 として扱わない)
+        $rdMB = $(if ($hasHprofPair) { if ($null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } else { 0.0 } } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } elseif ($hasHprofBefore -and $null -ne $co.RetBefore) { [double]$co.RetBefore / $mb } else { 0.0 })
+        # static フィールドが持つコレクションは、詳細グラフ解析なら Static 保持元 (a) で扱い済み。ストリーミング解析では (a) が無いのでここで判定する
+        if ($co.OwnerLabel.StartsWith('[Static] ', [StringComparison]::Ordinal) -and -not $streamUsed) { continue }
+        $colRetKnown = $(if ($hasHprofPair) { $retCmp } elseif ($hasHprofAfter) { $retAfterOk } else { $retBeforeOk })
+        $staticByCount = ([bool]$co.StaticOwned -and -not $colRetKnown)
         $isTl = ($co.OwnerLabel -match 'ThreadLocal' -or $co.PathToRoot -match 'ThreadLocal')
-        $isAppOrMw = ($co.OwnerOrigin -ne 'JDK / 配列' -or $isTl)
+        $isAppOrMw = ($co.OwnerOrigin -ne 'JDK / 配列' -or $isTl -or $staticByCount)
         if (-not $isAppOrMw) { continue }
         $lv = 0
         if ($hasHprofPair) {
-            if ($rdMB -ge 10.0 -or ($ed -ge 5000 -and $rdMB -ge 1.0)) { $lv = 3 }
+            if ($rdMB -ge 10.0 -or ($ed -ge 5000 -and $rdMB -ge 1.0) -or ($staticByCount -and $ed -ge 10000)) { $lv = 3 }
             elseif ($rdMB -ge 1.0 -or ($isTl -and $ed -ge 200 -and $rdMB -ge 0.05) -or $ed -ge 1000) { $lv = 2 }
-            elseif ($ed -ge 300 -and $rdMB -ge 0.05) { $lv = 1 }
+            elseif (($ed -ge 300 -and $rdMB -ge 0.05) -or ($staticByCount -and $ed -ge 300)) { $lv = 1 }
         } else {
-            if ($rdMB -ge 10.0 -or ($isTl -and $ed -ge 500)) { $lv = 2 }
+            if ($rdMB -ge 10.0 -or ($isTl -and $ed -ge 500) -or ($staticByCount -and $ed -ge 100000)) { $lv = 2 }
             elseif ($ed -ge 1000) { $lv = 1 }
         }
         if ($lv -gt 0) {
-            $kindLbl = $(if ($isTl) { 'ThreadLocal 保持' } else { '肥大化コレクション' })
-            $det = '【保持元】' + $co.PathToRoot + '（要素数: ' + $(if ($hasHprofPair) { (N0 $co.ElemBefore) + ' → ' + (N0 $co.ElemAfter) } else { N0 $singleElem }) + ' 件）' + "`n【確認】" + $(if ($isTl) { 'ThreadLocal に紐づくコレクションが肥大化しています。処理終了時の finally ブロックで ThreadLocal.remove() が呼ばれているか確認してください。' } else { 'コレクションの要素数が大幅に増加しています。上限設定・解放漏れを確認してください。' })
+            $kindLbl = $(if ($isTl) { 'ThreadLocal 保持' } elseif ($staticByCount) { 'Static 保持コレクション（要素数）' } else { '肥大化コレクション' })
+            $det = '【保持元】' + $co.PathToRoot + '（要素数: ' + $(if ($hasHprofPair) { (N0 $co.ElemBefore) + ' → ' + (N0 $co.ElemAfter) } else { N0 $singleElem }) + ' 件）' + "`n【確認】" + $(if ($isTl) { 'ThreadLocal に紐づくコレクションが肥大化しています。処理終了時の finally ブロックで ThreadLocal.remove() が呼ばれているか確認してください。' } elseif ($staticByCount) { 'static フィールドが（直接または 1 段先で）保持するコレクション・配列の要素が増えています。キャッシュの上限・TTL 設定や不要エントリの削除漏れを確認してください（ストリーミング解析のため保持サイズは未計算）。' } else { 'コレクションの要素数が大幅に増加しています。上限設定・解放漏れを確認してください。' })
             Add-LeakSuspect ('col|' + $co.Key) $lv $kindLbl ($co.OwnerLabel + ' (' + $co.CollectionType + ')') $co.OwnerProgram $null $(if ($rdMB -gt 0) { [Math]::Round($rdMB, 2) } else { $null }) ([long]$ed) $det
         }
     }
@@ -11831,11 +12192,15 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
             default { if ($hasHprofAny) { 'テスト前後でリークを強く疑うクラス・保持元の増加は検出されませんでした。' } else { 'テスト前後でリークを強く疑うクラスの増加は検出されませんでした。' } }
         }
     }
+    if ($streamUsed) {
+        $judgeDetail += ' ※ 大規模ヒープのためストリーミング解析で判定しました。保持サイズ (Retained Size) は計算しておらず、static フィールドの保持は 1 段先までのコレクション・配列の要素数で判定しています。○ のときも「解析の制約」を確認し、必要なら Eclipse MAT で確認してください。'
+    }
     Sec-Add $s1 @('総合判定', (V2 $overallLabel $overallFmt), $judgeDetail)
     $modeParts = @()
     if ($hasHistoAny) { $modeParts += ('クラス別ヒストグラム（' + $found.HistoPair.Mode + '）') }
     if ($hasHprofAny) { $modeParts += ('ヒープダンプ（' + $found.HprofPair.Mode + ' / ' + $primaryHprof.Mode + '）') }
     Sec-Add $s1 @('分析対象・手法', ($modeParts -join ' ＋ '), ('クラス集計元: ' + $classSrcLabel))
+    if ($streamUsed) { Sec-Add $s1 @('解析の制約', 'ストリーミング解析（保持サイズ未計算）', $streamNote) }
     $histoTotalTx = '未取得'
     if ($hasHistoPair) {
         $histoTotalTx = (N2 ($histoTotalBefore / $mb)) + ' MB → ' + (N2 ($histoTotalAfter / $mb)) + ' MB（' + $(if ($histoTotalDelta -ge 0) { '+' } else { '' }) + (N2 ($histoTotalDelta / $mb)) + ' MB、' + (Format-LeakGrowthPct $histoTotalBefore $histoTotalAfter) + '）'
@@ -11947,8 +12312,10 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
             $noteTx = Test-LeakCheckHint $c.ClassName $c.Origin
             $rA = $(if ($retAfterByCls.ContainsKey($c.ClassName)) { [long]$retAfterByCls[$c.ClassName] } else { 0L })
             $rB = $(if ($retBeforeByCls.ContainsKey($c.ClassName)) { [long]$retBeforeByCls[$c.ClassName] } else { 0L })
-            if ($hasHprofPair -and ($rA -gt 0 -or $rB -gt 0)) {
+            if ($retCmp -and ($rA -gt 0 -or $rB -gt 0)) {
                 $noteTx = '[保持サイズ: ' + (N2 ($rB / $mb)) + '→' + (N2 ($rA / $mb)) + ' MB (' + $(if ($rA -ge $rB) { '+' } else { '' }) + (N2 (($rA - $rB) / $mb)) + ' MB)] ' + $noteTx
+            } elseif ($hasHprofPair) {
+                # 片方がストリーミング解析: 保持サイズを比べられないので書かない
             } elseif ($hasHprofAfter -and $rA -gt 0) {
                 $noteTx = '[保持サイズ: ' + (N2 ($rA / $mb)) + ' MB] ' + $noteTx
             } elseif ($hasHprofBefore -and $rB -gt 0) {
@@ -11987,7 +12354,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     if ($hasHprofAny) {
         $retRows = New-Object System.Collections.Generic.List[object]
         foreach ($sr in @($staticDiff | Sort-Object -Property @{ Expression = { $_.SortKey }; Descending = $true } | Select-Object -First 25)) {
-            if ($hasHprofPair -and $sr.RetDelta -le 0 -and $sr.RetAfter -lt 262144) { continue }
+            if ($retCmp -and $sr.RetDelta -le 0 -and $sr.RetAfter -lt 262144) { continue }
             $retRows.Add([pscustomobject]@{
                 Origin = $sr.Origin; DisplayName = $sr.DisplayName
                 RetBefore = $sr.RetBefore; RetAfter = $sr.RetAfter; RetDelta = $sr.RetDelta
@@ -12012,6 +12379,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         if ($retRows.Count -gt 0) {
             $s7Note = 'ヒープダンプの Dominator Tree（強参照のみ、WeakReference / SoftReference を除外）から算出した保持サイズ (Retained Size) 上位です。クラス単体のサイズが小さくても、配下の byte[] や String を大量に抱え込んでいる Static フィールド・キャッシュ・セッションが上位に現れます。'
             if (-not $primaryHprof.IsDetailedGraph) { $s7Note = '大規模ヒープ（オブジェクト数が上限超過）のためストリーミング解析で実行しました。詳細 Dominator Tree の確認には下の Eclipse MAT コマンドも併用してください。' }
+            elseif ($hasHprofPair -and -not $retCmp) { $s7Note += ' ※ 片方のヒープダンプはストリーミング解析のため保持サイズを計算していません。その側の保持サイズと保持増加は空欄です (0 ではありません)。' }
             $s7 = New-Sec 'ヒープダンプ解析: 保持サイズ（Retained Size）上位・Static 保持元' $s7Note @('順位', '種別', '保持元オブジェクト / Static フィールド', '保持 前 (MB)', '保持 後 (MB)', '保持増加 (MB)', 'ヒープ占有率', 'GC ルートからの参照経路（Path to GC Roots）') @('int', 'textc+1', 'wrap', 'dec2', 'dec2', 'dec2b', 'pct', 'wrap+')
             $rk = 0
             $totReach = $(if ($primaryHprof.ReachableBytes -gt 0) { [double]$primaryHprof.ReachableBytes } elseif ($primaryHprof.TotalShallowBytes -gt 0) { [double]$primaryHprof.TotalShallowBytes } else { 0.0 })
@@ -12050,7 +12418,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
             $rk = 0
             foreach ($co in $bigCols) {
                 $rk++
-                $rMB = $(if ($null -ne $co.RetAfter -and $co.RetAfter -gt 0) { [Math]::Round([double]$co.RetAfter / $mb, 2) } elseif ($null -ne $co.RetBefore -and $co.RetBefore -gt 0) { [Math]::Round([double]$co.RetBefore / $mb, 2) } else { $null })
+                # テスト後がストリーミング解析 (保持サイズ不明) のときは、テスト前の値で埋めずに空欄にする (3.12.1)
+                $rMB = $(if ($null -ne $co.RetAfter -and $co.RetAfter -gt 0) { [Math]::Round([double]$co.RetAfter / $mb, 2) } elseif ($hasHprofAfter -and -not $retAfterOk) { $null } elseif ($null -ne $co.RetBefore -and $co.RetBefore -gt 0) { [Math]::Round([double]$co.RetBefore / $mb, 2) } else { $null })
                 Sec-Add $s9a @($rk, $co.CollectionType, $co.OwnerLabel, $co.ElemBefore, $co.ElemAfter, $co.ElemDelta, $rMB, $co.PathToRoot)
             }
             $secs.Add($s9a)
@@ -13712,7 +14081,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
         if ($two) { $note += '相対値 = サービスの値 ÷ 基準。基準 = このコンテナの全サービスの値の平均 (タスク数に関係なく、各サービスを同じ重みで扱う)。1.00 = 基準と同じで、1.5 倍以上・0.67 倍以下はグレーに太字、1.2 倍以上・0.83 倍以下は薄いグレーで表示します (値の大きいほうが指標の下限より小さい行は除く)。最大 ÷ 最小 = サービスの中央値の最大 ÷ 最小。' }
         else { $note += 'このコンテナのサービスは 1 つのため、サービス間の相対値はありません。' }
         $overview = Get-ComparisonOverview $cp.Tasks ($cp.Label + 'の ' + $svcN + ' サービス')
-        $g = New-Grid $name ('サービス間の比較（' + $cp.Label + '）') $note $T1 $overview
+        $g = New-Grid $name ('サービス間の比較（' + $cp.Label + '）') $note $TabC1 $overview
         $nsub = @($gs | ForEach-Object { 'タスク ' + $_.Tasks.Count })
         $snames = [string[]]@($gs | ForEach-Object { $_.Name })
         Grid-Cols $g '指標' @('分類', '指標', '単位') @('', '', '') @(13, 30, 7)
@@ -13766,7 +14135,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
         if ($nT -ge 2) { $note += '濃淡はサービスの中央値からの離れ方で、50% 以上 (中央値が 0 のときは 0 以外) はグレーに太字、20% 以上は薄いグレーです (値の大きいほうが指標の下限より小さい行は除く)。ばらつき (CV) = 標準偏差 ÷ 平均。' }
         $note += 'タスクごとの詳しい値は「タスク一覧」のリンクから、タスクごとのブックで確認できます。'
         $overview = Get-ComparisonOverview $gp.Tasks ($gp.CompLabel + 'の「' + $gp.Name + '」')
-        $g = New-Grid $name ('タスク間の比較（' + $gp.CompLabel + ' / ' + $gp.Name + ' サービス）') $note $T2 $overview
+        $g = New-Grid $name ('タスク間の比較（' + $gp.CompLabel + ' / ' + $gp.Name + ' サービス）') $note $TabC2 $overview
         Grid-Cols $g '指標' @('分類', '指標', '単位') @('', '', '') @(13, 30, 7)
         Grid-Cols $g 'タスク' ([string[]]@($gp.Tasks | ForEach-Object { $(if ($null -ne $_.Start) { (Dts $_.Start) + "`n" } else { '' }) + $_.Short })) ([string[]]@($gp.Tasks | ForEach-Object { $_.Id })) @(11)
         Grid-Cols $g ('サービス内の統計（タスク ' + $nT + ' 個）') @('平均', '中央値', '最小', '最大', 'ばらつき（CV）') @('', '', '', '', '標準偏差÷平均') @(10, 10, 10, 10, 9)
@@ -13807,7 +14176,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     }
 
     # ---- タスク一覧 (全タスク、オートフィルター・タスクのブックへのリンク) ----
-    $shL = New-Sheet 'タスク一覧' 'タスク一覧（全サービス・全タスク）' 'タスクごとの値 (期間全体の値。求め方は「凡例」の指標の一覧) です。6 行目は単位です。「ブック」の列のファイル名をクリックすると、タスクごとのブックを開きます。' 4 $T1
+    $shL = New-Sheet 'タスク一覧' 'タスク一覧（全サービス・全タスク）' 'タスクごとの値 (期間全体の値。求め方は「凡例」の指標の一覧) です。6 行目は単位です。「ブック」の列のファイル名をクリックすると、タスクごとのブックを開きます。' 4 $TabC1
     function LCol([string]$id, [string]$cat, [string]$label, [string]$key, [string]$fmt, [double]$w) { $shL.C[$id] = Add-Col $shL $cat $label $key $fmt $w }
     LCol 'comp' '基本' 'コンテナ' '' 'text' 13; LCol 'svc' '基本' 'サービス' '' 'text' 11; LCol 'id' '基本' 'タスク（LOG_ID）' '' 'text' 34; LCol 'disp' '基本' '略称' 'グラフの項目名' 'text' 19
     LCol 'start' '期間' '開始' '' 'dt' 19; LCol 'end' '期間' '終了' '' 'dt' 19; LCol 'min' '期間' '時間' '分' 'dec1' 8
@@ -14185,7 +14554,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     foreach ($cp in $comps) { CBook $cp.Grid.Name 'grid' $cp.Grid ($cp.Label + ' の概要（要旨）・雑感と、ECS サービス別のタスクの平均・中央値' + $(if ($cp.Groups.Count -ge 2) { '・相対値 (÷ 基準)・最大 ÷ 最小' } else { '' })) }
     for ($i = 0; $i -lt $groups.Count; $i++) { CBook $groups[$i].Sheet 'grid' $tgrids[$i] ($groups[$i].CompLabel + ' / ' + $groups[$i].Name + ' の概要（要旨）・雑感と、タスクごとの値と、サービス内の平均・中央値・最小・最大・ばらつき (中央値から離れた値を濃淡で表示)') }
     CBook 'タスク一覧' 'table' $shL '全タスクの値・所見の件数・評価と、タスクごとのブックへのリンク (オートフィルターで絞り込み・並べ替えができます)'
-    CBook '所見一覧' 'secs' ([pscustomobject]@{ Title = '所見一覧（■ 要対応・▲ 注意）'; Note = 'タスクごとのブックのサマリーの所見のうち、■ 要対応・▲ 注意 のもの (サービスごと、タスクは開始の古い順)。根拠と改善案はタスクごとのブックのサマリー (詳細分析) を見てください。'; W = @(12, 13, 11, 18, 110); Secs = $secF; Tab = $T3 }) '全タスクの ■ 要対応・▲ 注意 の所見 (サービスごと)'
+    CBook '所見一覧' 'secs' ([pscustomobject]@{ Title = '所見一覧（■ 要対応・▲ 注意）'; Note = 'タスクごとのブックのサマリーの所見のうち、■ 要対応・▲ 注意 のもの (サービスごと、タスクは開始の古い順)。根拠と改善案はタスクごとのブックのサマリー (詳細分析) を見てください。'; W = @(12, 13, 11, 18, 110); Secs = $secF; Tab = $TabC3 }) '全タスクの ■ 要対応・▲ 注意 の所見 (サービスごと)'
     $secL = New-Object System.Collections.Generic.List[object]
     $sec = New-Sec 'このブックの見方' '' @() @('note+')
     $madeTxt = $(if ($sourceNote -ne '') {
@@ -14217,7 +14586,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     $sec = New-Sec '元のブック' '' @('コンテナ', 'タスク（LOG_ID）', 'サービス', 'ブック', '開始') @('key', 'text', 'text', 'wrap', 'dts')
     foreach ($t in $allT) { Sec-Add $sec @($t.D.Who.CompLabel, $t.Id, (Svc-Name $t.Svc), $t.D.File, $t.Start) }
     $secL.Add($sec)
-    CBook '凡例' 'secs' ([pscustomobject]@{ Title = '凡例・用語の説明'; Note = ''; W = @(16, 36, 10, 76, 14, 10); Secs = $secL; Tab = $T0 }) ''
+    CBook '凡例' 'secs' ([pscustomobject]@{ Title = '凡例・用語の説明'; Note = ''; W = @(16, 36, 10, 76, 14, 10); Secs = $secL; Tab = $TabC0 }) ''
 
     # ---- 書き出し ----
     $a = $null; $b = $null; foreach ($t in $allT) { if ($null -ne $t.Start -and ($null -eq $a -or $t.Start -lt $a)) { $a = $t.Start }; if ($null -ne $t.End -and ($null -eq $b -or $t.End -gt $b)) { $b = $t.End } }
@@ -14778,7 +15147,7 @@ No.|行の番号。
 内容|注意の内容。
 @AUX|メモリリーク分析|総合判定・分析サマリー|総合判定・分析サマリー
 （全体）|テスト前後のクラス別ヒストグラムとヒープダンプを分析した総合判定・ヒープ全体の増減・最有力リーク疑い候補の要約。
-観点|要約の観点 (総合判定・分析対象・ヒープ全体・リーク疑い最有力候補・注意事項)。
+観点|要約の観点 (総合判定・分析対象・解析の制約 (ストリーミング解析のとき)・ヒープ全体・リーク疑い最有力候補・注意事項)。
 結果|総合判定バッジまたは集計値。
 詳細・所見|判定理由・対象ファイル状況・最有力候補一覧・警告。
 @AUX|メモリリーク分析|検出・分析対象ファイル一覧|検出・分析対象ファイル一覧

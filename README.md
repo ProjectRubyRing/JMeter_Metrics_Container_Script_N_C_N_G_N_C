@@ -13,7 +13,7 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.2)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.3)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -77,7 +77,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.2 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.3 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)
@@ -255,7 +255,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
 | `-UseRecordedTime` | 時刻を PC のタイムゾーンに換算せず、コンテナで記録した時刻のまま表示する |
-| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.2 のものと一致するときだけ実行) |
+| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.3 のものと一致するときだけ実行) |
 | `-MaxRows` | 1 シートの最大行数 (既定 200000) |
 | `-Title` / `-Open` | タイトル / 作成後に Excel で開く |
 | `-ChartTimeUnit` | グラフ横軸 (時間軸) の目盛り間隔 (`auto` = 既定・自動 / `1h` = 1時間単位 / `3h` = 3時間単位 / `6h` = 6時間単位 / `12h` = 12時間単位。データは元の計測間隔のまま描画。`1h` 指定時は見やすいようグラフの横幅を広げた 1 列レイアウトに調整) |
@@ -352,6 +352,15 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
   - **プログラム（ソースクラス）・パッケージ別 増加集計 / クラス別ヒストグラム前後比較**: 無名クラス・インナークラス (`$1`・`$$Lambda` 等) をソースクラス単位へ集約し、パッケージ別・クラス別のインスタンス数とバイト数の前後差分を表示します (複数 ClassLoader にまたがる同名クラス行も正しく合算)。
   - **ヒープダンプ解析（HPROF 1.0.2 / `.hprof.gz` 対応）**: 強参照グラフから Cooper-Harvey-Kennedy 法の Dominator Tree を構築し、保持サイズ (Retained Size) 上位オブジェクト・Static フィールド保持元・GC ルートからの最短参照経路 (`Path to GC Roots`)・増加クラスの直接参照元 (`クラス.フィールド`)・肥大化コレクション (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等のテスト前後要素数増減)・ClassLoader / 重複ロードクラスを抽出します (`WeakReference` / `SoftReference` の弱参照を除外しつつ `ThreadLocalMap$Entry.value` の強参照リークは維持)。250 万オブジェクト超の巨大ヒープダンプではメモリ上限付きのストリーミング解析モードへ自動切替します。
   - **サマリー・比較サマリー・項目説明書との連携**: 対象コンテナのサマリーに「メモリリーク分析結果（ヒストグラム・ヒープダンプ）」と所見・次の一手を追加し、複数タスクの比較サマリーにも「メモリリーク分析結果（対象コンテナ一覧）」を掲載します (`-SummaryFrom` の再出力でも保持)。項目説明書にも全セクション・全列の説明を収録します。
+
+**レポート 3.12.1・perf-metrics.sh 3.3.3 の修正 (2026-12-15)**: メモリリーク分析と秘匿値のマスクのレビューで見つかった不具合 (P1 1 件・P2 4 件) を直しました。
+
+- **`.hprof.gz` の複数メンバー (JMC-01)**: `jcmd GC.heap_dump -gz=N` は 1 MiB ごとの gzip メンバーを連結して書きます。Windows PowerShell 5.1 (.NET Framework 4.x) の GZipStream は最初のメンバーで読むのをやめるため、ヒープダンプの先頭 1 MiB 分しか解析できていませんでした。メンバーごとに読み直し (境界は CRC32・ISIZE で確かめる)、PowerShell 7 と同じく最後まで読みます。
+- **途中で切れた・空のヒープダンプ (JMC-02)**: gzip の最後のメンバーが切れている・HPROF のレコードが途中で終わる・HEAP_DUMP_END が無い (HPROF 1.0.2)・オブジェクトが 1 つも無いヒープダンプは、「読込不可（比較対象外）」として前後比較と判定から外し、警告に理由を書きます。
+- **大規模ヒープ (ストリーミング解析) の static 保持 (JMC-05)**: オブジェクト数が 2,500,000 個を超えるときのストリーミング解析でも、static フィールドが直接または 1 段先で参照するコレクション (要素数 500 以上)・配列 (長さ 500 以上) を記録し、要素数の増加を「Static 保持コレクション（要素数）」の候補として判定します。保持サイズ・Dominator Tree は計算しないため、総合判定の説明と「解析の制約」の行にその旨と検出できない範囲 (2 段以上先・要素数の少ないコレクション) を明記します。
+- **詳細グラフ解析とストリーミング解析の比較 (NEW-01)**: テスト前後で解析方式が違うときは保持サイズを比べず、ストリーミング解析の側の保持サイズを 0 MB やテスト前の値で埋めません (空欄)。
+- **秘匿値のマスク (NC-01、perf-metrics.sh 3.3.3・entrypoint.sh)**: `jdbc:mysql://...?password=X`・`-Dx=a,token=X`・`-Djboss.opts=--password=X` のように値の中にある秘匿値も伏せます。
+- **シートのタブ色 (NC-11)**: PowerShell の変数名は大文字小文字を区別しないため、タブ色の `$T2`・`$T4` がレポート作成中のローカル変数と衝突し、「メモリリーク分析」シートなどのタブ色が空 (`rgb=""`) になって openpyxl で開けませんでした。タブ色の変数名を `$TabC0`～`$TabC4` に変え、ARGB 16 進 8 桁でないタブ色は書かずに警告します。
 
 **レポート 3.9.6 の修正 (2026-12-12)**: `test/fixtures/perf_sample` から作ったブックの期間の値を、元の CSV から別のプログラムで計算し直して照合しました (CPU・GC・HTTP・CPU の処理あたり・平均応答時間の推定・DB 接続プール・トランザクション・IO ワーカーの値はすべて一致)。食い違った次の点を直しました (収集側の perf-metrics.sh は変更なし)。
 
@@ -607,6 +616,7 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 | 2026-12-13 の確認 (Windows 11、レポート 3.10.0) | 「構成の前提 (3.10.0)」(2-5) の追加のあと。`test_report_overview.py` に 6 件 (メトリクスに無い値を前提で評価すること・メトリクスを優先して前提との違いを示すこと・`-NoPremise`・前提の -Xmx / -Xms を実測のヒープと照合すること・ECS の値が 1 つでも違えば ECS の前提を使わないこと・比較サマリーの横断確認と、`-SummaryFrom` での再出力・`-SummaryFrom -NoPremise`)、`Test-PerfInteractive.ps1` に 24 件 (値の単位と全角・入力の検証・サービス・コンテナの前提の取り出し・出力条件画面の「9. 構成の前提」の既定値・変更・既定値に戻す・無効化・戻るボタン) を追加。最初の全体実行で、cpu_env.csv にタスクの cpu が無くコンテナの cpu だけがある旧形式で前提がコンテナの cpu を上書きする誤りを見つけて直した (既存の `test_legacy_cpu_share_keeps_unit_precision` が検出) | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **54 件 OK**・`Test-PerfInteractive.ps1` **PASS 129 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` 10 件 OK (いずれも Windows PowerShell 5.1・PowerShell 7.7 とも)・`check_report_script.py` OK。収集側 (perf-metrics.sh) は変更なし。Excel での確認・e2e は未実施 |
 | 2026-12-13 の確認 (Windows 11、レポート 3.11.0) | 「メモリリーク調査 (3.11.0)」(2-5) の追加のあと。`test_report_overview.py` に 2 件 (`-MemoryLeakGuide` で、サマリーの兆候 (ヒープの増加 = リークの疑い・ファイル記述子の増加 = 要確認) と必要なメトリクスの優先度・次の一手・「メモリリーク調査」シート (このタスクの値を入れたコマンド・方法 1 の断片・方法 2 の全文を `sh -n`・等幅の書式)・項目説明書に説明の無い項目が無いこと。`-MemoryLeakGuide` なしでは何も足さないこと・増えていないデータでは「兆候なし」)、`Test-PerfInteractive.ps1` に 9 件 (出力条件画面の「10. メモリリーク調査の追記」の既定値・選択・戻るボタン) を追加。サンプルのシェルは、UBI 9 の rootfs の Red Hat OpenJDK 21 でメモリリークするテスト用の JVM に対して動かし、生成したシートの B 列から取り出したコードが確かめたファイルとバイト単位で同じことも確かめた。方法 1 を当てた perf-metrics.sh の写しで `perf_unit_test.sh` 300 件、方法 2 の 4 行を足したエントリポイントで `perf_hook_test.sh` 153 件が、元のものと同じく全件 PASS | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **56 件 OK**・`Test-PerfInteractive.ps1` **PASS 138 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` 10 件 OK (いずれも Windows PowerShell 5.1・PowerShell 7.7 とも)・`check_report_script.py` OK。6 つを同時に流した最初の全体実行は PC のメモリ不足で `Test-PerfMetricsReport.ps1`・`test_report_overview.py` が途中で止まったため、この 2 つは 1 本ずつ流し直した。収集側 (perf-metrics.sh)・エントリポイントは変更なし。Excel での確認・e2e は未実施 |
 | 2026-12-14 の確認 (Windows 11、レポート 3.12.0) | 「メモリリーク分析 (3.12.0)」(2-5) の追加のあと。`test_report_overview.py` に 2 件 (`-MemoryLeakAnalysis` でのヒストグラム + `.hprof` / `.hprof.gz` 複合解析・`before` / `after` 語順違いファイル名・特定コンテナのみ出力・`-MemoryLeakAnalysis` 無効時は未出力・WeakReference 除外と `ThreadLocalMap$Entry.value` 強参照検出・肥大化コレクション・重複 ClassLoader・比較サマリーおよび `-SummaryFrom` 再出力連携・項目説明書の説明漏れ 0 件・日時順フォールバック・逆転警告・単一時点分析・増加なし・ヒストグラム単独 `perf/`)、`Test-PerfInteractive.ps1` に 13 件 (zip 内ヒストグラム / ヒープダンプ検出・出力条件画面の「11. メモリリーク調査の実行」の既定値・検出件数表示・選択・戻るボタン) を追加。あわせて実機 JDK 17 の `jcmd GC.class_histogram` / `GC.heap_dump` 出力に対して詳細グラフ解析モードと大規模ヒープ向けストリーミング解析モードの両方を実測検証 | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **70 件 OK** (JDK 17 の `test_b1_b2` は `JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF-8` で確認)・`Test-PerfInteractive.ps1` **PASS 151 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` **10 件 OK** (いずれも Windows PowerShell 5.1・PowerShell 7 とも)・`check_report_script.py` OK。収集側 (perf-metrics.sh)・エントリポイントは変更なし。Excel アプリ (`-Excel`) での確認・e2e は未実施 |
+| 2026-12-15 の確認 (Linux、PowerShell 7.4、レポート 3.12.1・perf-metrics.sh 3.3.3) | 「レポート 3.12.1・perf-metrics.sh 3.3.3 の修正」(2-5) のあと。`test_report_overview.py` に 3 件 (複数メンバー・偽のヘッダーを含む `.hprof.gz`、途中で切れた・HEAP_DUMP_END の無い・空のヒープダンプの除外、ストリーミング解析の static 保持と「解析の制約」・保持サイズを 0 と出さないこと、全ブックの tabColor が ARGB で openpyxl で開けること)、`perf_unit_test.sh` に 2 件 (bash・dash)・`perf_hook_test.sh` に 1 件 × 2 シェル (値の中の秘匿値のマスク)。Windows PowerShell 5.1・Excel は未確認 | overview 74 件中 失敗 1 (修正前からの `test_b3_a3_sibling_archives_and_anonymous_dedup`、Linux のみ)・スキップ 1、単体 **PASS 113 / FAIL 0**、フック **PASS 110 / FAIL 0**、`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0** |
 | `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致・スレッドの用途の定義 (C# の ThreadGroup) が perf-metrics.sh の tgroup と同じ (3.9.2) | OK |
 
 レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒 (以前の版での計測)。
