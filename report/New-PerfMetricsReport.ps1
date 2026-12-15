@@ -296,7 +296,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.2'
+$Version = '3.12.3'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -9859,9 +9859,9 @@ public static class PerfLeakAnalyzer {
         }
     }
 
-    static int HeapFieldSize(byte t, int idSize) {
+    static int HeapFieldSize(byte t, int idSize, int refBytes) {
         switch (t) {
-            case 2: return idSize == 8 ? 4 : 4; // compressed oops on 64-bit JVM
+            case 2: return refBytes; // in-heap reference size (4 with compressed oops, idSize without)
             case 4: case 8: return 1;
             case 5: case 9: return 2;
             case 6: case 10: return 4;
@@ -10097,6 +10097,10 @@ public static class PerfLeakAnalyzer {
     }
 
     public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects) {
+        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, true);
+    }
+
+    static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool allowGraph) {
         if (maxGraphObjects <= 0) maxGraphObjects = 2500000;
         PerfLeakHprofResult res = new PerfLeakHprofResult();
         res.Path = path;
@@ -10123,15 +10127,19 @@ public static class PerfLeakAnalyzer {
             Dictionary<ulong, long> instCountByClassId = new Dictionary<ulong, long>(8192);
             Dictionary<ulong, long> objArrCountByClassId = new Dictionary<ulong, long>(2048);
             Dictionary<ulong, long> objArrBytesByClassId = new Dictionary<ulong, long>(2048);
+            Dictionary<ulong, long> objArrBytesUByClassId = new Dictionary<ulong, long>(2048);
             long[] primArrCount = new long[12];
             long[] primArrBytes = new long[12];
+            long[] primArrBytesU = new long[12];
+            long heapDataBytes = 0;
 
             // Tier 1 node buffers (released immediately if object count exceeds maxGraphObjects)
-            bool canGraph = maxGraphObjects > 0;
+            bool canGraph = allowGraph;
             List<ulong> nodeObjIds = new List<ulong>(65536);
             List<ulong> nodeClassRaw = new List<ulong>(65536); // classObjId, or 0..11 for prim array
             List<byte> nodeKind = new List<byte>(65536); // 1=class, 2=inst, 3=objArr, 4=primArr
             List<int> nodeShallow = new List<int>(65536);
+            List<int> nodeArrElems = new List<int>(65536); // element counts for kinds 3/4; shallow is recomputed once the layout model is decided
 
             // Bounded first-observed samples, including records before graph fallback.
             // Referrer counts in streaming mode describe samples, not a census.
@@ -10253,16 +10261,17 @@ public static class PerfLeakAnalyzer {
                                     cd.ClassLoaderId = loaderId;
                                     cd.RawInstanceSize = instSize;
                                     cd.OwnFields = flds;
+                                    if (!classDefs.ContainsKey(cid)) res.TotalClasses++;
                                     classDefs[cid] = cd;
-                                    res.TotalClasses++;
                                     if (canGraph) {
                                         nodeObjIds.Add(cid);
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(1);
                                         nodeShallow.Add(0);
+                                        nodeArrElems.Add(0);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
-                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
                                         }
                                     }
                                 } else if (sub == 0x21) { // INSTANCE_DUMP
@@ -10270,6 +10279,7 @@ public static class PerfLeakAnalyzer {
                                     r.Skip(4); // stackSerial
                                     ulong cid = r.ReadId(idSize);
                                     uint nbytes = r.ReadU4();
+                                    heapDataBytes += nbytes;
                                     r.Skip(nbytes);
                                     res.TotalInstances++;
                                     res.TotalObjects++;
@@ -10280,9 +10290,10 @@ public static class PerfLeakAnalyzer {
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(2);
                                         nodeShallow.Add(0); // populated after class layouts computed
+                                        nodeArrElems.Add(0);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
-                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
                                         }
                                     }
                                     if (totalSampled < MaxTotalSamples) {
@@ -10299,21 +10310,26 @@ public static class PerfLeakAnalyzer {
                                     uint nelem = r.ReadU4();
                                     ulong cid = r.ReadId(idSize);
                                     r.Skip((long)nelem * (long)idSize);
+                                    heapDataBytes += (long)nelem * (long)idSize;
                                     long sh = ((16L + (long)nelem * 4L + 7L) & ~7L);
+                                    long shU = (idSize == 8) ? ((20L + (long)nelem * 8L + 7L) & ~7L) : sh;
                                     res.TotalArrays++;
                                     res.TotalObjects++;
                                     long cnt;
                                     objArrCountByClassId[cid] = objArrCountByClassId.TryGetValue(cid, out cnt) ? cnt + 1 : 1;
                                     long sb2;
                                     objArrBytesByClassId[cid] = objArrBytesByClassId.TryGetValue(cid, out sb2) ? sb2 + sh : sh;
+                                    long sb3;
+                                    objArrBytesUByClassId[cid] = objArrBytesUByClassId.TryGetValue(cid, out sb3) ? sb3 + shU : shU;
                                     if (canGraph) {
                                         nodeObjIds.Add(oid);
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(3);
                                         nodeShallow.Add(sh > int.MaxValue ? int.MaxValue : (int)sh);
+                                        nodeArrElems.Add(nelem > int.MaxValue ? int.MaxValue : (int)nelem);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
-                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
                                         }
                                     }
                                 } else if (sub == 0x23) { // PRIM_ARRAY_DUMP
@@ -10323,20 +10339,24 @@ public static class PerfLeakAnalyzer {
                                     byte et = r.ReadU1();
                                     int es = HprofTypeSize(et, idSize);
                                     r.Skip((long)nelem * (long)es);
+                                    heapDataBytes += (long)nelem * (long)es;
                                     long sh = ((16L + (long)nelem * (long)es + 7L) & ~7L);
+                                    long shU = (idSize == 8) ? ((20L + (long)nelem * (long)es + 7L) & ~7L) : sh;
                                     res.TotalArrays++;
                                     res.TotalObjects++;
                                     int eti = (et >= 4 && et <= 11) ? et : 8;
                                     primArrCount[eti]++;
                                     primArrBytes[eti] += sh;
+                                    primArrBytesU[eti] += shU;
                                     if (canGraph) {
                                         nodeObjIds.Add(oid);
                                         nodeClassRaw.Add((ulong)eti);
                                         nodeKind.Add(4);
                                         nodeShallow.Add(sh > int.MaxValue ? int.MaxValue : (int)sh);
+                                        nodeArrElems.Add(nelem > int.MaxValue ? int.MaxValue : (int)nelem);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
-                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
                                         }
                                     }
                                     if (totalSampled < MaxTotalSamples && nelem >= 256) {
@@ -10423,6 +10443,18 @@ public static class PerfLeakAnalyzer {
             int[] primClassIdx = new int[12];
             for (int et = 4; et <= 11; et++) primClassIdx[et] = getClassIdx(PrimArrayName((byte)et));
 
+            // Shallow-size layout model. Compressed oops can address at most a 32GB heap
+            // (with the default object alignment of 8), so when the raw heap data alone
+            // exceeds 32GB the JVM cannot be using compressed oops: references are then
+            // a full idSize wide and the object / array headers widen accordingly.
+            bool compressedOops = !(idSize == 8 && heapDataBytes > 34359738368L);
+            int refHeapBytes = (idSize == 8 && !compressedOops) ? 8 : 4;
+            int instHdrBytes = (idSize == 8) ? (compressedOops ? 12 : 16) : 8;
+            int arrHdrBytes = (idSize == 8) ? (compressedOops ? 16 : 20) : 16;
+            if (!compressedOops && res.Warning.Length == 0) {
+                res.Warning = "ヒープデータが 32GB を超えるため、compressed oops 無効 (参照 8 バイト) のレイアウトで shallow サイズを推定しました";
+            }
+
             // Compute inherited field layouts, weak-ref markers, collection size offsets, and heap shallow sizes
             foreach (KeyValuePair<ulong, ClassDef> kv in classDefs) {
                 ClassDef cd = kv.Value;
@@ -10464,7 +10496,7 @@ public static class PerfLeakAnalyzer {
                         string fn;
                         if (!strings.TryGetValue(fd.NameId, out fn)) fn = "field" + i;
                         int fsize = HprofTypeSize(fd.Type, idSize);
-                        heapFieldBytes += HeapFieldSize(fd.Type, idSize);
+                        heapFieldBytes += HeapFieldSize(fd.Type, idSize, refHeapBytes);
                         if (fd.Type == 2) {
                             bool weak = isRefSubclass && onRefClass && (fn == "referent" || fn == "discovered");
                             refOffs.Add(curOff);
@@ -10482,7 +10514,7 @@ public static class PerfLeakAnalyzer {
                 cd.RefOffsets = refOffs.ToArray();
                 cd.RefFieldNameIds = refFids.ToArray();
                 cd.RefIsWeak = refWeaks.ToArray();
-                int hdr = (idSize == 8) ? 12 : 8;
+                int hdr = instHdrBytes;
                 int aligned = ((hdr + heapFieldBytes + 7) & ~7);
                 cd.HeapShallowSize = aligned < 16 ? 16 : aligned;
             }
@@ -10518,7 +10550,7 @@ public static class PerfLeakAnalyzer {
                 string nm = arrayClassIdToIdx.TryGetValue(kv.Key, out cidx) ? classNamesByIdx[cidx] : "java.lang.Object[]";
                 PerfLeakClassStat st = getStat(nm);
                 st.Instances += kv.Value;
-                long b = objArrBytesByClassId[kv.Key];
+                long b = compressedOops ? objArrBytesByClassId[kv.Key] : objArrBytesUByClassId[kv.Key];
                 st.ShallowBytes += b;
                 res.TotalShallowBytes += b;
             }
@@ -10526,8 +10558,9 @@ public static class PerfLeakAnalyzer {
                 if (primArrCount[et] <= 0) continue;
                 PerfLeakClassStat st = getStat(PrimArrayName((byte)et));
                 st.Instances += primArrCount[et];
-                st.ShallowBytes += primArrBytes[et];
-                res.TotalShallowBytes += primArrBytes[et];
+                long pb = compressedOops ? primArrBytes[et] : primArrBytesU[et];
+                st.ShallowBytes += pb;
+                res.TotalShallowBytes += pb;
             }
             foreach (KeyValuePair<string, int> kv in classNameDefCounts) {
                 if (kv.Value > 1 && !kv.Key.Contains("$$Lambda")) {
@@ -10599,15 +10632,15 @@ public static class PerfLeakAnalyzer {
                     } else if (nk == 3) {
                         int cidx;
                         nodeClassIdx[ni] = arrayClassIdToIdx.TryGetValue(nodeClassRaw[i], out cidx) ? cidx : getClassIdx("java.lang.Object[]");
-                        nodeSh[ni] = nodeShallow[i];
+                        nodeSh[ni] = compressedOops ? nodeShallow[i] : (int)Math.Min((long)int.MaxValue, ((arrHdrBytes + (long)nodeArrElems[i] * (long)refHeapBytes + 7L) & ~7L));
                     } else {
                         int eti = (int)nodeClassRaw[i];
                         nodeClassIdx[ni] = primClassIdx[(eti >= 4 && eti <= 11) ? eti : 8];
-                        nodeSh[ni] = nodeShallow[i];
+                        nodeSh[ni] = compressedOops ? nodeShallow[i] : (int)Math.Min((long)int.MaxValue, ((arrHdrBytes + (long)nodeArrElems[i] * (long)HprofTypeSize((byte)eti, idSize) + 7L) & ~7L));
                     }
                 }
                 // Release temporary Pass 1 node lists immediately to free RAM
-                nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
+                nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
 
                 // Forward-star outgoing edges
                 int[] head = new int[nNodes + 1];
@@ -11423,8 +11456,13 @@ public static class PerfLeakAnalyzer {
 
             res.Valid = true;
         } catch (GraphBudgetException ex) {
+            if (!allowGraph) {
+                // ストリーミング解析側には次のフォールバックは無い (ここで再入すると無限再帰になる)
+                res.Warning = "ヒープダンプの解析に失敗しました: " + ex.Message;
+                return res;
+            }
             // Discard the incomplete graph; only the fallback can be published.
-            PerfLeakHprofResult fallback = AnalyzeHprof(path, priorityClasses, 0);
+            PerfLeakHprofResult fallback = AnalyzeHprof(path, priorityClasses, maxGraphObjects, false);
             fallback.Warning = ex.Message + "。詳細グラフを破棄しました。 " + fallback.Warning;
             return fallback;
         } catch (Exception ex) {
@@ -12045,8 +12083,9 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         $isMwInd = ($c.Origin -eq 'ミドルウェア / ライブラリ' -and (Test-MiddlewareLeakIndicator $c.ClassName))
         $isJdkInd = ($c.ClassName -match 'ThreadLocalMap\$Entry|DirectByteBuffer')
         $isNew = ($null -ne $c.BeforeInst -and [long]$c.BeforeInst -eq 0 -and $null -ne $c.AfterInst -and [long]$c.AfterInst -gt 0)
-        $ratio = $(if ($null -ne $c.BeforeBytes -and [long]$c.BeforeBytes -gt 0 -and $null -ne $c.AfterBytes) { [double]$c.AfterBytes / [double]$c.BeforeBytes } elseif ($isNew) { 999.0 } else { 1.0 })
-        $instRatio = $(if ($null -ne $c.BeforeInst -and [long]$c.BeforeInst -gt 0 -and $null -ne $c.AfterInst) { [double]$c.AfterInst / [double]$c.BeforeInst } elseif ($isNew) { 999.0 } else { 1.0 })
+        # 新規クラスは倍率が定義できないため倍率は 1.0 (中立) とし、判定は $isNew と絶対量の条件で行う
+        $ratio = $(if ($null -ne $c.BeforeBytes -and [long]$c.BeforeBytes -gt 0 -and $null -ne $c.AfterBytes) { [double]$c.AfterBytes / [double]$c.BeforeBytes } else { 1.0 })
+        $instRatio = $(if ($null -ne $c.BeforeInst -and [long]$c.BeforeInst -gt 0 -and $null -ne $c.AfterInst) { [double]$c.AfterInst / [double]$c.BeforeInst } else { 1.0 })
         $maxRatio = [Math]::Max($ratio, $instRatio)
 
         if (-not $hasClassPair) {
