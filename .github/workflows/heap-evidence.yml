@@ -39,6 +39,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python test/report/test_leak_hprof_integrity.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test/report/test_aligned_task_rps.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test/report/test_counter_generations.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test/report/test_leak_hprof_chronology.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test/report/test_hprof_snapshot_structure.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   collector:
     runs-on: ubuntu-latest
     steps:

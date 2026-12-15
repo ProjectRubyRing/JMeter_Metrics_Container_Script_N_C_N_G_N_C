@@ -303,7 +303,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.4'
+$Version = '3.12.5'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -1169,22 +1169,24 @@ public class PerfRpt {
         return d;
     }
 
-    // JVM uptime is sampled with the counter and can distinguish restarts even when the new counter is larger.
-    static double CounterInterval(string[] r, string[] p, int ei, int ui, out bool restarted) {
-        restarted = false;
-        object ua = V(r, ui), ub = V(p, ui);
-        if (ua != null && ub != null) {
-            double a = (double)ua, b = (double)ub;
-            if (a > b) return a - b;
-            if (a >= 0 && a < b) { restarted = true; return a; }
-        }
-        object ea = V(r, ei), eb = V(p, ei);
-        return ea != null && eb != null ? (double)ea - (double)eb : 0;
+    // Derive the JVM generation from the observed boot time (epoch - uptime).
+    // Tolerate up to six seconds of epoch and collection-time jitter.
+    public static bool CounterRestarted(string[] r, string[] p, int ui, int ei) {
+        object a = V(r, ui), b = V(p, ui);
+        if (a == null || b == null || (double)a < 0 || (double)b < 0) return false;
+        if ((double)a < (double)b) return true;
+        object e = V(r, ei), f = V(p, ei);
+        return e != null && f != null && (double)e > (double)f &&
+            ((double)e - (double)f) - ((double)a - (double)b) > 6.0;
     }
 
-    static bool CounterRestarted(string[] r, string[] p, int ui) {
-        object a = V(r, ui), b = V(p, ui);
-        return a != null && b != null && (double)a >= 0 && (double)a < (double)b;
+    static double CounterInterval(string[] r, string[] p, int ei, int ui, out bool restarted) {
+        restarted = CounterRestarted(r, p, ui, ei);
+        object ua = V(r, ui), ub = V(p, ui);
+        if (restarted) return (double)ua;
+        if (ua != null && ub != null && (double)ua > (double)ub) return (double)ua - (double)ub;
+        object ea = V(r, ei), eb = V(p, ei);
+        return ea != null && eb != null ? (double)ea - (double)eb : 0;
     }
 
     static object CounterDelta(string[] r, string[] p, int ci, bool restarted) {
@@ -1320,7 +1322,7 @@ public class PerfRpt {
                 if (x != null && y != null && (double)y != 0) v = (double)x / (double)y * f[c];
             } else if (k == 6) {
                 if (p != null) {
-                    object x = CounterDelta(r, p, s0, CounterRestarted(r, p, s1));
+                    object x = CounterDelta(r, p, s0, CounterRestarted(r, p, s1, ei));
                     if (x != null) v = (double)x * f[c];
                 }
             } else if (k == 7) {
@@ -1332,7 +1334,7 @@ public class PerfRpt {
                 }
             } else if (k == 8) {
                 if (p != null) {
-                    bool restarted = s.Length > 2 && CounterRestarted(r, p, s[2]);
+                    bool restarted = s.Length > 2 && CounterRestarted(r, p, s[2], ei);
                     object x = CounterDelta(r, p, s0, restarted);
                     object y = CounterDelta(r, p, s1, restarted);
                     if (x != null && y != null && (double)y > 0) v = (double)x / (double)y * f[c];
@@ -1929,7 +1931,7 @@ public class PerfRpt {
         foreach (string[] row in t.Rows) {
             if (V(row, fi) == null) continue;
             if (prev != null) {
-                bool restarted = CounterRestarted(row, prev, ui);
+                bool restarted = CounterRestarted(row, prev, ui, ei);
                 object full = CounterDelta(row, prev, fi, restarted);
                 object young = CounterDelta(row, prev, yi, restarted);
                 object concurrent = CounterDelta(row, prev, ci, restarted);
@@ -1963,14 +1965,14 @@ public class PerfRpt {
 
     public static object YoungGcMeanMs(PerfRptTable table) {
         if (table == null || table.Rows == null) return null;
-        int countCol = Col(table, "YGC"), timeCol = Col(table, "YGCT"), uptimeCol = Col(table, "uptime_s");
+        int countCol = Col(table, "YGC"), timeCol = Col(table, "YGCT"), uptimeCol = Col(table, "uptime_s"), epochCol = Col(table, "epoch");
         if (countCol < 0 || timeCol < 0) return null;
         string[] prev = null;
         double count = 0, seconds = 0;
         foreach (string[] row in table.Rows) {
             if (V(row, countCol) == null || V(row, timeCol) == null) continue;
             if (prev != null) {
-                bool restarted = CounterRestarted(row, prev, uptimeCol);
+                bool restarted = CounterRestarted(row, prev, uptimeCol, epochCol);
                 double n = (double)CounterDelta(row, prev, countCol, restarted);
                 if (n > 0) {
                     count += n;
@@ -2126,6 +2128,8 @@ public class PerfRpt {
         int ei = Col(http, "epoch"), ci = Col(http, "request-count");
         if (ei < 0 || ci < 0) return result;
         int ls = Col(http, "server"), lt = Col(http, "listener_type"), ln = Col(http, "listener");
+        int er = Col(http, "error-count"), pt = Col(http, "processing-time");
+        Dictionary<string, double[]> lastCounters = new Dictionary<string, double[]>(StringComparer.Ordinal);
         Dictionary<string, SortedDictionary<double, double>> listeners =
             new Dictionary<string, SortedDictionary<double, double>>(StringComparer.Ordinal);
         foreach (string[] row in http.Rows) {
@@ -2145,7 +2149,22 @@ public class PerfRpt {
                 samples = new SortedDictionary<double, double>(); listeners[key] = samples;
             }
             double current = n == null ? double.NaN : (double)n;
+            object error = V(row, er), processing = V(row, pt);
+            double[] last;
+            if (!lastCounters.TryGetValue(key, out last)) {
+                last = new double[] { double.NaN, double.NaN, double.NaN };
+                lastCounters[key] = last;
+            }
+            double[] counters = new double[] { current, error == null ? double.NaN : (double)error,
+                processing == null ? double.NaN : (double)processing };
+            bool reset = false;
+            for (int i = 0; i < counters.Length; i++) if (!double.IsNaN(counters[i]) && counters[i] < last[i]) reset = true;
+            if (reset) for (int i = 0; i < last.Length; i++) last[i] = double.NaN;
+            for (int i = 0; i < counters.Length; i++) if (!double.IsNaN(counters[i])) last[i] = counters[i];
             double ms = (double)ts * 1000.0;
+            // If the reset boundary falls inside a measured window, the request
+            // count is unknown. A window beginning at that sample can rebaseline.
+            if (reset && windows.Exists(delegate(double[] w) { return ms > w[0] && ms <= w[1]; })) return result;
             double prior;
             if (samples.TryGetValue(ms, out prior) && prior != current) current = double.NaN;
             samples[ms] = current;
@@ -4815,6 +4834,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $httpStart = $null; $httpEnd = $null
     $sameHttpWindow = $true
     $intervalSeconds = @{}; $intervalListeners = @{}
+    $intervalEndEpoch = @{}; $intervalRequests = @{}; $httpIntervals = @()
     $pairedErrors = 0.0; $pairedRequests = 0.0
     $timedRequests = 0.0; $totalProcessingMs = 0.0
     # 平均応答時間の推定 (リトルの法則) の値。rpsBy = 日時 → 全リスナーのリクエスト 毎秒、rtBy = 日時 → 推定 (ms)
@@ -4829,7 +4849,6 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $lstType = $(if ($gParts.Count -ge 2) { [string]$gParts[1] } else { '' })
             $lstName = $(if ($gParts.Count -ge 3) { [string]$gParts[2] } else { '' })
             $nm = @($gParts | Where-Object { $_ -ne '' }) -join ' / '
-            $rq = ColSum $sh 'rq' $g; $er = ColSum $sh 'er' $g
             # record_request_start_time ごとに区間リクエスト増分・行数を分類 (all / none / partial / unknown)
             $recReq = 0.0; $unrecReq = 0.0; $unkReq = 0.0
             $recRows = 0; $unrecRows = 0; $unkRows = 0
@@ -4843,9 +4862,39 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $timeCol = $(if ($sh.C.ContainsKey('t')) { [int]$sh.C['t'] - 1 } else { -1 })
             $errBase = $null; $reqBase = $null; $errSum = 0.0; $reqSum = 0.0
             $prevReq = $null; $prevNs = $null
+            $lastCounters = @{}
+            $hadReqGeneration = $false; $hadErrGeneration = $false
+            $resetCount = 0
             for ($i = $g.Start; $i -le $g.End; $i++) {
                 $row = $sh.Rows[$i]
                 $rrVal = $(if ($rrCol -ge 0 -and $null -ne $row[$rrCol]) { ([string]$row[$rrCol]).Trim().ToLowerInvariant() } else { '' })
+                $rawRow = $rawRows[$i - $g.Start]
+                $reqNow = $PerfRpt::GD($httpRaw, $rawRow, 'request-count')
+                $errNow = $PerfRpt::GD($httpRaw, $rawRow, 'error-count')
+                $nsNow = $PerfRpt::GD($httpRaw, $rawRow, 'processing-time')
+                $counters = @{ req = $reqNow; err = $errNow; ns = $nsNow }
+                $reset = $false
+                foreach ($key in $counters.Keys) {
+                    if ($null -ne $counters[$key] -and $lastCounters.ContainsKey($key) -and $counters[$key] -lt $lastCounters[$key]) { $reset = $true }
+                }
+                if ($reset) {
+                    $lastCounters.Clear(); $resetCount++; $sameHttpWindow = $false
+                    $errBase = $null; $reqBase = $null; $prevReq = $null; $prevNs = $null
+                }
+                foreach ($key in $counters.Keys) {
+                    if ($null -ne $counters[$key]) { $lastCounters[$key] = $counters[$key] }
+                }
+                foreach ($key in @('rq','rps','er','erp')) {
+                    if (-not $sh.C.ContainsKey($key)) { continue }
+                    $needsReq = $key -ne 'er'
+                    $needsErr = $key -in @('er','erp')
+                    if ($reset -or ($needsReq -and -not $hadReqGeneration) -or ($needsErr -and -not $hadErrGeneration)) {
+                        $row[[int]$sh.C[$key] - 1] = $null
+                    }
+                }
+                if ($reset) { $hadReqGeneration = $false; $hadErrGeneration = $false }
+                if ($null -ne $reqNow) { $hadReqGeneration = $true }
+                if ($null -ne $errNow) { $hadErrGeneration = $true }
                 $rv = $(if ($reqCol -ge 0 -and $null -ne $row[$reqCol] -and $row[$reqCol] -isnot [string]) { [double]$row[$reqCol] } else { $null })
                 if ($rrVal -eq 'true') {
                     $recRows++
@@ -4858,21 +4907,23 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                     if ($null -ne $rv -and $rv -gt 0) { $unkReq += $rv }
                 }
                 # 件数の観測範囲を決める。エラー率には両方の累計値が取れた区間だけを使う。
-                $rawRow = $rawRows[$i - $g.Start]
-                $reqNow = $PerfRpt::GD($httpRaw, $rawRow, 'request-count')
                 if ($null -ne $reqNow) {
                     $nowEp = $PerfRpt::GD($httpRaw, $rawRow, 'epoch')
                     # 区間の両端が一致するリスナーだけを合算する。明細用に丸めた毎秒値は使わない。
                     if ($timeCol -ge 0 -and $null -ne $lastReqEp -and $nowEp -gt $lastReqEp -and $null -ne $rv) {
                         $tv = $row[$timeCol]; $dt = $nowEp - $lastReqEp
-                        if (-not $intervalSeconds.ContainsKey($tv)) { $intervalSeconds[$tv] = $dt }
-                        elseif ($intervalSeconds[$tv] -ne $dt) { $intervalSeconds[$tv] = 0.0 }
+                        if (-not $intervalSeconds.ContainsKey($tv)) {
+                            $intervalSeconds[$tv] = $dt
+                            $intervalEndEpoch[$tv] = $nowEp
+                        } elseif ($intervalSeconds[$tv] -ne $dt -or $intervalEndEpoch[$tv] -ne $nowEp) {
+                            $intervalSeconds[$tv] = 0.0
+                        }
+                        $intervalRequests[$tv] = [double]$intervalRequests[$tv] + $rv
                         $intervalListeners[$tv] = [int]$intervalListeners[$tv] + 1
                         $rpsBy[$tv] = [double]$rpsBy[$tv] + $rv / $dt
                     }
                     $lastReqEp = $nowEp
                     if ($null -eq $firstReqEp) { $firstReqEp = $nowEp }
-                    $errNow = $PerfRpt::GD($httpRaw, $rawRow, 'error-count')
                     if ($null -ne $errNow) {
                         if ($null -ne $reqBase) {
                             $reqSum += $PerfRpt::Dl($reqNow, $reqBase)
@@ -4889,7 +4940,6 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 if ($rrVal -ne 'true' -and $maxCol -ge 0) { $row[$maxCol] = $null }
                 if ($avgCol -lt 0) { continue }
                 $row[$avgCol] = $null
-                $nsNow = $PerfRpt::GD($httpRaw, $rawRow, 'processing-time')
                 # 両カウンターの観測区間を揃え、丸め前の処理時間を合算する。
                 if ($rrVal -ne 'true') {
                     if ($rrVal -ne '' -or $null -ne $reqNow -or $null -ne $nsNow) { $prevReq = $null; $prevNs = $null }
@@ -4910,6 +4960,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 if ($null -eq $httpStart) { $httpStart = $firstReqEp; $httpEnd = $lastReqEp }
                 elseif ($httpStart -ne $firstReqEp -or $httpEnd -ne $lastReqEp) { $sameHttpWindow = $false }
             } else { $sameHttpWindow = $false }
+            $rq = ColSum $sh 'rq' $g; $er = ColSum $sh 'er' $g
+            if ($resetCount -gt 0) {
+                AddF 1 'HTTP' ('リスナー「' + $nm + '」で累計値のリセットを ' + $resetCount + ' 区間検出しました。前後で計測基準が一致しない区間の件数・エラー率・処理時間を除外し、次の観測を起点に差分を計算しました。')
+            }
             $pairedErrors += $errSum; $pairedRequests += $reqSum
             $recState = 'unknown'
             if (($recReq + $unrecReq + $unkReq) -gt 0) {
@@ -4950,6 +5004,14 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($intervalSeconds[$tv] -le 0 -or $intervalListeners[$tv] -ne $sh.Groups.Count -or $sh.Truncated) {
                 $rpsBy.Remove($tv)
             }
+        }
+        # Carry only complete, synchronized request intervals into the workbook digest.
+        # Do not truncate long series into a biased prefix.
+        if ($rpsBy.Count -le 100000) {
+            $httpIntervals = @(foreach ($tv in ($rpsBy.Keys | Sort-Object { $intervalEndEpoch[$_] })) {
+                $hiEnd = [double]$intervalEndEpoch[$tv]
+                [pscustomobject]@{ From = $hiEnd - [double]$intervalSeconds[$tv]; To = $hiEnd; Requests = [double]$intervalRequests[$tv] }
+            })
         }
         $httpRequests = ColSum $sh 'rq'; $httpErrors = ColSum $sh 'er'
         if ($null -ne $httpRequests -and $sameHttpWindow -and -not $sh.Truncated -and $null -ne $httpStart -and $httpEnd -gt $httpStart) {
@@ -5397,15 +5459,18 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($TB.ContainsKey('jvm_jstat_gc') -and $TB['jvm_jstat_gc'].I.ContainsKey('uptime_s')) {
         $t = $TB['jvm_jstat_gc']; $prevU = $null
+        $ui = [int]$t.I['uptime_s']; $ei = $(if ($t.I.ContainsKey('epoch')) { [int]$t.I['epoch'] } else { -1 })
         foreach ($r in $t.Rows) {
-            $u0 = $PerfRpt::GD($t, $r, 'uptime_s')
-            if ($null -ne $u0 -and $null -ne $prevU -and [double]$u0 + 1 -lt [double]$prevU) { $upDrop++; if ($null -eq $upDropAt) { $upDropAt = $PerfRpt::GD($t, $r, 'epoch') } }
-            if ($null -ne $u0) { $prevU = $u0 }
+            if ($null -eq $PerfRpt::GD($t, $r, 'uptime_s')) { continue }
+            if ($null -ne $prevU -and $PerfRpt::CounterRestarted($r, $prevU, $ui, $ei)) {
+                $upDrop++; if ($null -eq $upDropAt) { $upDropAt = $PerfRpt::GD($t, $r, 'epoch') }
+            }
+            $prevU = $r
         }
     }
     $jbRestart = ($pidSet.Count -ge 2 -or $upDrop -gt 0)
     if ($jbRestart) {
-        AddF 2 'JBoss' ('期間中に JBoss の JVM が再起動した可能性があります (' + $(if ($pidSet.Count -ge 2) { 'PID が ' + ($pidSet.ToArray() -join ' → ') + ' と変わりました' } else { 'JVM の稼働時間が ' + (EpFmt $upDropAt) + ' ごろに戻りました' }) + ')。再起動の前後で累計・ヒープ・スレッドなどの値が途切れるため、-From / -To で再起動の後だけに絞って評価してください。原因 (OOM による強制終了・ヘルスチェックの失敗・手動の再起動など) は server.log と ECS のタスクの停止理由で確認してください。')
+        AddF 2 'JBoss' ('期間中に JBoss の JVM が再起動した可能性があります (' + $(if ($pidSet.Count -ge 2) { 'PID が ' + ($pidSet.ToArray() -join ' → ') + ' と変わりました' } else { 'JVM の起動時刻の推定値または稼働時間が ' + (EpFmt $upDropAt) + ' ごろに変化しました' }) + ')。再起動の前後で累計・ヒープ・スレッドなどの値が途切れるため、-From / -To で再起動の後だけに絞って評価してください。原因 (OOM による強制終了・ヘルスチェックの失敗・手動の再起動など) は server.log と ECS のタスクの停止理由で確認してください。')
     }
     if (-not $AT.ContainsKey('jfr_summary') -and $hasJfrFiles) { AddF 1 'JFR' 'JFR の記録 (perf/jfr/*.jfr) はありますが、CSV に変換されていません。コンテナで perf-metrics.sh jfr-csv (または pack) を実行するか、このスクリプトに -ConvertJfr を付けて PC の JDK 17 以降で変換してください。' }
     if ($filtered -and ($AT.ContainsKey('jfr_hot_methods') -or $AT.ContainsKey('jfr_contention') -or $AT.ContainsKey('jfr_io') -or $AT.ContainsKey('jfr_vm_operations'))) { AddF 0 'JFR' '「②JFR上位」のランキング (CPU メソッド・ロック・I/O・VM 操作) はイベント時刻を持たない JFR 記録全体の集計です (-From / -To の期間指定は反映されません)。' }
@@ -8417,7 +8482,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
     }
 
-    $dgObj = [pscustomobject]@{ Who = $who; File = [IO.Path]::GetFileName($outPath); Path = $outPath; TMin = $script:TMin; TMax = $script:TMax; V = $dg; T = $dgT; Find = $dgF; Ana = $dgAna; UseRecorded = [bool]$UseRecordedTime; Premise = $script:Premise; LeakAna = $(if ($null -ne $leakAna) { $leakAna.DigestInfo } else { $null }) }
+    $dgObj = [pscustomobject]@{ Who = $who; File = [IO.Path]::GetFileName($outPath); Path = $outPath; TMin = $script:TMin; TMax = $script:TMax; HttpIntervals = $httpIntervals; V = $dg; T = $dgT; Find = $dgF; Ana = $dgAna; UseRecorded = [bool]$UseRecordedTime; Premise = $script:Premise; LeakAna = $(if ($null -ne $leakAna) { $leakAna.DigestInfo } else { $null }) }
     $repTitle = $Title + $(if ($who.Label -ne '') { '　' + $who.Label } else { '' })
     Update-TaskSubProgress 0.50 ("集計分析完了・Excel ブック書き出し中 ({0} シート)" -f $Book.Count) $true
     $nChart = Write-Book $outPath $Book {
@@ -10080,6 +10145,8 @@ public static class PerfLeakAnalyzer {
         public List<FieldDesc> OwnFields;
         public int HeapShallowSize;
         public int[] RefOffsets;
+        public int SerializedInstanceBytes;
+        public bool HasCompleteInstanceLayout;
         public int[] RefFieldNameIds;
         public bool[] RefIsWeak;
         public int ColSizeOffset;
@@ -10346,6 +10413,8 @@ public static class PerfLeakAnalyzer {
                             loadClassNameId[cid] = nameId;
                         } else if (tag == 0x0C || tag == 0x1C) { // HEAP_DUMP / HEAP_DUMP_SEGMENT
                             if (tag == 0x0C && openSegmentedDump) throw new InvalidDataException("HPROF セグメントの終端がありません");
+                            if (sawDump && !openSegmentedDump)
+                                throw new InvalidDataException("HPROF に複数のヒープダンプが含まれています");
                             sawDump = true;
                             if (tag == 0x1C) openSegmentedDump = true;
                             long endPos = recordEnd;
@@ -10406,8 +10475,10 @@ public static class PerfLeakAnalyzer {
                                     cd.ClassLoaderId = loaderId;
                                     cd.RawInstanceSize = instSize;
                                     cd.OwnFields = flds;
-                                    if (!classDefs.ContainsKey(cid)) res.TotalClasses++;
-                                    classDefs[cid] = cd;
+                                    if (cid == 0 || classDefs.ContainsKey(cid))
+                                        throw new InvalidDataException("CLASS_DUMP のオブジェクト ID が不正または重複しています");
+                                    res.TotalClasses++;
+                                    classDefs.Add(cid, cd);
                                     if (canGraph) {
                                         nodeObjIds.Add(cid);
                                         nodeClassRaw.Add(cid);
@@ -10514,6 +10585,8 @@ public static class PerfLeakAnalyzer {
                     if (!sawDump || openSegmentedDump)
                         throw new InvalidDataException("HPROF のヒープレコードまたは終端 0x2C がありません");
                     r.CheckGzipTrailer();
+                    if (res.TotalObjects == 0)
+                        throw new InvalidDataException("HPROF に解析対象オブジェクトがありません");
                 } catch (EndOfStreamException) {
                     throw new InvalidDataException("HPROF レコードまたはセグメントが途中で切れています");
                 }
@@ -10635,6 +10708,8 @@ public static class PerfLeakAnalyzer {
                     }
                     anc = acd.SuperClassId;
                 }
+                cd.SerializedInstanceBytes = curOff;
+                cd.HasCompleteInstanceLayout = anc == 0;
                 cd.RefOffsets = refOffs.ToArray();
                 cd.RefFieldNameIds = refFids.ToArray();
                 cd.RefIsWeak = refWeaks.ToArray();
@@ -10737,7 +10812,8 @@ public static class PerfLeakAnalyzer {
                 int[] nodeColSize = new int[nNodes + 1];
                 for (int i = 0; i < nNodes; i++) {
                     int ni = i + 1;
-                    idToNode.TryAdd(nodeObjIds[i], ni);
+                    if (nodeObjIds[i] == 0 || !idToNode.TryAdd(nodeObjIds[i], ni))
+                        throw new InvalidDataException("HPROF のオブジェクト ID が不正または重複しています");
                     byte nk = nodeKind[i];
                     nodeK[ni] = nk;
                     if (nk == 1) {
@@ -10873,8 +10949,12 @@ public static class PerfLeakAnalyzer {
                                     ulong oid = r.ReadId(idSize);
                                     r.Skip(4);
                                     ulong cid = r.ReadId(idSize);
-                                    int nbytes = (int)r.ReadU4();
+                                    uint serializedBytes = r.ReadU4();
                                     ClassDef cd;
+                                    if (!classDefs.TryGetValue(cid, out cd) || !cd.HasCompleteInstanceLayout ||
+                                        serializedBytes != (uint)cd.SerializedInstanceBytes)
+                                        throw new InvalidDataException("HPROF のインスタンス長または継承フィールド定義が不正です。Class ID: " + cid);
+                                    int nbytes = cd.SerializedInstanceBytes;
                                     int srcNode = idToNode.GetOrDefault(oid, 0);
                                     if (srcNode > 0 && nbytes > 0 && classDefs.TryGetValue(cid, out cd) && (cd.RefOffsets.Length > 0 || cd.IsCollection)) {
                                         if (nbytes > instBuf.Length) instBuf = new byte[nbytes];
@@ -11417,7 +11497,7 @@ public static class PerfLeakAnalyzer {
                 // Streaming cannot establish strong GC-root reachability.
                 res.ReachableObjects = 0;
                 res.ReachableBytes = 0;
-                res.Mode += "（標本参照・到達性未計測）";
+                res.Mode += "（標本参照・到達性未計測・全オブジェクト ID の一意性未検証）";
 
                 // Map sampled object IDs of target classes -> targetClassName
                 Dictionary<ulong, string> sampledTargetMap = new Dictionary<ulong, string>(65536);
@@ -11484,8 +11564,12 @@ public static class PerfLeakAnalyzer {
                                     ulong oid = r.ReadId(idSize);
                                     r.Skip(4);
                                     ulong cid = r.ReadId(idSize);
-                                    int nbytes = (int)r.ReadU4();
+                                    uint serializedBytes = r.ReadU4();
                                     ClassDef cd;
+                                    if (!classDefs.TryGetValue(cid, out cd) || !cd.HasCompleteInstanceLayout ||
+                                        serializedBytes != (uint)cd.SerializedInstanceBytes)
+                                        throw new InvalidDataException("HPROF のインスタンス長または継承フィールド定義が不正です。Class ID: " + cid);
+                                    int nbytes = cd.SerializedInstanceBytes;
                                     if (nbytes > 0 && classDefs.TryGetValue(cid, out cd) && (cd.RefOffsets.Length > 0 || cd.IsCollection)) {
                                         if (nbytes > instBuf.Length) instBuf = new byte[nbytes];
                                         r.ReadExact(instBuf, 0, nbytes);
@@ -11611,6 +11695,8 @@ public static class PerfLeakAnalyzer {
             fallback.Warning = ex.Message + "。詳細グラフを破棄しました。 " + fallback.Warning;
             return fallback;
         } catch (Exception ex) {
+            res.Valid = false;
+            res.IsDetailedGraph = false;
             res.Warning = "ヒープダンプの解析に失敗しました: " + ex.Message;
         }
         return res;
@@ -11700,6 +11786,19 @@ function Read-LeakSnapshotMeta([string]$path, [string]$kind) {
 }
 
 function Get-LeakSnapshotStamp($m, [string]$name, [IO.FileInfo]$fi, [long]$hprofTsMs = 0) {
+    # The capture script records capture_utc after jcmd/gzip completes.
+    # Use the native HPROF acquisition time for endpoint ordering and histogram fusion.
+    if ($hprofTsMs -gt 0) {
+        $nativeStamp = Get-LeakFileTimestamp $name $fi $hprofTsMs
+        if ($nativeStamp.Source -eq 'HPROF ヘッダー') {
+            # The completion timestamp is recorded to second precision.
+            if ($null -ne $m -and $m.Error -eq '' -and $null -ne $m.Utc -and
+                    ($nativeStamp.SortTime - $m.Utc).TotalSeconds -gt 1.0) {
+                $m.Error = 'HPROF ヘッダーの採取時刻が取得元メタデータの完了時刻より新しいため、取得元を照合できません。'
+            }
+            return $nativeStamp
+        }
+    }
     if ($null -ne $m -and $m.Error -eq '' -and $null -ne $m.Utc) {
         $disp = if ($UseRecordedTime) { $m.Utc.AddSeconds([double]$script:RecOffset) } else { $m.Utc.ToLocalTime() }
         return [pscustomobject]@{ SortTime = $m.Utc; DisplayText = $disp.ToString('yyyy/MM/dd HH:mm:ss', $Inv); Source = '取得元メタデータ'; Reliable = $true }
@@ -14109,6 +14208,63 @@ function Eval-SvcCpu($sg, [hashtable]$defById, [double]$fmin) {
     return @('CPU', ($resLines.ToArray() -join "`n"), (Cmp-SevBadge $lv (Cmp-TagText $tags $lv)), $probTxt, $impTxt)
 }
 
+# Only compare complete, simultaneous Undertow intervals. The stored per-task
+# aggregate cannot be rescaled to a shorter window or used for older digests.
+function Get-AlignedRequestRates($tasks) {
+    if ($tasks.Count -lt 2) { return $null }
+    $firstRows = $null
+    $series = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($t in $tasks) {
+        $prop = $t.D.PSObject.Properties['HttpIntervals']
+        if ($null -eq $prop -or $null -eq $prop.Value) { return $null }
+        $rows = @($prop.Value)
+        if ($rows.Count -lt 1 -or $rows.Count -gt 100000) { return $null }
+        if ($null -eq $firstRows) { $firstRows = $rows }
+        $map = @{}
+        $prevEnd = $null
+        foreach ($r in $rows) {
+            if ($null -eq $r -or $null -eq $r.PSObject.Properties['From'] -or
+                $null -eq $r.PSObject.Properties['To'] -or $null -eq $r.PSObject.Properties['Requests']) { return $null }
+            $a = $PerfRpt::D($r.From); $b = $PerfRpt::D($r.To); $n = $PerfRpt::D($r.Requests)
+            if ($null -eq $a -or $null -eq $b -or $null -eq $n -or $a -ge $b -or $n -lt 0 -or
+                ($null -ne $prevEnd -and $a -lt $prevEnd)) { return $null }
+            $map[$b] = $r
+            $prevEnd = $b
+        }
+        $series.Add($map)
+    }
+    $bestSeconds = 0.0; $curSeconds = 0.0; $prev = $null
+    $totals = [double[]]::new($tasks.Count)
+    $bestTotals = $null; $nIntervals = 0; $bestN = 0
+    foreach ($r in $firstRows) {
+        $a = [double]$r.From; $b = [double]$r.To
+        $all = $true
+        foreach ($map in $series) {
+            $p = $map[$b]
+            if ($null -eq $p -or $a -ne [double]$p.From) { $all = $false; break }
+        }
+        if (-not $all -or $prev -ne $a) {
+            [Array]::Clear($totals, 0, $totals.Length)
+            $curSeconds = 0.0; $nIntervals = 0
+        }
+        if (-not $all) { $prev = $null; continue }
+        for ($j = 0; $j -lt $series.Count; $j++) { $totals[$j] += [double]$series[$j][$b].Requests }
+        $curSeconds += $b - $a; $nIntervals++; $prev = $b
+        if ($curSeconds -gt $bestSeconds) {
+            $bestSeconds = $curSeconds; $bestTotals = [double[]]($totals.Clone()); $bestN = $nIntervals
+        }
+    }
+    if ($bestSeconds -le 0) { return $null }
+    $full = $true
+    foreach ($m in $series) { if ($m.Count -ne $bestN) { $full = $false; break } }
+    if ($full) {
+        foreach ($t in $tasks) {
+            if ($t.Start -ne $tasks[0].Start -or $t.End -ne $tasks[0].End) { $full = $false; break }
+        }
+    }
+    return [pscustomobject]@{ Rates = @(foreach ($n in $bestTotals) { $n / $bestSeconds }); Seconds = $bestSeconds; Full = $full }
+}
+
 # 構成の前提 (ALB・RDS Proxy・Aurora) に基づく、全サービス・全タスクの横断確認 (比較サマリーのサマリー。3.10.0)
 #   p = 構成の前提、groups = コンテナ × サービスのグループ (タスクと指標の統計)、allT = 全タスク。
 #   行は「観点・確認結果・評価・問題点・改善提案」(ECS サービス横断評価と同じ形)
@@ -14126,21 +14282,28 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
     $res = New-Object System.Collections.Generic.List[string]; $probs = New-Object System.Collections.Generic.List[string]; $imps = New-Object System.Collections.Generic.List[string]
     $lv = 0; $tags = New-Object System.Collections.Generic.List[object]
     $res.Add('前提: ' + (Premise-LbText $p) + '。')
-    $anyRps = $false; $unevenRps = $false; $slowEven = New-Object System.Collections.Generic.List[string]; $azUneven = New-Object System.Collections.Generic.List[string]; $azKnownAny = $false
+    $anyRps = $false; $rpsUnavailable = $false; $unevenRps = $false; $slowEven = New-Object System.Collections.Generic.List[string]; $azUneven = New-Object System.Collections.Generic.List[string]; $azKnownAny = $false
     foreach ($gp in $groups) {
         $nT = $gp.Tasks.Count; $lbl = $gp.CompShort + ' / ' + $gp.Name
         $parts = @()
-        $st = $gp.St['rps']
-        if ($null -ne $st -and $st.N -ge 2) {
+        $rpsTasks = $gp.Tasks
+        $aligned = Get-AlignedRequestRates $rpsTasks
+        if ($null -ne $aligned) {
+            $alignedValues = NewList
+            foreach ($rate in $aligned.Rates) { $alignedValues.Add([double]$rate) }
+            $st = Cmp-Stat $alignedValues
             $anyRps = $true
             $cvTx = $(if ($null -ne $st.Cv) { 'CV ' + (P0 $st.Cv) } else { '' })
-            $parts += 'リクエスト 毎秒 中央値 ' + (N1 $st.Med) + ' (最小 ' + (N1 $st.Min) + '・最大 ' + (N1 $st.Max) + $(if ($cvTx -ne '') { '、' + $cvTx } else { '' }) + ')'
-            $off = @(foreach ($t in $gp.Tasks) { if ($t.V.ContainsKey('rps') -and $st.Med -gt 0 -and [Math]::Abs([double]$t.V['rps'] / $st.Med - 1) -ge 0.2) { $t.Short + ' (中央値の ' + (F2 ([double]$t.V['rps'] / $st.Med)) + ' 倍)' } })
+            $parts += '同期区間 ' + (N1 $aligned.Seconds) + ' 秒・リクエスト 毎秒 中央値 ' + (N1 $st.Med) + ' (最小 ' + (N1 $st.Min) + '・最大 ' + (N1 $st.Max) + $(if ($cvTx -ne '') { '、' + $cvTx } else { '' }) + ')'
+            $off = @(for ($i = 0; $i -lt $rpsTasks.Count; $i++) {
+                $rate = [double]$aligned.Rates[$i]
+                if ($st.Med -gt 0 -and [Math]::Abs($rate / $st.Med - 1) -ge 0.2) { $rpsTasks[$i].Short + ' (中央値の ' + (F2 ($rate / $st.Med)) + ' 倍)' }
+            })
             if (($null -ne $st.Cv -and $st.Cv -ge 0.2) -or $off.Count -gt 0) {
                 $unevenRps = $true
                 $probs.Add($lbl + ': タスク間のリクエスト 毎秒に偏りがあります (' + $cvTx + $(if ($off.Count -gt 0) { $(if ($cvTx -ne '') { '、' } else { '' }) + '中央値から 20% 以上離れたタスク: ' + (Cmp-TaskJoin ([string[]]$off) 4) } else { '' }) + ')')
-            } elseif ($null -ne $st.Cv -and $st.Cv -lt 0.1) {
-                # リクエストは均等なのに、処理の重さ・応答時間が偏るタスク (ラウンドロビンは処理中のリクエスト数を見ずに振る)
+            } elseif ($aligned.Full -and $null -ne $st.Cv -and $st.Cv -lt 0.1) {
+                # CPU/処理時間は各ブック全体の指標なので、部分的な同期区間とは混ぜない。
                 foreach ($mid in @('rtest', 'ptime', 'cpu95', 'msreq')) {
                     $ms = $gp.St[$mid]; if ($null -eq $ms -or $ms.N -lt 2 -or $ms.Med -le 0) { continue }
                     $df = $defById[$mid]; if ($null -ne $df -and $ms.Max -lt $df.Floor) { continue }
@@ -14148,7 +14311,13 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
                     if ($hi.Count -gt 0) { $slowEven.Add($lbl + ': ' + (Cmp-TaskJoin ([string[]]$hi) 3)); break }
                 }
             }
-        } elseif ($null -ne $st) { $parts += 'リクエスト 毎秒 ' + (N1 $st.Med) + ' (1 タスク)' }
+        } elseif ($nT -ge 2) {
+            $rpsUnavailable = $true
+            $parts += 'ALB リクエスト分配は比較不能（全タスクで同期した HTTP 計測区間なし、または区間情報のない旧版レポート）'
+            $probs.Add($lbl + ': ALB の分配は判定していません。同じグループの全タスク・全リスナーで同期した計測区間が必要です。')
+        } elseif ($gp.St['rps']) {
+            $parts += 'リクエスト 毎秒 ' + (N1 $gp.St['rps'].Med) + ' (1 タスク)'
+        }
         $azCnt = [ordered]@{}; $azUnk = 0
         foreach ($t in $gp.Tasks) { $az = [string]$t.Tx['az']; if ($az -eq '') { $azUnk++; continue }; if ($azCnt.Contains($az)) { $azCnt[$az] = $azCnt[$az] + 1 } else { $azCnt[$az] = 1 } }
         if ($azCnt.Count -gt 0) {
@@ -14162,6 +14331,10 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
             }
         }
         $res.Add('【' + $lbl + ' (' + $nT + ' タスク)】' + $(if ($parts.Count -gt 0) { $parts -join '、' } else { 'リクエスト 毎秒・AZ のデータなし' }))
+    }
+    if ($rpsUnavailable) {
+        $lv = [Math]::Max($lv, 1); Cmp-AddTag $tags 1 'ALB 判定不可'
+        $imps.Add('同じ性能試験・同じ採取区間の cli_undertow.csv をそろえて比較してください。旧版ブックの場合は元の CSV から再作成してください。')
     }
     if (-not $anyRps -and -not $azKnownAny) {
         $lv = 1; Cmp-AddTag $tags 1 '判定不可'
@@ -18973,6 +19146,7 @@ function New-DigestPayload($d) {
         who = $d.Who
         tMin = $d.TMin
         tMax = $d.TMax
+        httpIntervals = $(if ($d.PSObject.Properties['HttpIntervals']) { ,@($d.HttpIntervals) } else { $null })
         metrics = $d.V
         eval = $d.T
         findings = $d.Find
@@ -19099,6 +19273,7 @@ function ConvertFrom-TaskDigestJson([string]$json) {
         Path = ''
         TMin = $(if ($null -eq $tMin) { $null } else { [double]$tMin })
         TMax = $(if ($null -eq $tMax) { $null } else { [double]$tMax })
+        HttpIntervals = (ConvertTo-PsNote (Get-NodeProp $root 'httpIntervals'))
         V = (ConvertTo-MetricHash (Get-NodeProp $root 'metrics'))
         T = (ConvertTo-TextHash (Get-NodeProp $root 'eval'))
         Find = (ConvertTo-FindingList (Get-NodeProp $root 'findings'))
