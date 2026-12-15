@@ -212,12 +212,13 @@ SS
   echo "  [14] I3: entrypoint.sh の mask_args (9 語幹・空白区切り・引用符・空値・-p 非マスク)"
   mkroot
   run_ep PERF_METRICS_ENABLED=false -- "$JH/bin/standalone.sh" \
-    -Dpassword=s1 -Dpasswd=s2 -Dpassphrase=s3 -Dsecret=s4 -Dtoken=s5 \
-    -Dapikey=s6 -Dapi_key=s7 -Dapi-key=s8 -Dcredential=s9 \
-    --db-token s10 '-Dapp.secret="q val"' -Dempty.password= -p 8080
+    -Dpassword=fixture_mask_A01 -Dpasswd=fixture_mask_A02 -Dpassphrase=fixture_mask_A03 -Dsecret=fixture_mask_A04 -Dtoken=fixture_mask_A05 \
+    -Dapikey=fixture_mask_A06 -Dapi_key=fixture_mask_A07 -Dapi-key=fixture_mask_A08 -Dcredential=fixture_mask_A09 \
+    --db-token fixture_mask_A10 '-Dapp.secret="fixture quoted value"' -Dempty.password= -p 8080
+  # Use fixture strings that cannot collide with the random mktemp suffix in the executable path.
   EXEC_LINE=$(grep 'preflight OK\. starting:' <<<"$OUT" || true)
   check "9 語幹と --db-token と引用符付き秘匿値を **** で伏せ、-p 8080 と空値は保持" \
-    '[ -n "$EXEC_LINE" ] && ( for v in s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 "q val"; do grep -qF "$v" <<<"$EXEC_LINE" && exit 1; done; true ) && grep -qF -- "-Dpassword=****" <<<"$EXEC_LINE" && grep -qF -- "--db-token ****" <<<"$EXEC_LINE" && grep -qF -- "-Dempty.password=" <<<"$EXEC_LINE" && ! grep -qF -- "-Dempty.password=****" <<<"$EXEC_LINE" && grep -qF -- "-p 8080" <<<"$EXEC_LINE"'
+    '[ -n "$EXEC_LINE" ] && ( for v in fixture_mask_A{01..10} "fixture quoted value"; do grep -qF "$v" <<<"$EXEC_LINE" && exit 1; done; true ) && grep -qF -- "-Dpassword=****" <<<"$EXEC_LINE" && grep -qF -- "--db-token ****" <<<"$EXEC_LINE" && grep -qF -- "-Dempty.password=" <<<"$EXEC_LINE" && ! grep -qF -- "-Dempty.password=****" <<<"$EXEC_LINE" && grep -qF -- "-p 8080" <<<"$EXEC_LINE"'
   rm -rf "$R"
 
   echo "  [15] 回帰: -Djboss.server.log.dir の後勝ち評価 (JAVA_OPTS vs 引数) と PRESERVE_JAVA_OPTS+PERF_JFR=false"
