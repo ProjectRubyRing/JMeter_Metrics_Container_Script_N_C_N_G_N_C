@@ -146,6 +146,11 @@
     対象ファイルが存在するコンテナのブックにのみシートを出力します。省略時は実行しません
     (対話モードでは、レポートの出力条件画面の「11. メモリリーク調査の実行」で選択します。既定は「実行しない」)。
 
+.PARAMETER HprofObjectLayout
+    HPROF から推定するバイト数の配置モデルを全入力で共通指定します。既定 DefaultCompressed
+    は参照 4 B。両時点の実測 VM.flags で UseCompressedOops=false、UseCompressedClassPointers=true、
+    ObjectAlignmentInBytes=8、通常 (非 compact) ヘッダーを確認済みなら UncompressedOops (参照 8 B)。
+    いずれも 64 ビット HotSpot の推定であり、異なる配置のファイルは同時に比較しないでください。
 .PARAMETER TrustLeakSnapshots
     取得元メタデータがない既存ファイルに限り、同じ JVM・同じ試験・同じ採取条件を手動確認した場合に、同種の前後比較を許可します。異種の統合や既知の不一致は許可しません。
     (対話モードでは、レポートの出力条件画面の「11. メモリリーク調査の実行」の「取得元メタデータがないファイル同士の前後比較を許可」チェックでも指定できます。)
@@ -241,7 +246,8 @@ param(
     [switch]$NoPremise,
     [switch]$MemoryLeakGuide,
     [switch]$MemoryLeakAnalysis,
-    [switch]$TrustLeakSnapshots
+    [switch]$TrustLeakSnapshots,
+    [ValidateSet('DefaultCompressed','UncompressedOops')][string]$HprofObjectLayout = 'DefaultCompressed'
 )
 
 #------------------------------------------------------------------------------
@@ -290,13 +296,14 @@ param(
     [switch]$NoPremise,
     [switch]$MemoryLeakGuide,
     [switch]$MemoryLeakAnalysis,
-    [switch]$TrustLeakSnapshots
+    [switch]$TrustLeakSnapshots,
+    [ValidateSet('DefaultCompressed','UncompressedOops')][string]$HprofObjectLayout = 'DefaultCompressed'
 )
 # 比較サマリーのタイトル (-Title を指定したときは、その後ろに「比較サマリー」を付ける)
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.3'
+$Version = '3.12.4'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -1881,24 +1888,77 @@ public class PerfRpt {
         return new double[] { sum, span, valid, deltas, timedSum };
     }
 
-    // LGCC は最後の GC の原因のみ。Young と混在する区間では Full GC の原因と断定しない。
-    public static int SystemFullGcCount(PerfRptTable t) {
-        if (t == null || t.Rows == null) return 0;
-        int fi = Col(t, "FGC"), yi = Col(t, "YGC"), li = Col(t, "LGCC"), ui = Col(t, "uptime_s");
-        if (fi < 0 || li < 0) return 0;
-        int count = 0;
+    public static int FullGcCause(string cause) {
+        if (string.IsNullOrWhiteSpace(cause)) return 0;
+        cause = cause.Trim();
+        if (cause.IndexOf("System.gc", StringComparison.OrdinalIgnoreCase) >= 0) return 1;
+        if (cause.IndexOf("unknown", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cause.IndexOf("not specified", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cause.IndexOf("not set", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                cause.Equals("No GC", StringComparison.OrdinalIgnoreCase) || cause == "-") return 0;
+        return 2;
+    }
+
+    public static bool IsFullGcName(string name) {
+        return name.IndexOf("Full", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("SerialOld", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               name.IndexOf("ParallelOld", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    // LGCC describes at most one event: the last GC, and only when no Young or observed Concurrent
+    // GC intervened. Match independently recorded JFR events by the jstat interval. Use lower
+    // bounds, not sums of possibly duplicated observations; the remaining count is unattributed.
+    public static double[] FullGcCauses(PerfRptTable t, PerfRptTable jfr) {
+        double[] kinds = new double[3];
+        if (t == null || t.Rows == null) return kinds;
+        int fi = Col(t, "FGC"), yi = Col(t, "YGC"), ci = Col(t, "CGC");
+        int li = Col(t, "LGCC"), ui = Col(t, "uptime_s"), ei = Col(t, "epoch");
+        List<double[]> events = new List<double[]>();
+        if (jfr != null && jfr.Rows != null) {
+            int jm = Col(jfr, "epoch_ms"), je = Col(jfr, "epoch"), jn = Col(jfr, "name"), jc = Col(jfr, "cause");
+            foreach (string[] row in jfr.Rows) {
+                if (!IsFullGcName(T(row, jn) as string ?? "")) continue;
+                object ms = V(row, jm), sec = V(row, je);
+                if (ms == null && sec == null) continue;
+                events.Add(new double[] { ms != null ? (double)ms / 1000.0 : (double)sec, FullGcCause(T(row, jc) as string) });
+            }
+            events.Sort(delegate(double[] x, double[] y) { return x[0].CompareTo(y[0]); });
+        }
+        int j = 0;
         string[] prev = null;
         foreach (string[] row in t.Rows) {
-            if (row == null || V(row, fi) == null) continue;
-            if (prev != null && li < row.Length && row[li] != null && row[li].IndexOf("System.gc", StringComparison.OrdinalIgnoreCase) >= 0) {
+            if (V(row, fi) == null) continue;
+            if (prev != null) {
                 bool restarted = CounterRestarted(row, prev, ui);
+                object full = CounterDelta(row, prev, fi, restarted);
                 object young = CounterDelta(row, prev, yi, restarted);
-                if ((yi < 0 || (young != null && (double)young == 0)) &&
-                    (double)CounterDelta(row, prev, fi, restarted) > 0) count++;
+                object concurrent = CounterDelta(row, prev, ci, restarted);
+                object from = V(prev, ei), to = V(row, ei);
+                if (full != null && (double)full > 0) {
+                    int last = young != null && (double)young == 0 &&
+                        (ci < 0 || (concurrent != null && (double)concurrent == 0)) ?
+                        FullGcCause(T(row, li) as string) : 0;
+                    int[] seen = new int[3];
+                    if (from != null && to != null && (double)to > (double)from) {
+                        double start = (double)from, end = (double)to;
+                        object uptime = V(row, ui);
+                        if (restarted && uptime != null) start = Math.Max(start, end - (double)uptime);
+                        while (j < events.Count && events[j][0] <= end) {
+                            if (events[j][0] > start) seen[(int)events[j][1]]++;
+                            j++;
+                        }
+                    }
+                    double n = (double)full;
+                    if (seen[0] + seen[1] + seen[2] > n) seen = new int[3]; // inconsistent intervals, do not attribute JFR
+                    int sys = Math.Max(seen[1], last == 1 ? 1 : 0);
+                    int other = Math.Max(seen[2], last == 2 ? 1 : 0);
+                    if (sys + other > n) { sys = 0; other = 0; } // evidence conflicts
+                    kinds[0] += n - sys - other; kinds[1] += sys; kinds[2] += other;
+                }
             }
             prev = row;
         }
-        return count;
+        return kinds;
     }
 
     public static object YoungGcMeanMs(PerfRptTable table) {
@@ -2000,6 +2060,10 @@ public class PerfRpt {
     // 戻り値: { 使った GC 数, 合計 (MB), 経過秒数 (JVM セグメント合計), jvm_start_ms 欠損行数, 次の GC と重なったため除いた GC 数 }。
     // 列が無ければ null
     public static double[] AllocTotals(PerfRptTable t) {
+        return AllocTotals(t, null);
+    }
+
+    static double[] AllocTotals(PerfRptTable t, List<double[]> windows) {
         if (t == null || t.Rows == null) return null;
         int mi = Col(t, "epoch_ms"), bi = Col(t, "heap_before_mb"), ai = Col(t, "heap_after_mb");
         if (mi < 0 || bi < 0 || ai < 0) return null;
@@ -2044,8 +2108,76 @@ public class PerfRpt {
                 if (d > 0) totalMb += d;
             }
             totalSec += span;
+            if (windows != null) windows.Add(new double[] { g[0][0], g[g.Count - 1][0] });
         }
         return new double[] { totalN, totalMb, totalSec, missingStart, dropped };
+    }
+
+    // 要求件数は同じ観測区間の累積値の差でのみ計算する。境界の按分やリセット補完はしない。
+    // 同じタスク内でも JVM セグメントが重なる場合、要求件数を重複して割り当てない。
+    public static double[] AllocWithHttp(PerfRptTable gc, PerfRptTable http) {
+        List<double[]> windows = new List<double[]>();
+        double[] totals = AllocTotals(gc, windows);
+        if (totals == null) return null;
+        double[] result = new double[6];
+        Array.Copy(totals, result, totals.Length);
+        result[5] = -1; // unmeasured
+        if (http == null || http.Rows == null || windows.Count == 0) return result;
+        int ei = Col(http, "epoch"), ci = Col(http, "request-count");
+        if (ei < 0 || ci < 0) return result;
+        int ls = Col(http, "server"), lt = Col(http, "listener_type"), ln = Col(http, "listener");
+        Dictionary<string, SortedDictionary<double, double>> listeners =
+            new Dictionary<string, SortedDictionary<double, double>>(StringComparer.Ordinal);
+        foreach (string[] row in http.Rows) {
+            object ts = V(row, ei), n = V(row, ci);
+            if (ts == null) {
+                if (n != null) return result;
+                continue;
+            }
+            string server = T(row, ls) as string ?? "";
+            string type = T(row, lt) as string ?? "";
+            string listener = T(row, ln) as string ?? "";
+            // Failed CLI polls with no listener identity contain no observation for any specific listener.
+            if (n == null && server.Length == 0 && type.Length == 0 && listener.Length == 0) continue;
+            string key = server + "\t" + type + "\t" + listener;
+            SortedDictionary<double, double> samples;
+            if (!listeners.TryGetValue(key, out samples)) {
+                samples = new SortedDictionary<double, double>(); listeners[key] = samples;
+            }
+            double current = n == null ? double.NaN : (double)n;
+            double ms = (double)ts * 1000.0;
+            double prior;
+            if (samples.TryGetValue(ms, out prior) && prior != current) current = double.NaN;
+            samples[ms] = current;
+        }
+        if (listeners.Count == 0) return result;
+        windows.Sort(delegate(double[] x, double[] y) { return x[0].CompareTo(y[0]); });
+        for (int i = 1; i < windows.Count; i++) if (windows[i][0] < windows[i - 1][1]) return result;
+        double requests = 0;
+        foreach (SortedDictionary<double, double> samples in listeners.Values) {
+            int wi = 0;
+            double previous = double.NaN, start = double.NaN;
+            foreach (KeyValuePair<double, double> sample in samples) {
+                if (sample.Key < windows[wi][0]) continue;
+                if (sample.Key > windows[wi][1] || double.IsNaN(sample.Value) ||
+                        double.IsInfinity(sample.Value) || sample.Value < 0) return result;
+                if (sample.Key == windows[wi][0]) {
+                    start = previous = sample.Value;
+                } else {
+                    if (double.IsNaN(start) || sample.Value < previous) return result;
+                    previous = sample.Value;
+                }
+                if (sample.Key == windows[wi][1]) {
+                    requests += sample.Value - start;
+                    wi++;
+                    if (wi == windows.Count) break;
+                    start = previous = sample.Key == windows[wi][0] ? sample.Value : double.NaN;
+                }
+            }
+            if (wi != windows.Count) return result;
+        }
+        if (!double.IsInfinity(requests)) result[5] = requests;
+        return result;
     }
 
     // アプリと並行して動く GC の終了時刻 (epoch_ms)。所要時間 (duration_ms) が停止の合計 (sum_of_pauses_ms) より 1 ms を超えて
@@ -5053,7 +5185,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
     }
     $sh = $SM['jgc']
-    $jfrConcN = 0; $jfrFullN = 0; $jfrFullSys = 0; $jfrGen = $false; $jfrNamed = 0
+    $jfrConcN = 0; $jfrFullN = 0; $jfrFullSys = 0; $jfrFullOther = 0; $jfrGen = $false; $jfrNamed = 0
     $gLp = $null; $haS = $null; $jfrAfter = NewList
     if ($null -ne $sh) {
         if ($jgcMissingStart -gt 0) { AddF 1 'GC（JFR）' ('jfr_gc.csv のうち ' + $jgcMissingStart + ' 行で jvm_start_ms が空欄です (jdk.JVMInformation 欠如等)。JVM 再起動境界の誤結合を防ぐため、これらの行は割り当て速度の差分計算から除外しています。') }
@@ -5066,9 +5198,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $nm = $PerfRpt::G($rawGc, $row, 'name')
             if ($nm -ne '') { $jfrNamed++ }
             if ($nm -eq 'G1Old') { $jfrConcN++ }
-            elseif ($nm -match 'Full|SerialOld|ParallelOld') {
+            elseif ($PerfRpt::IsFullGcName($nm)) {
                 $jfrFullN++
-                if ($c -like '*System.gc*') { $jfrFullSys++ }
+                $fcKind = $PerfRpt::FullGcCause($c)
+                if ($fcKind -eq 1) { $jfrFullSys++ }
+                elseif ($fcKind -eq 2) { $jfrFullOther++ }
             } elseif ($nm -match '^(G1New|ParallelScavenge|DefNew|ParNew)$') { $jfrGen = $true }
             $PerfRpt::AddV($pauses, $PerfRpt::GD($rawGc, $row, 'longest_pause_ms'))
             $PerfRpt::AddV($jfrAfter, $PerfRpt::GD($rawGc, $row, 'heap_after_mb'))
@@ -5740,15 +5874,16 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $youngInterval = $null
     if ($null -ne $jsD_ygc -and $jsD_ygc.TimedSum -gt 0) { $youngInterval = $jsD_ygc.Span / $jsD_ygc.TimedSum }
     $gRateS = ColStat $shJs 'gr'; $gYa = ColStat $shJs 'ya'
-    # JFR と jstat の回数は重複するため足さない。JFR の記録が一部なら jstat の全期間の増分を残す。
-    $fullCount = $gFn; $gFullSys = 0.0
-    if ($jfrNamed -gt 0 -and ($null -eq $gFn -or $jfrFullN -ge $gFn)) {
-        $fullCount = [double]$jfrFullN; $gFullSys = [double]$jfrFullSys
-    } elseif ($gFn -gt 0) {
-        # jstat の LGCC に残らなかった原因を部分的な JFR が記録していることもある。重複し得るので加算はしない。
-        $gFullSys = [Math]::Max([double]$jfrFullSys, [double]$PerfRpt::SystemFullGcCount($rawJs))
+    # JFR と jstat の回数は重複するため足さない。原因の観測がない回は「原因不明」。
+    $fullCount = $gFn; $gFullSys = 0.0; $gFullOther = 0.0; $gFullUnknown = 0.0
+    if ($jfrNamed -gt 0 -and ($null -eq $gFn -or $jfrFullN -gt $gFn)) {
+        $fullCount = [double]$jfrFullN; $gFullSys = [double]$jfrFullSys; $gFullOther = [double]$jfrFullOther
+    } elseif ($null -ne $gFn) {
+        $fcKinds = $PerfRpt::FullGcCauses($rawJs, $TB['jfr_gc'])
+        $gFullSys = $fcKinds[1]; $gFullOther = $fcKinds[2]
     }
-    $gFullOther = [Math]::Max(0.0, (Z $fullCount) - $gFullSys)
+    if ($null -ne $fullCount) { $gFullUnknown = [Math]::Max(0.0, $fullCount - $gFullSys - $gFullOther) }
+    if ($gFullUnknown -gt 0) { AddF 1 'GC' ('Full GC のうち原因不明 ' + (N0 $gFullUnknown) + ' 回。JFR または GC ログで原因を確認してください。') }
     # オブジェクトの割り当て速度 (MB/秒) = JFR の GC ごとのヒープの「GC 前 − 直前の GC の後」(GC と GC の間に新しく作られた量) の
     # 合計 ÷ 最初の GC から最後の GC までの時間。Young GC の回数・GC の CPU の元になる量で、1 リクエストあたりの量は処理の作りの目安
     # (G1 の並行マーキングのように、アプリと並行して動いている間に次の GC が始まった GC は、ヒープを記録した時刻が前後の GC と
@@ -5757,13 +5892,14 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     if ($TB.ContainsKey('jfr_gc')) {
         # (GC の数だけの並べ替え・合計は C# で行う。PowerShell の比較関数で並べ替えると、GC が数万回の記録では数秒かかる)
         # (変数名は $AT (補助の CSV の表) と重ならないものにする。PowerShell の変数名は大文字・小文字を区別しない)
-        $allocT = $PerfRpt::AllocTotals($TB['jfr_gc'])
+        $allocT = $PerfRpt::AllocWithHttp($TB['jfr_gc'], $TB['cli_undertow'])
         if ($null -ne $allocT -and $allocT[0] -ge 5) {
             $allocMb = [double]$allocT[1]; $allocSec = [double]$allocT[2]
             if ($allocSec -ge 10 -and $allocMb -gt 0) {
                 $rate = $allocMb / $allocSec; $perReqKb = $null; $rpsAvg = $null
-                if ($httpRequests -ge 100 -and $httpAvgRps -gt 0) { $rpsAvg = $httpAvgRps; $perReqKb = $rate * 1024.0 / $rpsAvg }
-                $aAlloc = [pscustomobject]@{ Rate = $rate; Mb = $allocMb; Sec = $allocSec; N = [int]$allocT[0]; PerReqKb = $perReqKb; Rps = $rpsAvg; Dropped = $(if ($allocT.Count -gt 4) { [int]$allocT[4] } else { 0 }) }
+                $allocRequests = [double]$allocT[5]
+                if ($allocRequests -ge 100) { $rpsAvg = $allocRequests / $allocSec; $perReqKb = $allocMb * 1024.0 / $allocRequests }
+                $aAlloc = [pscustomobject]@{ Rate = $rate; Mb = $allocMb; Sec = $allocSec; N = [int]$allocT[0]; PerReqKb = $perReqKb; Rps = $rpsAvg; Requests = $allocRequests; Dropped = $(if ($allocT.Count -gt 4) { [int]$allocT[4] } else { 0 }) }
             }
         }
     }
@@ -5807,6 +5943,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         } elseif ($tight.Count -gt 0) {
             $aHeapV = '余裕が少ない'; $aHeapLv = 1; foreach ($s in $tight) { $hvWhy.Add($s) }
             $aRecHeap = RUp ($aXmx * 1.25) 256; if ($null -ne $aLive) { $aRecHeap = [Math]::Max($aRecHeap, (RUp ($aLive * 3.5) 256)) }
+        } elseif ($gFullUnknown -gt 0) {
+            $aHeapV = '要確認 (Full GC 原因不明)'; $aHeapLv = 1; $aRecHeap = $aXmx
+            $hvWhy.Add('Full GC のうち原因不明 ' + (N0 $gFullUnknown) + ' 回。原因だけではヒープ変更を推奨しません')
         } elseif ($null -ne $liveR -and $liveR -lt 0.12 -and ($null -eq $gRate -or $gRate -lt 0.01) -and $aXmx -ge 1024 -and [Math]::Max(512.0, (RUp ($aLive * 4) 256)) -lt $aXmx) {
             $aHeapV = '大きめ (減らせる)'; $aHeapLv = 1; $aRecHeap = [Math]::Max(512.0, (RUp ($aLive * 4) 256))
             $hvWhy.Add('ライブデータ量は最大ヒープの ' + (P0 $liveR) + $(if ($null -ne $gRate) { ' にとどまり、GC 時間率も ' + (P1 $gRate) + ' と低水準です' } else { ' にとどまっています' }))
@@ -5894,7 +6033,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $shJs) {
             $qt = @()
             $qt += 'Young GC ' + (N0 $gYn) + ' 回 (' + $(if ($null -ne $yaAll) { $(if ($null -ne $youngInterval) { '平均 ' + (N1 $youngInterval) + ' 秒に 1 回、' } else { '' }) + '平均停止 ' + (N1 $yaAll) + ' ms' } else { '平均停止 －' }) + $(if ($null -ne $gYa) { '・区間の最大 ' + (N1 $gYa.Max) + ' ms' } else { '' }) + ')'
-            $qt += 'Full GC ' + (N0 $fullCount) + ' 回' + $(if ($gFullSys -gt 0) { ' (うち System.gc() ' + (N0 $gFullSys) + ' 回)' } else { '' })
+            $qt += 'Full GC ' + (N0 $fullCount) + ' 回' + $(if ($fullCount -gt 0) { ' (System.gc() ' + (N0 $gFullSys) + '・その他確認済み ' + (N0 $gFullOther) + '・原因不明 ' + (N0 $gFullUnknown) + ' 回)' } else { '' })
             # (jstat の CGC は並行マーキングの中の停止 (G1 の Remark・Cleanup) の回数で、並行マーキングの回数ではない。JFR があれば並行マーキングの回数も書く)
             if ($aGcName -eq 'G1' -or $gCn -gt 0) { $qt += 'Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup) ' + (N0 $gCn) + ' 回' + $(if ($jfrConcN -gt 0) { '・並行マーキング ' + (N0 $jfrConcN) + ' 回 (JFR)' } else { '' }) }
             if ($null -ne $gRate) { $qt += 'GC 時間率 (期間全体) ' + (P1 $gRate) + $(if ($null -ne $gRateS) { '・区間の最大 ' + (P1 $gRateS.Max) } else { '' }) }
@@ -5904,7 +6043,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $aAlloc) {
             $t11 = 'JFR の GC の記録 (GC ' + (N0 $aAlloc.N) + ' 回) から、GC と GC の間に新しく作られたオブジェクトの量 (GC 前のヒープ − 直前の GC 後のヒープ) の合計 ' + (N0 $aAlloc.Mb) + ' MB ÷ ' + (N0 $aAlloc.Sec) + ' 秒。'
             if ($aAlloc.Dropped -gt 0) { $t11 += 'G1 の並行マーキング (G1Old) のように、アプリと並行して動いている間に次の GC が始まった GC ' + (N0 $aAlloc.Dropped) + ' 回は除いています (GC 前のヒープを開始時、GC 後のヒープを終了時に記録するため、間に起きた GC と順序が入れ違います)。' }
-            if ($null -ne $aAlloc.PerReqKb) { $t11 += '1 リクエストあたり約 ' + $(if ($aAlloc.PerReqKb -ge 1024) { (N1 ($aAlloc.PerReqKb / 1024.0)) + ' MB' } else { (N0 $aAlloc.PerReqKb) + ' KB' }) + ' (平均 ' + (N1 $aAlloc.Rps) + ' 件/秒)。' }
+            if ($null -ne $aAlloc.PerReqKb) { $t11 += '1 リクエストあたり約 ' + $(if ($aAlloc.PerReqKb -ge 1024) { (N1 ($aAlloc.PerReqKb / 1024.0)) + ' MB' } else { (N0 $aAlloc.PerReqKb) + ' KB' }) + ' (同じ区間の全リスナー ' + (N0 $aAlloc.Requests) + ' 件)。' }
+            elseif ($aAlloc.Requests -lt 0) { $t11 += '1 リクエストあたりの量は、同じ区間の全リスナーの件数を確認できないため未算出です。' }
+            else { $t11 += '1 リクエストあたりの量は、同じ区間の観測が ' + (N0 $aAlloc.Requests) + ' 件 (100 件未満) のため未算出です。' }
             if ($null -ne $youngInterval) { $t11 += 'Young GC は平均 ' + (N1 $youngInterval) + ' 秒に 1 回です。' }
             $t11 += '割り当てが多いほど Young GC が増え、GC の CPU も増えます。ヒープを広げると GC の回数は減りますが、割り当ての量そのものは減りません。大きな文字列の連結・不要なコピー・大量の一時オブジェクト (ログの文字列の組み立てなど) を減らすと、GC の負担を根本から下げられます (JFR の jdk.ObjectAllocationSample を JDK Mission Control で見ると、割り当ての多い場所が分かります)。'
             ARow $AnaHeap '割り当て速度' ('約 ' + (N0 $aAlloc.Rate) + ' MB/秒' + $(if ($null -ne $aAlloc.PerReqKb) { '・' + $(if ($aAlloc.PerReqKb -ge 1024) { (N1 ($aAlloc.PerReqKb / 1024.0)) + ' MB' } else { (N0 $aAlloc.PerReqKb) + ' KB' }) + ' / リクエスト' } else { '' })) $t11
@@ -7784,7 +7925,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $gcSc = 0; $wy = @()
         if ($gFullOther -gt 0 -or ($null -ne $gRate -and $gRate -ge 0.05)) { $gcSc = 3 } elseif (($null -ne $gRate -and $gRate -ge 0.02) -or ($null -ne $gcR -and $gcR -ge 0.15)) { $gcSc = 2 } elseif ($null -ne $gcR -and $gcR -ge 0.1) { $gcSc = 1 }
         if ($null -ne $gRate) { $wy += 'GC 時間率 ' + (P1 $gRate) }
-        if ($gFullOther -gt 0) { $wy += 'Full GC ' + (N0 $gFullOther) + ' 回' }
+        if ($gFullOther -gt 0) { $wy += 'Full GC ' + (N0 $gFullOther) + ' 回 (System.gc() 以外)' }
+        if ($gFullUnknown -gt 0) { $wy += 'Full GC のうち原因不明 ' + (N0 $gFullUnknown) + ' 回'; $gcSc = [Math]::Max($gcSc, 1) }
         if ($null -ne $gcR) { $wy += 'GC が負荷中の JBoss の CPU の ' + (P0 $gcR) }
         if ($null -ne $aAlloc) { $wy += 'オブジェクトの割り当て 約 ' + (N0 $aAlloc.Rate) + ' MB/秒' }
         BnAdd $gcSc 'GC・ヒープ' ($wy -join '・') 3
@@ -8247,7 +8389,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             OuMax = $(if ($null -ne $aOu) { [double]$aOu.Max } else { $null })
             MuMax = $(if ($null -ne $aMu) { [double]$aMu.Max } else { $null }); MetaMax = $aMetaMax
             Live = $aLive; LiveUp = $aLiveUp; LiveR = $liveR; Grow = $aGrow
-            GcRate = $gRate; FullOther = [double]$gFullOther; FullSys = [double]$gFullSys
+            GcRate = $gRate; FullOther = [double]$gFullOther; FullSys = [double]$gFullSys; FullUnknown = [double]$gFullUnknown
             GcPauseMax = $(if ($null -ne $gLp) { [double]$gLp.Max } else { $null })
             HaP95 = $(if ($null -ne $haS) { [double]$haS.P95 } else { $null })
             Rss = $aRss; Foot = $aFoot; NonPart = $aNonPart; MemLim = $aMemLim; TaskMem = $aTaskMem; FootR = $aFootR
@@ -10097,10 +10239,17 @@ public static class PerfLeakAnalyzer {
     }
 
     public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects) {
-        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, true);
+        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, false);
     }
 
-    static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool allowGraph) {
+    public static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops) {
+        return AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, true);
+    }
+
+    static PerfLeakHprofResult AnalyzeHprof(string path, string[] priorityClasses, int maxGraphObjects, bool uncompressedOops, bool allowGraph) {
+        int refHeapBytes = uncompressedOops ? 8 : 4;
+        const int instHdrBytes = 12; // HotSpot 64-bit, compressed class pointers
+
         if (maxGraphObjects <= 0) maxGraphObjects = 2500000;
         PerfLeakHprofResult res = new PerfLeakHprofResult();
         res.Path = path;
@@ -10127,11 +10276,8 @@ public static class PerfLeakAnalyzer {
             Dictionary<ulong, long> instCountByClassId = new Dictionary<ulong, long>(8192);
             Dictionary<ulong, long> objArrCountByClassId = new Dictionary<ulong, long>(2048);
             Dictionary<ulong, long> objArrBytesByClassId = new Dictionary<ulong, long>(2048);
-            Dictionary<ulong, long> objArrBytesUByClassId = new Dictionary<ulong, long>(2048);
             long[] primArrCount = new long[12];
             long[] primArrBytes = new long[12];
-            long[] primArrBytesU = new long[12];
-            long heapDataBytes = 0;
 
             // Tier 1 node buffers (released immediately if object count exceeds maxGraphObjects)
             bool canGraph = allowGraph;
@@ -10139,7 +10285,6 @@ public static class PerfLeakAnalyzer {
             List<ulong> nodeClassRaw = new List<ulong>(65536); // classObjId, or 0..11 for prim array
             List<byte> nodeKind = new List<byte>(65536); // 1=class, 2=inst, 3=objArr, 4=primArr
             List<int> nodeShallow = new List<int>(65536);
-            List<int> nodeArrElems = new List<int>(65536); // element counts for kinds 3/4; shallow is recomputed once the layout model is decided
 
             // Bounded first-observed samples, including records before graph fallback.
             // Referrer counts in streaming mode describe samples, not a census.
@@ -10268,10 +10413,9 @@ public static class PerfLeakAnalyzer {
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(1);
                                         nodeShallow.Add(0);
-                                        nodeArrElems.Add(0);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
-                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
                                         }
                                     }
                                 } else if (sub == 0x21) { // INSTANCE_DUMP
@@ -10279,7 +10423,6 @@ public static class PerfLeakAnalyzer {
                                     r.Skip(4); // stackSerial
                                     ulong cid = r.ReadId(idSize);
                                     uint nbytes = r.ReadU4();
-                                    heapDataBytes += nbytes;
                                     r.Skip(nbytes);
                                     res.TotalInstances++;
                                     res.TotalObjects++;
@@ -10290,10 +10433,9 @@ public static class PerfLeakAnalyzer {
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(2);
                                         nodeShallow.Add(0); // populated after class layouts computed
-                                        nodeArrElems.Add(0);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
-                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
                                         }
                                     }
                                     if (totalSampled < MaxTotalSamples) {
@@ -10310,26 +10452,21 @@ public static class PerfLeakAnalyzer {
                                     uint nelem = r.ReadU4();
                                     ulong cid = r.ReadId(idSize);
                                     r.Skip((long)nelem * (long)idSize);
-                                    heapDataBytes += (long)nelem * (long)idSize;
-                                    long sh = ((16L + (long)nelem * 4L + 7L) & ~7L);
-                                    long shU = (idSize == 8) ? ((20L + (long)nelem * 8L + 7L) & ~7L) : sh;
+                                    long sh = ((16L + (long)nelem * refHeapBytes + 7L) & ~7L);
                                     res.TotalArrays++;
                                     res.TotalObjects++;
                                     long cnt;
                                     objArrCountByClassId[cid] = objArrCountByClassId.TryGetValue(cid, out cnt) ? cnt + 1 : 1;
                                     long sb2;
                                     objArrBytesByClassId[cid] = objArrBytesByClassId.TryGetValue(cid, out sb2) ? sb2 + sh : sh;
-                                    long sb3;
-                                    objArrBytesUByClassId[cid] = objArrBytesUByClassId.TryGetValue(cid, out sb3) ? sb3 + shU : shU;
                                     if (canGraph) {
                                         nodeObjIds.Add(oid);
                                         nodeClassRaw.Add(cid);
                                         nodeKind.Add(3);
                                         nodeShallow.Add(sh > int.MaxValue ? int.MaxValue : (int)sh);
-                                        nodeArrElems.Add(nelem > int.MaxValue ? int.MaxValue : (int)nelem);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
-                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
                                         }
                                     }
                                 } else if (sub == 0x23) { // PRIM_ARRAY_DUMP
@@ -10339,24 +10476,20 @@ public static class PerfLeakAnalyzer {
                                     byte et = r.ReadU1();
                                     int es = HprofTypeSize(et, idSize);
                                     r.Skip((long)nelem * (long)es);
-                                    heapDataBytes += (long)nelem * (long)es;
                                     long sh = ((16L + (long)nelem * (long)es + 7L) & ~7L);
-                                    long shU = (idSize == 8) ? ((20L + (long)nelem * (long)es + 7L) & ~7L) : sh;
                                     res.TotalArrays++;
                                     res.TotalObjects++;
                                     int eti = (et >= 4 && et <= 11) ? et : 8;
                                     primArrCount[eti]++;
                                     primArrBytes[eti] += sh;
-                                    primArrBytesU[eti] += shU;
                                     if (canGraph) {
                                         nodeObjIds.Add(oid);
                                         nodeClassRaw.Add((ulong)eti);
                                         nodeKind.Add(4);
                                         nodeShallow.Add(sh > int.MaxValue ? int.MaxValue : (int)sh);
-                                        nodeArrElems.Add(nelem > int.MaxValue ? int.MaxValue : (int)nelem);
                                         if (nodeObjIds.Count > maxGraphObjects) {
                                             canGraph = false;
-                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
+                                            nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
                                         }
                                     }
                                     if (totalSampled < MaxTotalSamples && nelem >= 256) {
@@ -10443,17 +10576,8 @@ public static class PerfLeakAnalyzer {
             int[] primClassIdx = new int[12];
             for (int et = 4; et <= 11; et++) primClassIdx[et] = getClassIdx(PrimArrayName((byte)et));
 
-            // Shallow-size layout model. Compressed oops can address at most a 32GB heap
-            // (with the default object alignment of 8), so when the raw heap data alone
-            // exceeds 32GB the JVM cannot be using compressed oops: references are then
-            // a full idSize wide and the object / array headers widen accordingly.
-            bool compressedOops = !(idSize == 8 && heapDataBytes > 34359738368L);
-            int refHeapBytes = (idSize == 8 && !compressedOops) ? 8 : 4;
-            int instHdrBytes = (idSize == 8) ? (compressedOops ? 12 : 16) : 8;
-            int arrHdrBytes = (idSize == 8) ? (compressedOops ? 16 : 20) : 16;
-            if (!compressedOops && res.Warning.Length == 0) {
-                res.Warning = "ヒープデータが 32GB を超えるため、compressed oops 無効 (参照 8 バイト) のレイアウトで shallow サイズを推定しました";
-            }
+            // Fixed estimation model for both snapshots; HPROF IDs are serialized
+            // handles, and neither their width nor the payload size reveals VM layout flags.
 
             // Compute inherited field layouts, weak-ref markers, collection size offsets, and heap shallow sizes
             foreach (KeyValuePair<ulong, ClassDef> kv in classDefs) {
@@ -10550,7 +10674,7 @@ public static class PerfLeakAnalyzer {
                 string nm = arrayClassIdToIdx.TryGetValue(kv.Key, out cidx) ? classNamesByIdx[cidx] : "java.lang.Object[]";
                 PerfLeakClassStat st = getStat(nm);
                 st.Instances += kv.Value;
-                long b = compressedOops ? objArrBytesByClassId[kv.Key] : objArrBytesUByClassId[kv.Key];
+                long b = objArrBytesByClassId[kv.Key];
                 st.ShallowBytes += b;
                 res.TotalShallowBytes += b;
             }
@@ -10558,7 +10682,7 @@ public static class PerfLeakAnalyzer {
                 if (primArrCount[et] <= 0) continue;
                 PerfLeakClassStat st = getStat(PrimArrayName((byte)et));
                 st.Instances += primArrCount[et];
-                long pb = compressedOops ? primArrBytes[et] : primArrBytesU[et];
+                long pb = primArrBytes[et];
                 st.ShallowBytes += pb;
                 res.TotalShallowBytes += pb;
             }
@@ -10632,15 +10756,15 @@ public static class PerfLeakAnalyzer {
                     } else if (nk == 3) {
                         int cidx;
                         nodeClassIdx[ni] = arrayClassIdToIdx.TryGetValue(nodeClassRaw[i], out cidx) ? cidx : getClassIdx("java.lang.Object[]");
-                        nodeSh[ni] = compressedOops ? nodeShallow[i] : (int)Math.Min((long)int.MaxValue, ((arrHdrBytes + (long)nodeArrElems[i] * (long)refHeapBytes + 7L) & ~7L));
+                        nodeSh[ni] = nodeShallow[i];
                     } else {
                         int eti = (int)nodeClassRaw[i];
                         nodeClassIdx[ni] = primClassIdx[(eti >= 4 && eti <= 11) ? eti : 8];
-                        nodeSh[ni] = compressedOops ? nodeShallow[i] : (int)Math.Min((long)int.MaxValue, ((arrHdrBytes + (long)nodeArrElems[i] * (long)HprofTypeSize((byte)eti, idSize) + 7L) & ~7L));
+                        nodeSh[ni] = nodeShallow[i];
                     }
                 }
                 // Release temporary Pass 1 node lists immediately to free RAM
-                nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null; nodeArrElems = null;
+                nodeObjIds = null; nodeClassRaw = null; nodeKind = null; nodeShallow = null;
 
                 // Forward-star outgoing edges
                 int[] head = new int[nNodes + 1];
@@ -10983,6 +11107,9 @@ public static class PerfLeakAnalyzer {
                     domSibling[node] = domFirst[parent];
                     domFirst[parent] = node;
                 }
+                int[] domEnter = colNodes.Count > 0 ? new int[nNodes + 1] : null;
+                int[] domEnd = colNodes.Count > 0 ? new int[nNodes + 1] : null;
+                int order = 0;
                 long walks = 0;
                 int cursor = 0;
                 while (true) {
@@ -10991,11 +11118,13 @@ public static class PerfLeakAnalyzer {
                     if (child > 0) {
                         domFirst[cursor] = domSibling[child];
                         cursor = child;
+                        if (domEnter != null) domEnter[cursor] = ++order;
                         int ci = nodeClassIdx[cursor];
                         if (nodeK[cursor] != 1 && activeClass[ci]++ == 0)
                             classRetained[ci] += retained[cursor];
                     } else {
                         if (cursor == 0) break;
+                        if (domEnd != null) domEnd[cursor] = order;
                         if (nodeK[cursor] != 1) activeClass[nodeClassIdx[cursor]]--;
                         cursor = idom[cursor];
                     }
@@ -11102,7 +11231,10 @@ public static class PerfLeakAnalyzer {
                     int tNode = idToNode.GetOrDefault(sr.TargetId, 0);
                     if (tNode <= 0 || nodeK[tNode] == 1 || !exclusiveStaticTargets.Contains(tNode)) continue;
                     long ret = retained[tNode];
-                    if (ret < 16384) continue; // ignore < 16 KB
+                    // Keep small baseline values: reporting and scoring apply their own thresholds.
+                    // A class/field name alone cannot pair two definitions from different loaders.
+                    int ownerDefinitions;
+                    if (classNameDefCounts.TryGetValue(cd.DecodedName, out ownerDefinitions) && ownerDefinitions > 1) continue;
                     string tCls = classNamesByIdx[nodeClassIdx[tNode]];
                     if (IsInfraTargetClass(tCls)) continue;
                     string fn;
@@ -11126,7 +11258,11 @@ public static class PerfLeakAnalyzer {
                 }
                 res.StaticRetainers.AddRange(staticMap.Values);
                 res.StaticRetainers.Sort(delegate(PerfLeakRetainer a, PerfLeakRetainer b) { return b.RetainedBytes.CompareTo(a.RetainedBytes); });
-                if (res.StaticRetainers.Count > 50) res.StaticRetainers.RemoveRange(50, res.StaticRetainers.Count - 50);
+                const int staticPairLimit = 20000;
+                if (res.StaticRetainers.Count > staticPairLimit) {
+                    res.StaticRetainers.RemoveRange(staticPairLimit, res.StaticRetainers.Count - staticPairLimit);
+                    res.Warning += (res.Warning.Length == 0 ? "" : " ") + "Static 保持元の比較候補が上限に達しました。欠けた側の保持量は不明です。";
+                }
 
                 // 2) Top Dominator Objects (non-classloader, non-trivial retained)
                 List<int> domCands = new List<int>(256);
@@ -11217,7 +11353,12 @@ public static class PerfLeakAnalyzer {
 
                 // 4) Large Collections
                 Dictionary<string, PerfLeakCollection> colAgg = new Dictionary<string, PerfLeakCollection>(StringComparer.Ordinal);
+                Dictionary<string, int> coveredThrough = new Dictionary<string, int>(StringComparer.Ordinal);
+                // Preorder makes each dominator subtree a single contiguous interval.
+                // Sum disjoint outermost subtrees within each owner/type group.
+                if (domEnter != null) colNodes.Sort(delegate(int a, int b) { return domEnter[a].CompareTo(domEnter[b]); });
                 for (int i = 0; i < colNodes.Count; i++) {
+                    if ((i & 65535) == 0) checkGraphTime();
                     int nd = colNodes[i];
                     if (bfsParent[nd] == -1) continue;
                     string cn = classNamesByIdx[nodeClassIdx[nd]];
@@ -11232,12 +11373,16 @@ public static class PerfLeakAnalyzer {
                         col.OwnerOrigin = own[1];
                         col.OwnerProgram = own[2];
                         col.ElementCount = nodeColSize[nd];
-                        col.RetainedBytes = retained[nd];
+                        col.RetainedBytes = 0;
                         col.PathToRoot = formatPath(nd);
                         colAgg[ck] = col;
                     } else {
                         if (nodeColSize[nd] > col.ElementCount) col.ElementCount = nodeColSize[nd];
+                    }
+                    int end;
+                    if (!coveredThrough.TryGetValue(ck, out end) || domEnter[nd] > end) {
                         col.RetainedBytes += retained[nd];
+                        coveredThrough[ck] = domEnd[nd];
                     }
                 }
                 res.LargeCollections.AddRange(colAgg.Values);
@@ -11462,7 +11607,7 @@ public static class PerfLeakAnalyzer {
                 return res;
             }
             // Discard the incomplete graph; only the fallback can be published.
-            PerfLeakHprofResult fallback = AnalyzeHprof(path, priorityClasses, maxGraphObjects, false);
+            PerfLeakHprofResult fallback = AnalyzeHprof(path, priorityClasses, maxGraphObjects, uncompressedOops, false);
             fallback.Warning = ex.Message + "。詳細グラフを破棄しました。 " + fallback.Warning;
             return fallback;
         } catch (Exception ex) {
@@ -11875,13 +12020,13 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     $db = $null; $da = $null
     if ($null -ne $found.HprofPair.Before) {
         Write-Info ('メモリリーク調査: ヒープダンプ (テスト前) を解析中: ' + $found.HprofPair.Before.Name + ' (' + (Format-LeakBytes $found.HprofPair.Before.SizeBytes) + ')')
-        $db = [PerfLeakAnalyzer]::AnalyzeHprof($found.HprofPair.Before.Path, $prioArr, 2500000)
+        $db = [PerfLeakAnalyzer]::AnalyzeHprof($found.HprofPair.Before.Path, $prioArr, 2500000, ($HprofObjectLayout -eq 'UncompressedOops'))
         if ($db.Warning -ne '') { $warns.Add($found.HprofPair.Before.Name + ': ' + $db.Warning) }
         if (-not $db.Valid) { $found.HprofPair.Before.SelectedRole = '読込不可'; $found.HprofPair.Before.RoleNote = $db.Warning }
     }
     if ($null -ne $found.HprofPair.After) {
         Write-Info ('メモリリーク調査: ヒープダンプ (テスト後) を解析中: ' + $found.HprofPair.After.Name + ' (' + (Format-LeakBytes $found.HprofPair.After.SizeBytes) + ')')
-        $da = [PerfLeakAnalyzer]::AnalyzeHprof($found.HprofPair.After.Path, $prioArr, 2500000)
+        $da = [PerfLeakAnalyzer]::AnalyzeHprof($found.HprofPair.After.Path, $prioArr, 2500000, ($HprofObjectLayout -eq 'UncompressedOops'))
         if ($da.Warning -ne '') { $warns.Add($found.HprofPair.After.Name + ': ' + $da.Warning) }
         if (-not $da.Valid) { $found.HprofPair.After.SelectedRole = '読込不可'; $found.HprofPair.After.RoleNote = $da.Warning }
     }
@@ -11979,7 +12124,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     # ---- 3. Static Retainers & Dominators Diff (HPROF) ----
     $staticDiff = New-Object System.Collections.Generic.List[object]
     if ($hasHprofAny) {
-        $sbMap = @{}; $saMap = @{}
+        $sbMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $saMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         if ($hasHprofBefore) { foreach ($sr in $db.StaticRetainers) { $sbMap[$sr.Key] = $sr } }
         if ($hasHprofAfter) { foreach ($sr in $da.StaticRetainers) { $saMap[$sr.Key] = $sr } }
         $sKeys = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
@@ -12140,7 +12286,14 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
 
     # (a) Suspects from Static Field Retainers (HPROF)
     foreach ($sr in $staticDiff) {
-        if (-not $useHprofScore -or ($hasHprofPair -and $null -eq $sr.RetDelta)) { continue }
+        if (-not $useHprofScore) { continue }
+        if ($hasHprofPair -and $null -eq $sr.RetDelta) {
+            if ($graphPair -and $sr.Origin -ne 'JDK / 配列' -and $sr.RetAfter -ge (2 * $mb)) {
+                $det = '【保持元】' + $sr.PathToRoot + '。After の保持サイズは約 ' + (N2 ($sr.RetAfter / $mb)) + ' MiB (推定)。Before の保持量を確認できないため増分は未計測です。'
+                Add-LeakSuspect ('static|' + $sr.Key) 2 'Static 保持元（増分未計測）' $sr.DisplayName $sr.ProgramName $null $null $null $det
+            }
+            continue
+        }
         $retMB = $(if ($hasHprofPair) { [double]$sr.RetDelta / $mb } elseif ($hasHprofAfter) { [double]$sr.RetAfter / $mb } else { [double]$sr.RetBefore / $mb })
         if ($hasHprofPair -and $retMB -lt 0.25) { continue }
         if (-not $hasHprofPair -and $retMB -lt 2.0) { continue }
@@ -12214,7 +12367,12 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         $dupActive = $(if ($dr.HasAfter) { [int]$dr.After } else { [int]$dr.Before })
         if ($dr.Origin -eq 'アプリ / 業務候補' -and $dupActive -gt 1) {
             $lv = $(if ($dr.Delta -gt 0) { 3 } else { 2 })
-            Add-LeakSuspect ('dup|' + $dr.Name) $lv 'ClassLoader 重複' $dr.Name ([PerfLeakAnalyzer]::ExtractProgramName($dr.Name)) $null $null ([long]$dupActive) ('【確認】' + $dr.Note)
+            $dupDetail = if ($dr.HasBefore -and $dr.HasAfter) {
+                '同名定義 ' + (N0 $dr.Before) + ' → ' + (N0 $dr.After) + ' 件（差分 ' + (N0 $dr.Delta) + ' 件）。'
+            } else {
+                '同名定義 ' + (N0 $dupActive) + ' 件（単一時点）。'
+            }
+            Add-LeakSuspect ('dup|' + $dr.Name) $lv 'ClassLoader 重複' $dr.Name ([PerfLeakAnalyzer]::ExtractProgramName($dr.Name)) $null $null $null ('【確認】' + $dupDetail + $dr.Note)
         }
     }
 
@@ -12303,7 +12461,10 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         }
     }
     Sec-Add $s1 @('総合判定', (V2 $overallLabel $overallFmt), $judgeDetail)
-    if ($hasHprofAny) { Sec-Add $s1 @('HPROF のサイズ精度', '推定', 'HPROF の shallow/retained バイト数は JVM のオブジェクト配置を仮定した推定です。GC.class_histogram の実測とは別系列です。空欄は未計測または比較不能です。') }
+    if ($hasHprofAny) {
+        $layoutReferenceBytes = if ($HprofObjectLayout -eq 'UncompressedOops') { 8 } else { 4 }
+        Sec-Add $s1 @('HPROF のサイズ精度', '推定', ('HPROF の shallow/retained は全ファイルに同じ HotSpot 64 ビットモデル（' + $HprofObjectLayout + '、参照 ' + $layoutReferenceBytes + ' バイト、通常ヘッダー 12 バイト、配列ヘッダー 16 バイト、8 バイト境界）の推定です。実 JVM の設定は HPROF から確定できず、異なる配置では実測とずれます。GC.class_histogram の実測とは別系列です。空欄は未計測または比較不能です。'))
+    }
     $modeParts = @()
     if ($hasHistoAny) { $modeParts += ('クラス別ヒストグラム（' + $found.HistoPair.Mode + '）') }
     if ($hasHprofAny) { $modeParts += ('ヒープダンプ（' + $found.HprofPair.Mode + ' / ' + $primaryHprof.Mode + '）') }
@@ -13277,7 +13438,7 @@ function Eval-SvcHeap($sg, [hashtable]$defById, [double]$fmin) {
     foreach ($cg in $sg.CompGroups) {
         $nT = $cg.Tasks.Count; $cLbl = $cg.CompShort
         $xmxL = NewList; $huL = NewList; $liveL = NewList; $liveUpL = NewList; $gcrL = NewList; $footL = NewList; $memLimL = NewList; $xmxRecL = NewList; $memRecL = NewList
-        $fullOtherSum = 0.0; $fullSysSum = 0.0; $fullOtherTasks = @(); $fullSysTasks = @()
+        $fullOtherSum = 0.0; $fullSysSum = 0.0; $fullUnknownSum = 0.0; $fullOtherTasks = @(); $fullSysTasks = @(); $fullUnknownTasks = @()
         $oomTasks = @(); $memTightTasks = @(); $shortTasks = @(); $tightTasks = @(); $reduceTasks = @()
         $leakTasks = @(); $leakMax = 0.0; $pause1sTasks = @(); $pause200Tasks = @(); $pauseMax = 0.0
         $oldHiTasks = @(); $gcr5Tasks = @(); $gcr2Tasks = @(); $metaTasks = @(); $xmsLowTasks = @(); $ergTasks = @(); $noDataTasks = @()
@@ -13306,10 +13467,11 @@ function Eval-SvcHeap($sg, [hashtable]$defById, [double]$fmin) {
             }
             if ($null -ne $h.XmxRec) { $xmxRecL.Add([double]$h.XmxRec) }
             $fOth = [double]$h.FullOther; $fSys = [double]$h.FullSys
-            if ($t.V.ContainsKey('fgc')) {
-                $fJs = [double]$t.V['fgc']
-                if ($fJs -gt ($fOth + $fSys)) { $fOth += ($fJs - ($fOth + $fSys)) }
-            }
+            $fUnknown = [double]$h.FullUnknown
+            # Older digest versions labelled the residual as non-explicit without cause evidence.
+            if ($null -eq $h.PSObject.Properties['FullUnknown']) { $fUnknown += $fOth; $fOth = 0.0 }
+            if ($t.V.ContainsKey('fgc')) { $fUnknown = [Math]::Max($fUnknown, [double]$t.V['fgc'] - $fOth - $fSys) }
+            if ($fUnknown -gt 0) { $fullUnknownSum += $fUnknown; $fullUnknownTasks += $t.Short }
             if ($fOth -gt 0) { $fullOtherSum += $fOth; $fullOtherTasks += $t.Short }
             if ($fSys -gt 0) { $fullSysSum += $fSys; $fullSysTasks += $t.Short }
             if ($h.HeapV -eq '不足') { $shortTasks += $t.Short }
@@ -13332,7 +13494,7 @@ function Eval-SvcHeap($sg, [hashtable]$defById, [double]$fmin) {
             if ($liveL.Count -gt 0) { $parts += 'ライブデータ ' + (Cmp-RangeTxt $liveL 'n0' 'MB') }
             elseif ($liveUpL.Count -gt 0) { $parts += 'Old最大 ' + (Cmp-RangeTxt $liveUpL 'n0' 'MB') + ' (上限)' }
             if ($gcrL.Count -gt 0) { $parts += 'GC時間率 ' + (Cmp-RangeTxt $gcrL 'p1') }
-            $parts += 'Full GC ' + (N0 ($fullOtherSum + $fullSysSum)) + ' 回'
+            $parts += 'Full GC ' + (N0 ($fullOtherSum + $fullSysSum + $fullUnknownSum)) + ' 回' + $(if ($fullUnknownSum -gt 0) { ' (うち原因不明 ' + (N0 $fullUnknownSum) + ' 回)' } else { '' })
         }
         if ($footL.Count -gt 0) {
             $fSt = Cmp-Stat $footL
@@ -13349,6 +13511,7 @@ function Eval-SvcHeap($sg, [hashtable]$defById, [double]$fmin) {
         if ($oomTasks.Count -gt 0) { $lv = [Math]::Max($lv, 3); Cmp-AddTag $tags 3 'OOM危険'; $probH.Add($cLbl + ' ' + $oomTasks.Count + '/' + $nT + ' タスクで JVM 全体メモリがコンテナ上限以上 (最大 ' + (P0 $peakFoot.FootR) + ')。OOM 強制終了 (終了コード 137) の危険') }
         if ($fullOtherTasks.Count -gt 0) { $lv = [Math]::Max($lv, 3); Cmp-AddTag $tags 3 'Full GC'; $probH.Add($cLbl + ' ' + $fullOtherTasks.Count + '/' + $nT + ' タスクで Full GC が計 ' + (N0 $fullOtherSum) + ' 回発生 (' + (Cmp-TaskJoin $fullOtherTasks) + ')') }
         if ($fullSysTasks.Count -gt 0) { $lv = [Math]::Max($lv, 3); Cmp-AddTag $tags 3 'Full GC'; $anySysGc = $true; $probH.Add($cLbl + ' ' + $fullSysTasks.Count + '/' + $nT + ' タスクで System.gc() による Full GC が計 ' + (N0 $fullSysSum) + ' 回発生') }
+        if ($fullUnknownTasks.Count -gt 0) { $lv = [Math]::Max($lv, 1); Cmp-AddTag $tags 1 'Full GC原因不明'; $probL.Add($cLbl + ' ' + $fullUnknownTasks.Count + '/' + $nT + ' タスクで Full GC の原因不明が計 ' + (N0 $fullUnknownSum) + ' 回。JFR または GC ログを確認') }
         if ($pause1sTasks.Count -gt 0) { $lv = [Math]::Max($lv, 3); Cmp-AddTag $tags 3 'GC長停止'; $probH.Add($cLbl + ' ' + $pause1sTasks.Count + '/' + $nT + ' タスクで 1 秒以上の GC 停止が発生 (最長 ' + (N0 $pauseMax) + ' ms)') }
         if ($memTightTasks.Count -gt 0) { $lv = [Math]::Max($lv, 2); Cmp-AddTag $tags 2 'メモリ余裕少'; $tightR = $(if ($null -ne $peakTightFoot) { $peakTightFoot.FootR } else { $peakFoot.FootR }); $probM.Add($cLbl + ' ' + $memTightTasks.Count + '/' + $nT + ' タスクで JVM 全体メモリがコンテナ上限の 90% 以上 (最大 ' + (P0 $tightR) + ')') }
         if ($shortTasks.Count -gt 0) { $lv = [Math]::Max($lv, 2); Cmp-AddTag $tags 2 'ヒープ不足'; $probM.Add($cLbl + ' ' + $shortTasks.Count + '/' + $nT + ' タスクでヒープ不足 (GC時間率 ' + (Cmp-RangeTxt $gcrL 'p1') + $(if ($liveL.Count -gt 0) { '、ライブデータ ' + (Cmp-RangeTxt $liveL 'n0' 'MB') } else { '' }) + ')') }
