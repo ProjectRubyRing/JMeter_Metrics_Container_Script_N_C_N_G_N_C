@@ -26,13 +26,17 @@ jobs:
       - name: Test report evidence through XLSX
         run: |
           $engine = (Get-Command '${{ matrix.shell }}').Source
-          python test/report/test_report_overview.py $engine -k 312
+          python test/report/test_report_overview.py $engine -k 312 -k full_gc -k alloc_totals
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python test/report/test_csv_headers.py $engine
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test raw and gzip integrity and graph fallback
         run: |
           $env:HPROF_TEST_POWERSHELL = (Get-Command '${{ matrix.shell }}').Source
+          python test/report/test_report_calculation_regressions.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test/report/test_leak_scoring_regressions.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python test/report/test_leak_hprof_integrity.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   collector:
