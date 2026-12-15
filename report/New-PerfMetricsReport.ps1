@@ -139,11 +139,16 @@
     ヒープダンプ (jcmd GC.heap_dump の .hprof / .hprof.gz) を自動検出・分析し、メモリリークの疑いがある
     プログラム・クラスファイルを特定するための「メモリリーク分析」シートとサマリー要約を出力します。
     ファイル名内の before / after の位置が異なっていても自動認識し、表記が無い場合は日時順で前後を判定します。
+    前後比較には、両ファイルの取得元メタデータ (ファイル名 + .meta.tsv) があり、同じ JVM・同じ試験・同じ採取条件で
+    あることが確認できる必要があります (perf-metrics.sh の leak 収集で取得したファイルに付きます)。
+    メタデータがない手動取得のファイル同士は既定では比較不能 (根拠不一致・不足) になり、
+    手動確認済みの場合のみ -TrustLeakSnapshots で比較を許可できます。
     対象ファイルが存在するコンテナのブックにのみシートを出力します。省略時は実行しません
     (対話モードでは、レポートの出力条件画面の「11. メモリリーク調査の実行」で選択します。既定は「実行しない」)。
 
 .PARAMETER TrustLeakSnapshots
     取得元メタデータがない既存ファイルに限り、同じ JVM・同じ試験・同じ採取条件を手動確認した場合に、同種の前後比較を許可します。異種の統合や既知の不一致は許可しません。
+    (対話モードでは、レポートの出力条件画面の「11. メモリリーク調査の実行」の「取得元メタデータがないファイル同士の前後比較を許可」チェックでも指定できます。)
 
 .PARAMETER ChartTimeUnit
     グラフの横軸 (時間軸) の目盛り間隔を指定します (データは元の計測間隔のまま描画します)。
@@ -291,7 +296,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.1'
+$Version = '3.12.2'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -11611,6 +11616,11 @@ function Select-LeakBeforeAfterPair($items, [string]$kindLabel) {
                 $warns.Add($kindLabel + ' の before の時刻が after と同じかより新しいため、前後比較を行いません。')
             } else {
                 $warns.Add($kindLabel + ' の取得元・JVM起動・試験ID・採取条件、または取得順を確認できないため前後比較を行いません。')
+                if ($null -eq $before.Meta -and $null -eq $after.Meta) {
+                    $warns.Add($kindLabel + ' は取得元メタデータ (.meta.tsv) が両ファイルとも無いため比較できません。手動で取得したファイル同士は、同じ JVM・同じ試験・同じ採取条件であることを手動確認済みの場合のみ、-TrustLeakSnapshots (対話モードでは出力条件画面 11. の「取得元メタデータがないファイル同士の前後比較を許可」) で比較を許可できます。')
+                } elseif (-not (Test-LeakSnapshotIdentity $before $after)) {
+                    $warns.Add($kindLabel + ' の取得元メタデータが一致しないか不正のため比較できません (メタデータの不一致・片側のみのメタデータは -TrustLeakSnapshots でも許可されません)。同じ JVM・同じ試験で取得したファイル同士で揃えてください。')
+                }
             }
             $before.RoleNote = '比較不能（根拠不一致・不足）'
             $before = $null
@@ -14711,7 +14721,7 @@ $GuideText = @'
 サマリー|共通||作成に使ったすべてのファイル|常に (先頭のシート)|まず先頭の「概要（要旨）・雑感」の要旨と雑感で主な結果をつかみ、そのあと総合評価・試験の概要・ボトルネックの推定・次の一手を読みます。所見の ■ 要対応・▲ 注意 で詳しく確認します。詳細分析の「判断の確度」が 中・低 のときは、「追加を推奨するメトリクス」の取得コマンドでデータを集めると確度が上がります。
 グラフ|共通|||時系列のデータがあるとき|モノトーンのため線の種類で系列を区別します (実線 → 破線 → 点線 → 長破線 → 一点鎖線)。各グラフの下の「概況」は、グラフのデータから自動で書いた文です。
 メモリリーク調査|共通||perf_meta.csv (コマンドに入れるこのタスクの値)|-MemoryLeakGuide (出力条件画面の「10. メモリリーク調査の追記」で「追記する」) のとき|サマリーの「メモリリークの兆候」で増えている観点を確かめ、「原因のプログラムを特定するために必要なメトリクス」の優先度の高いデータを、このシートの方法 1 (いまの perf-metrics.sh に組み込む) か方法 2 (perf-metrics.sh と切り離した別のシェル perf-leak.sh) で集めます。コマンドとコードは B 列の範囲を選んでコピーします (1 行 = 1 セル)。
-メモリリーク分析|共通|||perf/ 配下の GC.class_histogram (.txt)・GC.heap_dump (.hprof / .hprof.gz)|-MemoryLeakAnalysis (出力条件画面の「11. メモリリーク調査の実行」で「実行する」) かつ対象ファイルがあるとき|テスト前後のクラス別ヒストグラム・ヒープダンプからアプリ固有クラス・Static フィールド保持元・肥大化コレクション・GC ルート参照経路を自動特定します。対象ファイルの無いコンテナにはシートを出力しません。
+メモリリーク分析|共通|||perf/ 配下の GC.class_histogram (.txt)・GC.heap_dump (.hprof / .hprof.gz)|-MemoryLeakAnalysis (出力条件画面の「11. メモリリーク調査の実行」で「実行する」) かつ対象ファイルがあるとき|テスト前後のクラス別ヒストグラム・ヒープダンプからアプリ固有クラス・Static フィールド保持元・肥大化コレクション・GC ルート参照経路を自動特定します。対象ファイルの無いコンテナにはシートを出力しません。前後比較には取得元メタデータ (.meta.tsv) の一致が必要です (無いファイル同士は -TrustLeakSnapshots で手動確認を前提に許可できます)。
 ①DB接続プール|①||cli_datasource.csv|cli_datasource.csv があるとき|「待ち発生（件）」は前回の有効な計測から今回までの発生件数です。「接続数（計測時点）」は、その瞬間の状態を示します。XA を分ける場合の「サブプール考慮」は設定上の合計上限で計算します。最大プールの未設定時は既定値 20 を使います。
 ①HTTP|①||cli_undertow.csv|cli_undertow.csv があるとき|平均・最大処理時間は record-request-start-time=true のときだけ値が入ります (既定は空欄。応答時間は JMeter の結果で確認します)。
 ①セッション|①||cli_session.csv|cli_session.csv があるとき|セッションはヒープを使います。作成数が多いときは、ヒープの使用量と合わせて確認します。
@@ -17434,7 +17444,8 @@ function Test-InteractiveOptions(
     [string]$noTxSeparatePool = 'auto',
     $premiseText = $null,
     [bool]$memoryLeakGuide = $false,
-    [bool]$memoryLeakAnalysis = $false
+    [bool]$memoryLeakAnalysis = $false,
+    [bool]$trustLeakSnapshots = $false
 ) {
     $fail = {
         param([string]$msg, [string]$field)
@@ -17528,6 +17539,7 @@ function Test-InteractiveOptions(
             Premise = $pv.Premise
             MemoryLeakGuide = $memoryLeakGuide
             MemoryLeakAnalysis = $memoryLeakAnalysis
+            TrustLeakSnapshots = $trustLeakSnapshots
         }
     }
 }
@@ -18382,6 +18394,15 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
     if ($initLeakAna) { $rbLeakAnaYes.Checked = $true } else { $rbLeakAnaNo.Checked = $true }
     [void]$fl11.Controls.AddRange(@($rbLeakAnaNo, $rbLeakAnaYes))
     [void]$g11.Inner.Controls.Add($fl11)
+    $fl11b = New-FlowRow
+    $cbLeakTrust = New-Object System.Windows.Forms.CheckBox
+    $cbLeakTrust.Text = '取得元メタデータ (.meta.tsv) がないファイル同士の前後比較を許可する（同じ JVM・同じ試験・同じ採取条件を手動で確認済みの場合のみ。-TrustLeakSnapshots）'
+    $cbLeakTrust.AutoSize = $true
+    $cbLeakTrust.Margin = New-Object System.Windows.Forms.Padding(4, 3, 8, 3)
+    $initLeakTrust = $(if ($state.ContainsKey('TrustLeakSnapshots')) { [bool]$state.TrustLeakSnapshots } else { $false })
+    $cbLeakTrust.Checked = $initLeakTrust
+    [void]$fl11b.Controls.Add($cbLeakTrust)
+    [void]$g11.Inner.Controls.Add($fl11b)
     [void]$stack.Controls.Add($g11.Box)
 
     [void]$pnlScroll.Controls.Add($stack)
@@ -18417,6 +18438,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
             PremiseText = (& $c.CapturePremise $c)
             MemoryLeakGuide = $c.RbLeakYes.Checked
             MemoryLeakAnalysis = $c.RbLeakAnaYes.Checked
+            TrustLeakSnapshots = $c.CbLeakTrust.Checked
         }
     }
     # 構成の前提の入力欄 → Test-PremiseInput に渡す文字 (ConvertTo-PremiseText と同じ形)
@@ -18457,7 +18479,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
         $st = & $c.CaptureState $c
         return Test-InteractiveOptions $c.Agg.AvailableServices $st.SelectedServices $st.LatestPerService `
             $st.IncreaseMaxRows $st.MaxRowsText $c.DefaultMaxRows $st.CreateItemGuide $st.IncludeRecommendedMetrics `
-            $st.SpecifyTimeRange $st.From $st.To $c.Agg.MinDt $c.Agg.MaxDt $st.ChartTimeUnit $st.NoTxSeparatePool $st.PremiseText $st.MemoryLeakGuide $st.MemoryLeakAnalysis
+            $st.SpecifyTimeRange $st.From $st.To $c.Agg.MinDt $c.Agg.MaxDt $st.ChartTimeUnit $st.NoTxSeparatePool $st.PremiseText $st.MemoryLeakGuide $st.MemoryLeakAnalysis $st.TrustLeakSnapshots
     }
 
     $ctx = @{
@@ -18475,7 +18497,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
         PreProxy = $cbProxy; PreShared = $cbShared; PreGlobal = $cbGlobal
         PreToggle = $preToggle; CapturePremise = $capturePremise; ApplyPremise = $applyPremise
         RbLeakYes = $rbLeakYes; RbLeakNo = $rbLeakNo
-        RbLeakAnaYes = $rbLeakAnaYes; RbLeakAnaNo = $rbLeakAnaNo
+        RbLeakAnaYes = $rbLeakAnaYes; RbLeakAnaNo = $rbLeakAnaNo; CbLeakTrust = $cbLeakTrust
         BtnBack = $btnBack; BtnRun = $btnRun; BtnCancel = $btnCancel
         CaptureState = $captureState; ValidateAndCollect = $validateAndCollect
         ResultOptions = $null; CapturedState = $null
@@ -18654,7 +18676,8 @@ function New-InteractiveInitialState(
     [string]$noTxSeparatePool = 'auto',
     [bool]$noPremise = $false,
     [bool]$memoryLeakGuide = $false,
-    [bool]$memoryLeakAnalysis = $false
+    [bool]$memoryLeakAnalysis = $false,
+    [bool]$trustLeakSnapshots = $false
 ) {
     $hasBound = ($null -ne $boundParams)
     $initLatest = $(if ($hasBound -and $boundParams.ContainsKey('LatestPerService')) { $latestPerService } else { $DefaultInteractiveLatestPerService })
@@ -18683,6 +18706,8 @@ function New-InteractiveInitialState(
         MemoryLeakGuide = $memoryLeakGuide
         # メモリリーク調査の実行 (出力条件画面の 11.)。既定は「実行しない」(-MemoryLeakAnalysis のときは「実行する」)
         MemoryLeakAnalysis = $memoryLeakAnalysis
+        # 取得元メタデータがないファイル同士の比較許可 (出力条件画面の 11.)。既定は「許可しない」(-TrustLeakSnapshots のときは「許可する」)
+        TrustLeakSnapshots = $trustLeakSnapshots
     }
 }
 
@@ -19424,7 +19449,7 @@ if (-not [string]::IsNullOrWhiteSpace($SummaryFrom)) {
 $InputPaths = @()
 $InputLabels = @()
 if ($InteractiveMode) {
-    $initState = New-InteractiveInitialState $BootBoundParams $SvcSel $LatestPerService $MaxRows ([bool]$NoItemGuide) ([bool]$NoRecommendedMetrics) $From $To $ChartTimeUnit $NoTxSeparatePool ([bool]$NoPremise) ([bool]$MemoryLeakGuide) ([bool]$MemoryLeakAnalysis)
+    $initState = New-InteractiveInitialState $BootBoundParams $SvcSel $LatestPerService $MaxRows ([bool]$NoItemGuide) ([bool]$NoRecommendedMetrics) $From $To $ChartTimeUnit $NoTxSeparatePool ([bool]$NoPremise) ([bool]$MemoryLeakGuide) ([bool]$MemoryLeakAnalysis) ([bool]$TrustLeakSnapshots)
     $effOutPreview = $OutputPath
     if (-not [IO.Path]::IsPathRooted($effOutPreview)) { $effOutPreview = Join-Path (Get-Location).ProviderPath $effOutPreview }
     $wiz = Show-InteractiveWizard $DefaultInputDir $effOutPreview $initState ([bool]$UseRecordedTime)
@@ -19451,6 +19476,7 @@ if ($InteractiveMode) {
     if ($null -ne $wiz.Options.PSObject.Properties['Premise'] -and $null -ne $wiz.Options.Premise) { $script:Premise = $wiz.Options.Premise; $script:CmpPremise = $script:Premise }
     if ($null -ne $wiz.Options.PSObject.Properties['MemoryLeakGuide']) { $MemoryLeakGuide = [switch]([bool]$wiz.Options.MemoryLeakGuide) }
     if ($null -ne $wiz.Options.PSObject.Properties['MemoryLeakAnalysis']) { $MemoryLeakAnalysis = [switch]([bool]$wiz.Options.MemoryLeakAnalysis) }
+    if ($null -ne $wiz.Options.PSObject.Properties['TrustLeakSnapshots']) { $TrustLeakSnapshots = [switch]([bool]$wiz.Options.TrustLeakSnapshots) }
 
     Write-Info ('選択した zip: ' + ((@($wiz.SelectedZips | ForEach-Object { $_.RelPath })) -join ', '))
     Write-Info ('出力先: ' + $effOutPreview)
