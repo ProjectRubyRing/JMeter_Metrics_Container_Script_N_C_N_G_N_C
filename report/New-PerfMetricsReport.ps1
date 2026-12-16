@@ -303,7 +303,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.7'
+$Version = '3.12.8'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -12586,9 +12586,11 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         foreach ($ck in $cKeys) {
             $b = $cbMap[$ck]; $a = $caMap[$ck]
             $ref = $(if ($null -ne $a) { $a } else { $b })
-            $eb = $(if ($null -ne $b) { [int]$b.ElementCount } else { $null })
-            $ea = $(if ($null -ne $a) { [int]$a.ElementCount } else { $null })
-            $ed = $(if ($graphPair -and $null -ne $eb -and $null -ne $ea) { [int]$ea - [int]$eb } else { $null })
+            # 要素数は解析方式 (詳細グラフ / ストリーミング) によらず数えられるため、ペアがあれば常に差分を取る。
+            # 片側のダンプに無いコレクションは 0 件として扱う (3.12.8: PR #6 本来の仕様。保持サイズの差分は詳細グラフ同士のときだけ)
+            $eb = $(if ($hasHprofBefore) { if ($null -ne $b) { [int]$b.ElementCount } else { 0 } } else { $null })
+            $ea = $(if ($hasHprofAfter) { if ($null -ne $a) { [int]$a.ElementCount } else { 0 } } else { $null })
+            $ed = $(if ($hasHprofPair) { [int]$ea - [int]$eb } else { $null })
             $rb = $(if ($beforeGraph -and $null -ne $b) { [long]$b.RetainedBytes } else { $null })
             $ra = $(if ($afterGraph -and $null -ne $a) { [long]$a.RetainedBytes } else { $null })
             $rd = $(if ($graphPair -and $null -ne $rb -and $null -ne $ra) { [long]$ra - [long]$rb } else { $null })
@@ -12767,7 +12769,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         if (-not $useHprofScore -or ($hasHprofPair -and $null -eq $co.ElemDelta -and $null -eq $co.RetDelta)) { continue }
         $singleElem = $(if ($hasHprofAfter) { [int]$co.ElemAfter } else { [int]$co.ElemBefore })
         $ed = $(if ($hasHprofPair) { [int]$co.ElemDelta } else { $singleElem })
-        $rdMB = $(if ($hasHprofPair -and $null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } elseif ($hasHprofBefore -and $null -ne $co.RetBefore) { [double]$co.RetBefore / $mb } else { 0.0 })
+        # ペアのとき保持サイズの根拠は RetDelta のみ (片方がストリーミング解析なら保持サイズは不明で、片側の絶対値で代用しない) (3.12.8)
+        $rdMB = $(if ($hasHprofPair) { if ($null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } else { 0.0 } } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } elseif ($hasHprofBefore -and $null -ne $co.RetBefore) { [double]$co.RetBefore / $mb } else { 0.0 })
         # static フィールドが持つコレクションは、詳細グラフ解析なら Static 保持元 (a) で扱い済み。ストリーミング解析では (a) が無いのでここで判定する
         if ($co.OwnerLabel.StartsWith('[Static] ', [StringComparison]::Ordinal) -and -not $streamUsed) { continue }
         $colRetKnown = $(if ($hasHprofPair) { $graphPair } elseif ($hasHprofAfter) { $afterGraph } else { $beforeGraph })
