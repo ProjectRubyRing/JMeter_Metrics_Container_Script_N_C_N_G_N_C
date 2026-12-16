@@ -3278,7 +3278,8 @@ function X-Scale([string]$unitOverride = '', [int]$maxIntervals = 0) {
         $script:XSpaced = $true
     }
     $script:XSCL = '<c:max val="' + $hi.ToString('R', $Inv) + '"/><c:min val="' + $lo.ToString('R', $Inv) + '"/>'
-    $script:XMAJ = $u.ToString('R', $Inv)
+    # Whole-day auto candidates can be Int32; .NET Framework only accepts R on floating-point values.
+    $script:XMAJ = ([double]$u).ToString('R', $Inv)
     $script:XTicks = [int][Math]::Max(1, [Math]::Round(($hi - $lo) / $u))
     $first = [DateTime]::FromOADate($x1); $last = [DateTime]::FromOADate($x2)
     $axisFirst = [DateTime]::FromOADate([Math]::Max(0.0, $lo))
