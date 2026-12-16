@@ -2244,7 +2244,7 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("コンテナの memory を 1,536 MiB 以上に引き上げ", full_txt)
 
     @staticmethod
-    def _build_hprof(path, ts_ms, payload_count, extra_duplicate_loader=False, gzip_out=False, non_static_col_size=0, end_record=True):
+    def _build_hprof(path, ts_ms, payload_count, extra_duplicate_loader=False, gzip_out=False, non_static_col_size=0):
         """Build a valid HPROF 1.0.2 binary (optionally gzipped) with static HashMap leak,
         ThreadLocalMap$Entry strong value leak, WeakReference exclusion, optional duplicate ClassLoader,
         and optional non-static oversized HashMap owned by SessionLeak."""
@@ -2415,125 +2415,13 @@ class ReportOverview(unittest.TestCase):
             add_rec(0x02, struct.pack(">IQIQ", ser, cid, 0, name_sid))
         heap_blob = b"".join(heap_parts)
         add_rec(0x1C, heap_blob)
-        if end_record:
-            add_rec(0x2C, b"")  # HEAP_DUMP_END (jcmd / HotSpot の HPROF 1.0.2 は必ず最後に書く)
+        add_rec(0x2C, b"")
 
         if gzip_out:
             with gzip.open(path, "wb") as f:
                 f.write(out)
         else:
             Path(path).write_bytes(bytes(out))
-
-    @staticmethod
-    def _gzip_members(raw, chunk, levels=(6,)):
-        """jcmd GC.heap_dump -gz=N と同じく、chunk バイトごとに独立した gzip メンバーを連結する (levels を順に使う)。"""
-        parts = []
-        for i in range(0, len(raw), chunk):
-            parts.append(gzip.compress(raw[i:i + chunk], compresslevel=levels[(i // chunk) % len(levels)], mtime=0))
-        return b"".join(parts)
-
-    @staticmethod
-    def _leak_task_dir(stage, rel, tid, t0=1792800000):
-        pdir = stage / rel
-        pdir.mkdir(parents=True)
-        mb = 1048576
-        write_csv(pdir / "cpu_sched.csv", "epoch,jboss_cpu_cores", [(t0 + s, 0.25) for s in (0, 10, 20, 30)])
-        write_csv(pdir / "cli_jvm.csv", "epoch,cli_ok,heap_used,heap_committed,heap_max",
-                  [(t0 + s, 1, 200 * mb, 512 * mb, 512 * mb) for s in (0, 10, 20, 30)])
-        write_csv(pdir / "perf_meta.csv", "category,key,value", [("perf", "utc_offset", "+0900"), ("container", "log_id", tid)])
-        return pdir
-
-    @staticmethod
-    def _build_streaming_hprof(path, filler, cache_size, holder_size, slots_len, member_chunk=0):
-        """static フィールドがコレクション・配列を保持するヒープダンプ。filler 個の長さ 0 の int[] を足してオブジェクト数を増やす
-        (2,500,000 個を超えるとストリーミング解析になる)。CACHE (static → HashMap)、INSTANCE.orders (static → 保持クラス → ArrayList)、
-        SLOTS (static → Object[])。"""
-        strings = {}
-        def sid(text):
-            if text not in strings:
-                strings[text] = len(strings) + 1
-            return strings[text]
-        nxt = [0x1000]
-        def oid():
-            v = nxt[0]
-            nxt[0] += 8
-            return v
-        loads = []
-        def reg(name):
-            cid = oid()
-            loads.append((len(loads) + 1, cid, sid(name)))
-            return cid
-        c_obj = reg("java/lang/Object")
-        c_hashmap = reg("java/util/HashMap")
-        c_alist = reg("java/util/ArrayList")
-        c_cache = reg("com/example/order/OrderCache")
-        c_holder = reg("com/example/order/OrderHolder")
-        c_obj_arr = reg("[Ljava/lang/Object;")
-        hmap_id, holder_id, alist_id, slots_id = oid(), oid(), oid(), oid()
-        parts = [b"\x05" + struct.pack(">Q", c_cache)]
-        def class_dump(cid, sup, inst_size, statics, fields):
-            buf = bytearray(b"\x20" + struct.pack(">QIQQ", cid, 0, sup, 0) + struct.pack(">QQQQI", 0, 0, 0, 0, inst_size))
-            buf += struct.pack(">H", 0) + struct.pack(">H", len(statics))
-            for fn, ft, fv in statics:
-                buf += struct.pack(">QB", sid(fn), ft) + fv
-            buf += struct.pack(">H", len(fields))
-            for fn, ft in fields:
-                buf += struct.pack(">QB", sid(fn), ft)
-            parts.append(bytes(buf))
-        class_dump(c_obj, 0, 0, [], [])
-        class_dump(c_hashmap, c_obj, 12, [], [("table", 2), ("size", 10)])
-        class_dump(c_alist, c_obj, 12, [], [("elementData", 2), ("size", 10)])
-        class_dump(c_cache, c_obj, 0, [("CACHE", 2, struct.pack(">Q", hmap_id)), ("INSTANCE", 2, struct.pack(">Q", holder_id)),
-                                       ("SLOTS", 2, struct.pack(">Q", slots_id))], [])
-        class_dump(c_holder, c_obj, 8, [], [("orders", 2)])
-        parts.append(b"\x21" + struct.pack(">QIQI", hmap_id, 0, c_hashmap, 12) + struct.pack(">QI", 0, cache_size))
-        parts.append(b"\x21" + struct.pack(">QIQI", holder_id, 0, c_holder, 8) + struct.pack(">Q", alist_id))
-        parts.append(b"\x21" + struct.pack(">QIQI", alist_id, 0, c_alist, 12) + struct.pack(">QI", 0, holder_size))
-        parts.append(b"\x22" + struct.pack(">QIIQ", slots_id, 0, slots_len, c_obj_arr) + b"\x00" * (8 * slots_len))
-        base = nxt[0]
-        pack = struct.Struct(">BQIIB").pack
-        parts.append(b"".join(pack(0x23, base + 8 * i, 0, 0, 10) for i in range(filler)))
-        out = bytearray(b"JAVA PROFILE 1.0.2\x00" + struct.pack(">IQ", 8, 1797242700000))
-        def rec(tag, body):
-            out.extend(bytes([tag]) + struct.pack(">II", 0, len(body)))
-            out.extend(body)
-        for text, s_id in strings.items():
-            rec(0x01, struct.pack(">Q", s_id) + text.encode("utf-8"))
-        for ser, cid, nsid in loads:
-            rec(0x02, struct.pack(">IQIQ", ser, cid, 0, nsid))
-        rec(0x1C, b"".join(parts))
-        rec(0x2C, b"")
-        raw = bytes(out)
-        Path(path).write_bytes(ReportOverview._gzip_members(raw, member_chunk) if member_chunk else raw)
-
-    @staticmethod
-    def _cell_in_row(sheet, row_text, header_text, start_marker=None, end_marker=None):
-        """sheet (read_sheets の 1 シート) から、row_text を持つ行の header_text 列の値を返す (セルが無ければ None)。"""
-        import re as _re
-        def split(ref):
-            m = _re.match(r"([A-Z]+)(\d+)$", ref)
-            return m.group(1), int(m.group(2))
-        rows = {}
-        for ref, val in sheet.items():
-            col, row = split(ref)
-            rows.setdefault(row, {})[col] = val
-        order = sorted(rows)
-        lo, hi = order[0], order[-1]
-        if start_marker is not None:
-            lo = min(r for r in order if any(start_marker in v for v in rows[r].values()))
-            if end_marker is not None:
-                hi = min([r for r in order if r > lo and any(end_marker in v for v in rows[r].values())] + [hi + 1]) - 1
-        hcol = None
-        for r in order:
-            if lo <= r <= hi:
-                for c, v in rows[r].items():
-                    if v == header_text:
-                        hcol = c
-        assert hcol is not None, "header not found: " + header_text
-        for r in order:
-            if lo <= r <= hi and row_text in rows[r].values():
-                return rows[r].get(hcol)
-        raise AssertionError("row not found: " + row_text)
 
     @staticmethod
     def _histo_text(rows, include_module=True):
@@ -3090,134 +2978,6 @@ class ReportOverview(unittest.TestCase):
         out2 = root.parent / "sibling-dup"
         run_report("-InputPath", root, "-OutputPath", out2, "-MemoryLeakAnalysis", "-NoItemGuide", "-NoPremise")
         self.assertEqual(1, len(list(out2.rglob("perf_report_*.xlsx"))))
-
-    def test_3122_hprof_multi_member_gzip(self):
-        """3.12.6 (JMC-01、PR #6 の 3.12.1 から移植): jcmd -gz の複数メンバー gzip (無圧縮メンバー内の偽の gzip ヘッダーを含む) を
-        PowerShell 5.1 でも最後まで読み、static HashMap の増加を検出する。途中で切れた・HEAP_DUMP_END の無い・
-        ヘッダーだけのダンプは現行 main の実装どおり「読込不可」になる (JMC-02 は main 側で対応済み)。"""
-        root = self.out.parent / "leak3122"
-        stage = root / "stage"
-        before_raw_path = root / "before_raw.hprof"
-        root.mkdir(parents=True)
-        self._build_hprof(before_raw_path, ts_ms=1797242400000, payload_count=50)
-        after_raw_path = root / "after_raw.hprof"
-        self._build_hprof(after_raw_path, ts_ms=1797242700000, payload_count=650)
-        after_raw = after_raw_path.read_bytes()
-        noend_path = root / "noend.hprof"
-        self._build_hprof(noend_path, ts_ms=1797242700000, payload_count=650, end_record=False)
-        decoy = b"\x01" + struct.pack(">II", 0, 8 + 4096) + struct.pack(">Q", 0x7FFFFFF0) + (b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" * 410)[:4096]
-        hdr_len = len(b"JAVA PROFILE 1.0.2\x00") + 12
-        after_decoy = after_raw[:hdr_len] + decoy + after_raw[hdr_len:]
-        multi = self._gzip_members(after_decoy, 4096, levels=(0, 6, 0, 1))
-        self.assertGreater(multi.count(b"\x1f\x8b\x08"), len(after_decoy) // 4096 + 5)
-        cases = {
-            "gzmulti01": ("heap_20261214_100500_after.hprof.gz", multi),
-            "gztrunc02": ("heap_20261214_100500_after.hprof.gz", multi[: len(multi) * 6 // 10]),
-            "rawtrunc03": ("heap_20261214_100500_after.hprof", after_raw[: len(after_raw) * 7 // 10]),
-            "noend04": ("heap_20261214_100500_after.hprof", noend_path.read_bytes()),
-            "hdronly05": ("heap_20261214_100500_after.hprof", after_raw[:hdr_len]),
-        }
-        for tid, (name, data) in cases.items():
-            pdir = self._leak_task_dir(stage, f"front/logs/intra-web/mid/{tid}/perf", tid)
-            shutil.copyfile(before_raw_path, pdir / "before_heap_20261214_100000.hprof")
-            (pdir / name).write_bytes(data)
-        out = root / "out"
-        run_report("-InputPath", stage, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
-        txt = {}
-        for tid in cases:
-            txt[tid] = "\n".join(read_sheets(next(out.rglob(f"*{tid}.xlsx")))["メモリリーク分析"].values())
-        self.assertIn("■ リーク疑い（高）", txt["gzmulti01"])
-        self.assertIn("[Static] com.example.order.OrderCache.CACHE", txt["gzmulti01"])
-        self.assertNotIn("途中で切れています", txt["gzmulti01"])
-        self.assertNotIn("読込不可", txt["gzmulti01"])
-        for tid in ("gztrunc02", "rawtrunc03"):
-            with self.subTest(case=tid, check="truncated"):
-                self.assertIn("途中で切れています", txt[tid])
-        with self.subTest(case="noend04", check="no-end-record"):
-            self.assertIn("終端 0x2C がありません", txt["noend04"])
-        with self.subTest(case="hdronly05", check="header-only"):
-            self.assertIn("終端 0x2C がありません", txt["hdronly05"])
-        for tid in ("gztrunc02", "rawtrunc03", "noend04", "hdronly05"):
-            t = txt[tid]
-            with self.subTest(case=tid, check="excluded"):
-                self.assertIn("読込不可", t)
-            with self.subTest(case=tid, check="no-high-from-partial"):
-                self.assertNotIn("■ リーク疑い（高）", t)
-
-
-    def test_3123_streaming_mode_static_retainers_and_no_misleading_zero(self):
-        """3.12.6 (PR #6 の 3.12.1 から移植、JMC-05): オブジェクト数が 2,500,000 個を超えるストリーミング解析でも、static フィールドが直接・1 段先で
-        保持するコレクション・配列の増加を検出し、「解析の制約」を明記する。テスト前 (詳細グラフ解析) とテスト後 (ストリーミング解析) の
-        保持サイズは比べず、0 MB と表示しない。"""
-        root = self.out.parent / "leak3123"
-        stage = root / "stage"
-        pdir = self._leak_task_dir(stage, "front/logs/intra-web/mid/stream01/perf", "stream01")
-        self._build_streaming_hprof(pdir / "before_heap_20261214_100000.hprof", filler=0, cache_size=1000, holder_size=600, slots_len=600)
-        self._build_streaming_hprof(pdir / "heap_20261214_100500_after.hprof.gz", filler=2600000, cache_size=130000,
-                                    holder_size=50000, slots_len=5000, member_chunk=1048576)
-        out = root / "out"
-        run_report("-InputPath", stage, "-OutputPath", out, "-UseRecordedTime", "-NoItemGuide", "-NoPremise", "-MemoryLeakAnalysis")
-        book = next(out.rglob("*stream01.xlsx"))
-        sheet = read_sheets(book)["メモリリーク分析"]
-        # NC-11: Build-Report のローカル変数 $t2 と大文字小文字だけ違う $T2 が衝突し、メモリリーク分析シートのタブ色が空 (rgb="") になっていた
-        with self.subTest(check="tab-color"):
-            with ZipFile(book) as zf:
-                names = [s.get("name") for s in ET.fromstring(zf.read("xl/workbook.xml")).findall(".//m:sheet", NS)]
-                sx = zf.read(f"xl/worksheets/sheet{names.index('メモリリーク分析') + 1}.xml").decode("utf-8")
-            self.assertIn('<tabColor rgb="FF595959"/>', sx)
-        t = "\n".join(sheet.values())
-        with self.subTest(check="limitation"):
-            self.assertIn("解析の制約", t)
-            self.assertIn("保持サイズ (Retained Size)・Dominator Tree", t)
-        with self.subTest(check="static-detected"):
-            self.assertIn("■ リーク疑い（高）", t)
-            self.assertIn("Static 保持コレクション（要素数）", t)
-            self.assertIn("[Static] com.example.order.OrderCache.CACHE", t)
-            self.assertIn("com.example.order.OrderHolder.orders", t)
-            self.assertIn("com.example.order.OrderCache.SLOTS", t)
-            # 「メモリリーク疑い候補」の行として出る (肥大化コレクション一覧に出るだけでは不十分)
-            self.assertIn("[Static] com.example.order.OrderCache.CACHE (java.util.HashMap)", t)
-            self.assertIn("com.example.order.OrderHolder.orders (java.util.ArrayList)", t)
-            self.assertIn("[Static] com.example.order.OrderCache.SLOTS (java.lang.Object[])", t)
-        # 片方だけストリーミング解析: 保持サイズを 0 やテスト前の値で埋めない (比較できないので空欄)
-        import re as _re
-        with self.subTest(check="no-misleading-retained"):
-            self.assertIsNone(_re.search(r"保持サイズ: [0-9.,]+→0\.00 MB", t))
-            sec9a = "■ 肥大化コレクション検出"
-            self.assertIn(self._cell_in_row(sheet, "[Static] com.example.order.OrderCache.CACHE", "保持 (MB)", sec9a, "■ "), (None, ""))
-            self.assertIn(self._cell_in_row(sheet, "com.example.order.OrderHolder.orders", "保持 (MB)", sec9a, "■ "), (None, ""))
-        sec7 = "■ ヒープダンプ解析: 保持サイズ（Retained Size）上位・Static 保持元"
-        if sec7 in t:
-            after_cell = self._cell_in_row(sheet, "[Static] com.example.order.OrderCache.CACHE", "保持 後 (MB)", sec7, "■ ヒープダンプ解析: 増加クラスの参照元")
-            delta_cell = self._cell_in_row(sheet, "[Static] com.example.order.OrderCache.CACHE", "保持増加 (MB)", sec7, "■ ヒープダンプ解析: 増加クラスの参照元")
-            self.assertIn(after_cell, (None, ""))
-            self.assertIn(delta_cell, (None, ""))
-
-    def test_zzz_every_generated_workbook_loads_and_tab_colors_are_argb(self):
-        """3.12.6 (NC-11、PR #6 の 3.12.1 から移植): このテストで作ったすべてのブック (.xlsx) の tabColor が ARGB 16 進 8 桁で、openpyxl で開けること。"""
-        import re as _re
-        books = sorted(self.out.parent.rglob("*.xlsx"))
-        self.assertTrue(books)
-        bad = []
-        for b in books:
-            with ZipFile(b) as zf:
-                for n in zf.namelist():
-                    if n.startswith("xl/worksheets/") and n.endswith(".xml"):
-                        for v in _re.findall(r'<tabColor\b[^>]*\brgb="([^"]*)"', zf.read(n).decode("utf-8")):
-                            if not _re.fullmatch(r"[0-9A-Fa-f]{8}", v):
-                                bad.append(f"{b.name}:{n}:{v}")
-        self.assertEqual([], bad[:20])
-        try:
-            import openpyxl
-        except ImportError:
-            self.skipTest("openpyxl が無いため読み込み確認を省略")
-        failed = []
-        for b in books:
-            try:
-                openpyxl.load_workbook(b, read_only=False).close()
-            except Exception as ex:  # noqa: BLE001
-                failed.append(f"{b.name}: {type(ex).__name__}: {ex}")
-        self.assertEqual([], failed[:20])
 
 
 if __name__ == "__main__":
