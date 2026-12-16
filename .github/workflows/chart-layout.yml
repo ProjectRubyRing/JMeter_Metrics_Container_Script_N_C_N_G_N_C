@@ -1,0 +1,35 @@
+name: Excel chart layout regressions
+on:
+  pull_request:
+    paths: [report/**, test/report/test_chart_layout.py, .github/workflows/chart-layout.yml]
+  push:
+    branches: [main, 'fix/long-period-chart-layout*']
+    paths: [report/**, test/report/test_chart_layout.py, .github/workflows/chart-layout.yml]
+permissions:
+  contents: read
+jobs:
+  chart-layout:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            engine: powershell
+          - os: windows-latest
+            engine: pwsh
+          - os: ubuntu-latest
+            engine: pwsh
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Generate and validate short and long XLSX reports
+        run: |
+          $env:HPROF_TEST_POWERSHELL = (Get-Command '${{ matrix.engine }}').Source
+          python test/report/test_chart_layout.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

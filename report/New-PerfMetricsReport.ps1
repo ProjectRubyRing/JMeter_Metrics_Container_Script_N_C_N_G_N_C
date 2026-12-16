@@ -161,6 +161,7 @@
     1 / 3 / 6 / 12 や 1時間 / 3時間 / 6時間 / 12時間 の表記も受け付けます。
     1h (1時間単位) を指定した場合は、目盛りや推移を見やすくするためグラフシートを横広の 1 列レイアウトに調整します。
     また、出力対象期間が 24 時間を超える場合は、時間単位によらず横広の 1 列レイアウトにし、期間に応じて横幅 (22～36 列) を広げます。
+    目盛りが横幅に収まらない場合は間隔を広げ、実際の間隔をシート冒頭に表示します。計測点はそのままです。
 
 .PARAMETER SummaryFrom
     出力済みのタスクのレポート (.xlsx) があるディレクトリ。この配下のレポートから比較サマリーだけを再出力します
@@ -3241,8 +3242,8 @@ function Get-ChartTimeUnitLabel([string]$unit) {
     }
 }
 $script:XTicks = 0
-function X-Scale([string]$unitOverride = '') {
-    $script:XSCL = ''; $script:XMAJ = ''; $script:XFMT = 'hh:mm'; $script:XTicks = 0
+function X-Scale([string]$unitOverride = '', [int]$maxIntervals = 0) {
+    $script:XSCL = ''; $script:XMAJ = ''; $script:XFMT = 'hh:mm'; $script:XTicks = 0; $script:XSpaced = $false
     if ($null -eq $script:TMin -or $null -eq $script:TMax) { return }
     $x1 = $script:TMin; $x2 = $script:TMax; $span = $x2 - $x1
     if ($span -le 0) { $span = 1.0 / 1440 }
@@ -3257,11 +3258,36 @@ function X-Scale([string]$unitOverride = '') {
     }
     $lo = [Math]::Floor($x1 / $u + 1e-9) * $u
     $hi = [Math]::Ceiling($x2 / $u - 1e-9) * $u; if ($hi -le $lo) { $hi = $lo + $u }
+    # Keep the chosen step (or a whole multiple of it). Leave one interval of
+    # headroom for rounding both ends to the clock grid.
+    if ($maxIntervals -ge 3 -and [Math]::Round(($hi - $lo) / $u) -gt $maxIntervals) {
+        $multiple = [Math]::Ceiling($span / ($u * ($maxIntervals - 1)))
+        if ($fixedHrs -gt 0) {
+            # Prefer divisor steps of a day, then whole days, for readable labels.
+            $minHours = $fixedHrs * $multiple
+            if ($minHours -ge 24) { $multiple = 24 * [Math]::Ceiling($minHours / 24) / $fixedHrs }
+            else {
+                foreach ($h in @(2,3,4,6,8,12,24)) {
+                    if ($h -ge $minHours -and ($h % $fixedHrs) -eq 0) { $multiple = $h / $fixedHrs; break }
+                }
+            }
+        }
+        $u *= [Math]::Max(2, $multiple)
+        $lo = [Math]::Floor($x1 / $u + 1e-9) * $u
+        $hi = [Math]::Ceiling($x2 / $u - 1e-9) * $u
+        $script:XSpaced = $true
+    }
     $script:XSCL = '<c:max val="' + $hi.ToString('R', $Inv) + '"/><c:min val="' + $lo.ToString('R', $Inv) + '"/>'
     $script:XMAJ = $u.ToString('R', $Inv)
     $script:XTicks = [int][Math]::Max(1, [Math]::Round(($hi - $lo) / $u))
-    if ($span -ge 1.5 -or ($fixedHrs -gt 0 -and ($hi - $lo) -ge (1.0 - 1e-9))) { $script:XFMT = 'm/d hh:mm' }
+    $first = [DateTime]::FromOADate($x1); $last = [DateTime]::FromOADate($x2)
+    $axisFirst = [DateTime]::FromOADate([Math]::Max(0.0, $lo))
+    $axisLast = [DateTime]::FromOADate([Math]::Min(2958465.0, $hi))
+    if ($first.Date -ne $last.Date -or ($hi - $lo) -ge (1.0 - 1e-9)) { $script:XFMT = 'm/d hh:mm' }
     if ($u -ge 1) { $script:XFMT = 'm/d' }
+    if ($axisFirst.Year -ne $axisLast.Year) {
+        $script:XFMT = $(if ($u -ge 1) { 'yy/m/d' } else { 'yy/m/d hh:mm' })
+    }
 }
 function Chart-Xml($ch, [int]$n) {
     if ($null -ne $ch.PSObject.Properties['Kind'] -and $ch.Kind -eq 'bar') { return Bar-Xml $ch $n }
@@ -3458,53 +3484,35 @@ function Add-ValCol($sh, [string]$id, [string]$after, [string]$cat, [string]$lab
 # Excel 2021 の Meiryo UI では約 745 pt 入る。余裕を見て 680 pt を超える段の前で改ページする)
 $CHART_ROWS = 15
 $PAGE_PT = 680
-# グラフシートのレイアウト。通常は 2 列並べ (9 列 × 2 = 18 列)。
-# 時系列グラフで 1 時間単位 (-ChartTimeUnit 1h) を指定したときは、目盛りと推移を見やすくするため
-# 横広の 1 列レイアウトにし、時間軸の目盛り数に応じて横幅 (18～36 列) とズーム・印刷ページ高さを調整する。
-# 対象期間 ($spanHours) が 24 時間を超えるときも、時間単位によらず横広の 1 列レイアウトにし、
-# 期間に応じて横幅 (22～36 列) を広げる (1 時間単位のレイアウト判定が先に来る)
+# Time-series layout, independent of the number of sampled rows. Use the greater
+# of the duration tier and the 1h tick-count tier (before any thinning).
 function Get-ChartSheetLayout([string]$timeUnit, [int]$xTicks, [bool]$isTimeSeries = $true, [double]$spanHours = 0) {
-    if ($isTimeSeries -and $timeUnit -eq '1h') {
-        $cols = 18; $zoom = 85
-        if ($xTicks -gt 48) { $cols = 36; $zoom = 65 }
-        elseif ($xTicks -gt 36) { $cols = 30; $zoom = 65 }
-        elseif ($xTicks -gt 24) { $cols = 26; $zoom = 75 }
-        elseif ($xTicks -gt 18) { $cols = 22; $zoom = 75 }
-        $pagePt = [int][Math]::Floor($PAGE_PT * ([double]$cols / 18.0))
-        return [pscustomobject]@{
-            Wide      = $true
-            PerRow    = 1
-            ChartCols = $cols
-            TotalCols = $cols
-            ChartRows = 16
-            Zoom      = $zoom
-            PagePt    = $pagePt
+    $cols = 0
+    if ($isTimeSeries) {
+        if ($spanHours -gt 120) { $cols = 36 }
+        elseif ($spanHours -gt 72) { $cols = 30 }
+        elseif ($spanHours -gt 48) { $cols = 26 }
+        elseif ($spanHours -gt 24) { $cols = 22 }
+        if ($timeUnit -eq '1h') {
+            $byTicks = 18
+            if ($xTicks -gt 48) { $byTicks = 36 }
+            elseif ($xTicks -gt 36) { $byTicks = 30 }
+            elseif ($xTicks -gt 24) { $byTicks = 26 }
+            elseif ($xTicks -gt 18) { $byTicks = 22 }
+            $cols = [Math]::Max($cols, $byTicks)
         }
     }
-    if ($isTimeSeries -and $spanHours -gt 24) {
-        $cols = 22; $zoom = 75
-        if ($spanHours -gt 120) { $cols = 36; $zoom = 65 }
-        elseif ($spanHours -gt 72) { $cols = 30; $zoom = 65 }
-        elseif ($spanHours -gt 48) { $cols = 26; $zoom = 75 }
-        $pagePt = [int][Math]::Floor($PAGE_PT * ([double]$cols / 18.0))
+    if ($cols -gt 0) {
+        $zoom = $(if ($cols -ge 30) { 65 } elseif ($cols -ge 22) { 75 } else { 85 })
+        # Reserve plot height for the rotated date labels and non-overlay legend.
+        $rows = $(if ($cols -ge 36) { 22 } elseif ($cols -ge 30) { 20 } else { 16 })
         return [pscustomobject]@{
-            Wide      = $true
-            PerRow    = 1
-            ChartCols = $cols
-            TotalCols = $cols
-            ChartRows = 16
-            Zoom      = $zoom
-            PagePt    = $pagePt
+            Wide = $true; PerRow = 1; ChartCols = $cols; TotalCols = $cols; ChartRows = $rows; Zoom = $zoom
+            PagePt = [int][Math]::Floor($PAGE_PT * ([double]$cols / 18.0))
         }
     }
     return [pscustomobject]@{
-        Wide      = $false
-        PerRow    = 2
-        ChartCols = 9
-        TotalCols = 18
-        ChartRows = $CHART_ROWS
-        Zoom      = 85
-        PagePt    = $PAGE_PT
+        Wide = $false; PerRow = 2; ChartCols = 9; TotalCols = 18; ChartRows = $CHART_ROWS; Zoom = 85; PagePt = $PAGE_PT
     }
 }
 # 概況の行の高さ (9 ポイントの文字。列数に応じた幅で折り返しを見積もる)
@@ -3515,12 +3523,17 @@ function Desc-Ht([string]$s, [int]$cols = 9) {
     foreach ($part in $s.Split("`n")) { $l += [Math]::Truncate((Units $part) / $lineUnits) + 1 }
     return [Math]::Min(409, $l * 13.5 + 7)
 }
-function Write-ChartsSheet([System.IO.Compression.ZipArchive]$zip, [int]$sheetIdx, [string]$sheetName, [string]$title, [string]$note, [bool]$isTimeSeries = $true) {
+function Write-ChartsSheet([System.IO.Compression.ZipArchive]$zip, [int]$sheetIdx, [string]$sheetName, [string]$title, [string]$note, [bool]$isTimeSeries = $true, [double]$durationSeconds = 0) {
     X-Scale
-    $spanHours = 0.0
-    if ($null -ne $script:TMin -and $null -ne $script:TMax) { $spanHours = [Math]::Max(0.0, ([double]$script:TMax - [double]$script:TMin) * 24.0) }
-    $lay = Get-ChartSheetLayout $script:ChartTimeUnitEff $script:XTicks $isTimeSeries $spanHours
+    $lay = Get-ChartSheetLayout $script:ChartTimeUnitEff $script:XTicks $isTimeSeries ($durationSeconds / 3600.0)
     $script:ChartWide = [bool]$lay.Wide
+    if ($isTimeSeries -and $script:XMAJ -ne '') {
+        if ($lay.Wide) { X-Scale -maxIntervals ([Math]::Min(36, [int]$lay.ChartCols)) }
+        $actualHrs = [double]::Parse($script:XMAJ, $Inv) * 24
+        $actual = if ($actualHrs -lt 1) { (NumTxt ($actualHrs * 60)) + '分' } else { (NumTxt $actualHrs) + '時間' }
+        $note += ' 横軸の実際の目盛り間隔: ' + $actual + '。'
+        if ($script:XSpaced) { $note += ' ラベルが過密になるため目盛りだけを間引きました。記録した計測点は間引きません。' }
+    }
     $perRow = [int]$lay.PerRow
     $chartCols = [int]$lay.ChartCols
     $totalCols = [int]$lay.TotalCols
@@ -8521,8 +8534,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             }
             'charts' {
                 Write-Info 'グラフを作成しています...'
-                $xUnitNote = $(if ($script:ChartTimeUnitEff -eq '1h') { '、横軸目盛: 1時間単位（横広 1 列レイアウト）' } elseif ($script:ChartTimeUnitEff -ne 'auto') { '、横軸目盛: ' + (Get-ChartTimeUnitLabel $script:ChartTimeUnitEff) } else { '' })
-                Add-TextEntry $zip $ent (Write-ChartsSheet $zip $idx $b.Name ('グラフ　' + $who.Label + '　' + $who.LogId) ('時系列グラフの時間軸は全グラフ共通 (' + $range + '、' + $tzNote + $xUnitNote + ')。モノトーン表示のため、折れ線は線の種類 (実線 → 破線 → 点線 → 長破線 → 一点鎖線 の順)、棒グラフは濃淡で系列を区別しています。各グラフの下の「概況」は、そのグラフのデータから読み取れる状況です。元データは各シートにあります。') $true)
+                $xUnitNote = $(if ($script:ChartTimeUnitEff -eq '1h') { '、横軸目盛の設定: 1時間単位' } elseif ($script:ChartTimeUnitEff -ne 'auto') { '、横軸目盛の設定: ' + (Get-ChartTimeUnitLabel $script:ChartTimeUnitEff) } else { '' })
+                Add-TextEntry $zip $ent (Write-ChartsSheet $zip $idx $b.Name ('グラフ　' + $who.Label + '　' + $who.LogId) ('時系列グラフの時間軸は全グラフ共通 (' + $range + '、' + $tzNote + $xUnitNote + ')。モノトーン表示のため、折れ線は線の種類 (実線 → 破線 → 点線 → 長破線 → 一点鎖線 の順)、棒グラフは濃淡で系列を区別しています。各グラフの下の「概況」は、そのグラフのデータから読み取れる状況です。元データは各シートにあります。') $true ([double]$durSec))
             }
             'jfrtop' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の上位（CPU・ロック・I/O・VM の操作）' ('② JFR (Flight Recorder) の記録全体の集計 (perf-metrics.sh jfr-csv)。' + $(if ($filtered) { '-From / -To の期間指定は反映されません。' } else { '' }) + $jfrNote) @(6, 14, 10, 12, 10, 10, 60, 64) $secJfrTop $T2 'landscape' $false) }
             'jfrrec' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の記録' '② JFR の記録ファイル・JVM の情報・イベントの件数。.jfr は JDK Mission Control で開けます。' @(14, 40, 12, 19, 19, 80) $secJfrRec $T2 'landscape' $false) }
@@ -18563,7 +18576,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
     # --- 7. -ChartTimeUnit ---
     $g7 = New-OptGroup '7. グラフ横軸の時間単位 (-ChartTimeUnit)'
     $l7 = New-Object System.Windows.Forms.Label
-    $l7.Text = "グラフの横軸（時間軸）の目盛り間隔を選択してください（データは元の計測間隔のまま描画します）。`n※ 1時間単位を選択した場合、見やすいようグラフの横幅を広げた 1 列レイアウトに調整します。"
+    $l7.Text = "グラフの横軸（時間軸）の目盛り間隔を選択してください（データは元の計測間隔のまま描画します）。`n※ 1時間単位、または対象期間が24時間超の場合は横広の1列表示です。目盛りが多いときは間隔だけを広げます。"
     $l7.AutoSize = $true
     [void]$g7.Inner.Controls.Add($l7)
     $fl7 = New-FlowRow
