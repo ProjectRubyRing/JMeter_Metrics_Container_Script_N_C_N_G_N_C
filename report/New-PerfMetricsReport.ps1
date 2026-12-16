@@ -160,6 +160,7 @@
     指定できる値: auto (既定・期間に応じて自動設定) / 1h (1時間単位) / 3h (3時間単位) / 6h (6時間単位) / 12h (12時間単位)。
     1 / 3 / 6 / 12 や 1時間 / 3時間 / 6時間 / 12時間 の表記も受け付けます。
     1h (1時間単位) を指定した場合は、目盛りや推移を見やすくするためグラフシートを横広の 1 列レイアウトに調整します。
+    また、出力対象期間が 24 時間を超える場合は、時間単位によらず横広の 1 列レイアウトにし、期間に応じて横幅 (22～36 列) を広げます。
 
 .PARAMETER SummaryFrom
     出力済みのタスクのレポート (.xlsx) があるディレクトリ。この配下のレポートから比較サマリーだけを再出力します
@@ -303,7 +304,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.5'
+$Version = '3.12.6'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -3182,6 +3183,7 @@ function Get-RangeArgText() {
 }
 $ChartTimeUnitOrder = @('auto', '1h', '3h', '6h', '12h')
 $script:ChartTimeUnitEff = 'auto'
+$script:ChartWide = $false
 function Normalize-ChartTimeUnit([string]$val) {
     if ([string]::IsNullOrWhiteSpace($val)) { return 'auto' }
     $sb = New-Object System.Text.StringBuilder
@@ -3267,8 +3269,8 @@ function Chart-Xml($ch, [int]$n) {
     $plot = '<c:scatterChart><c:scatterStyle val="lineMarker"/><c:varyColors val="0"/>'
     $i = 0; foreach ($s in $ch.Series) { $plot += Ser-Sc $i $s; $i++ }
     $plot += '<c:axId val="' + $ax1 + '"/><c:axId val="' + $ax2 + '"/></c:scatterChart>'
-    # X (時刻)。1時間単位の横広表示では縦の目盛り線を入れて時刻を追いやすくする
-    $xGrid = $(if ($script:ChartTimeUnitEff -eq '1h') { $GRID } else { '' })
+    # X (時刻)。横広表示 (1時間単位・長期間) では縦の目盛り線を入れて時刻を追いやすくする
+    $xGrid = $(if ($script:ChartTimeUnitEff -eq '1h' -or $script:ChartWide) { $GRID } else { '' })
     $plot += '<c:valAx><c:axId val="' + $ax1 + '"/><c:scaling><c:orientation val="minMax"/>' + $script:XSCL + '</c:scaling><c:delete val="0"/><c:axPos val="b"/>' + $xGrid
     $plot += '<c:numFmt formatCode="' + (X $script:XFMT) + '" sourceLinked="0"/><c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="low"/>' + $AXLN + (Tx-Pr 800 '-2700000')
     $plot += '<c:crossAx val="' + $ax2 + '"/><c:crosses val="min"/><c:crossBetween val="midCat"/>' + $(if ($script:XMAJ -ne '') { '<c:majorUnit val="' + $script:XMAJ + '"/>' } else { '' }) + '</c:valAx>'
@@ -3458,14 +3460,32 @@ $CHART_ROWS = 15
 $PAGE_PT = 680
 # グラフシートのレイアウト。通常は 2 列並べ (9 列 × 2 = 18 列)。
 # 時系列グラフで 1 時間単位 (-ChartTimeUnit 1h) を指定したときは、目盛りと推移を見やすくするため
-# 横広の 1 列レイアウトにし、時間軸の目盛り数に応じて横幅 (18～36 列) とズーム・印刷ページ高さを調整する
-function Get-ChartSheetLayout([string]$timeUnit, [int]$xTicks, [bool]$isTimeSeries = $true) {
+# 横広の 1 列レイアウトにし、時間軸の目盛り数に応じて横幅 (18～36 列) とズーム・印刷ページ高さを調整する。
+# 対象期間 ($spanHours) が 24 時間を超えるときも、時間単位によらず横広の 1 列レイアウトにし、
+# 期間に応じて横幅 (22～36 列) を広げる (1 時間単位のレイアウト判定が先に来る)
+function Get-ChartSheetLayout([string]$timeUnit, [int]$xTicks, [bool]$isTimeSeries = $true, [double]$spanHours = 0) {
     if ($isTimeSeries -and $timeUnit -eq '1h') {
         $cols = 18; $zoom = 85
         if ($xTicks -gt 48) { $cols = 36; $zoom = 65 }
         elseif ($xTicks -gt 36) { $cols = 30; $zoom = 65 }
         elseif ($xTicks -gt 24) { $cols = 26; $zoom = 75 }
         elseif ($xTicks -gt 18) { $cols = 22; $zoom = 75 }
+        $pagePt = [int][Math]::Floor($PAGE_PT * ([double]$cols / 18.0))
+        return [pscustomobject]@{
+            Wide      = $true
+            PerRow    = 1
+            ChartCols = $cols
+            TotalCols = $cols
+            ChartRows = 16
+            Zoom      = $zoom
+            PagePt    = $pagePt
+        }
+    }
+    if ($isTimeSeries -and $spanHours -gt 24) {
+        $cols = 22; $zoom = 75
+        if ($spanHours -gt 120) { $cols = 36; $zoom = 65 }
+        elseif ($spanHours -gt 72) { $cols = 30; $zoom = 65 }
+        elseif ($spanHours -gt 48) { $cols = 26; $zoom = 75 }
         $pagePt = [int][Math]::Floor($PAGE_PT * ([double]$cols / 18.0))
         return [pscustomobject]@{
             Wide      = $true
@@ -3497,7 +3517,10 @@ function Desc-Ht([string]$s, [int]$cols = 9) {
 }
 function Write-ChartsSheet([System.IO.Compression.ZipArchive]$zip, [int]$sheetIdx, [string]$sheetName, [string]$title, [string]$note, [bool]$isTimeSeries = $true) {
     X-Scale
-    $lay = Get-ChartSheetLayout $script:ChartTimeUnitEff $script:XTicks $isTimeSeries
+    $spanHours = 0.0
+    if ($null -ne $script:TMin -and $null -ne $script:TMax) { $spanHours = [Math]::Max(0.0, ([double]$script:TMax - [double]$script:TMin) * 24.0) }
+    $lay = Get-ChartSheetLayout $script:ChartTimeUnitEff $script:XTicks $isTimeSeries $spanHours
+    $script:ChartWide = [bool]$lay.Wide
     $perRow = [int]$lay.PerRow
     $chartCols = [int]$lay.ChartCols
     $totalCols = [int]$lay.TotalCols
@@ -3521,7 +3544,7 @@ function Write-ChartsSheet([System.IO.Compression.ZipArchive]$zip, [int]$sheetId
         if ($n -gt 0) { $brk += '<brk id="' + $r + '" max="16383" man="1"/>'; $nbrk++; $used = 0 }
         $r++
         [void]$sb.Append((Row $r (StrC ('A' + $r) ('■ ' + $sec.Title) $S_HEAD) 21)); $used += 21
-        # 通常は 2 つずつ横に並べ (A～I 列・J～R 列)、1時間単位は横広 1 列で配置する。グラフのすぐ下の行に概況を載せる
+        # 通常は 2 つずつ横に並べ (A～I 列・J～R 列)、1時間単位と長期間 (24 時間超) は横広 1 列で配置する。グラフのすぐ下の行に概況を載せる
         for ($k = 0; $k -lt $sec.Charts.Count; $k += $perRow) {
             $pair = @()
             for ($p = 0; $p -lt $perRow -and ($k + $p) -lt $sec.Charts.Count; $p++) { $pair += $sec.Charts[$k + $p] }
