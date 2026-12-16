@@ -649,14 +649,14 @@ try {
     $l1h36 = Get-ChartSheetLayout '1h' 36 $true
     $l1h48 = Get-ChartSheetLayout '1h' 48 $true
     $l1h72 = Get-ChartSheetLayout '1h' 72 $true
-    Ok ((-not $lAuto.Wide) -and $lAuto.PerRow -eq 2 -and $lAuto.ChartCols -eq 9 -and (-not $l3h.Wide) -and (-not $l1hCmp.Wide) -and $l1hCmp.PerRow -eq 2) 'Get-ChartSheetLayout keeps 2-column 9-col layout for auto/3h and comparison summary'
+    Ok ((-not $lAuto.Wide) -and $lAuto.PerRow -eq 1 -and $lAuto.ChartCols -eq 18 -and (-not $l3h.Wide) -and $l3h.PerRow -eq 1 -and (-not $l1hCmp.Wide) -and $l1hCmp.PerRow -eq 1 -and $l1hCmp.ChartCols -eq 18) 'Get-ChartSheetLayout uses 1-column 18-col standard layout for auto/3h (<=24h) and comparison summary'
     Ok ($l1h12.Wide -and $l1h12.PerRow -eq 1 -and $l1h12.ChartCols -eq 18 -and $l1h12.Zoom -eq 85 -and $l1h24.ChartCols -eq 22 -and $l1h24.Zoom -eq 75 -and $l1h36.ChartCols -eq 26 -and $l1h48.ChartCols -eq 30 -and $l1h48.Zoom -eq 65 -and $l1h72.ChartCols -eq 36) 'Get-ChartSheetLayout widens 1h time-series charts into 1-column layout (18/22/26/30/36 cols by tick count)'
     $l3hLong = Get-ChartSheetLayout '3h' 24 $true 72.0
     $lAutoLong = Get-ChartSheetLayout 'auto' 12 $true 200.0
     $l6hMid = Get-ChartSheetLayout '6h' 9 $true 30.0
     $l3hEdge = Get-ChartSheetLayout '3h' 24 $true 24.0
     $lCmpLong = Get-ChartSheetLayout '1h' 24 $false 200.0
-    Ok ($l3hLong.Wide -and $l3hLong.PerRow -eq 1 -and $l3hLong.ChartCols -eq 26 -and $lAutoLong.Wide -and $lAutoLong.ChartCols -eq 36 -and $lAutoLong.Zoom -eq 65 -and $l6hMid.Wide -and $l6hMid.ChartCols -eq 22 -and (-not $l3hEdge.Wide) -and $l3hEdge.PerRow -eq 2 -and (-not $lCmpLong.Wide)) 'Get-ChartSheetLayout widens time-series charts into 1-column layout when the span exceeds 24h (22/26/36 cols by span), regardless of the time unit'
+    Ok ($l3hLong.Wide -and $l3hLong.PerRow -eq 1 -and $l3hLong.ChartCols -eq 26 -and $lAutoLong.Wide -and $lAutoLong.ChartCols -eq 36 -and $lAutoLong.Zoom -eq 65 -and $l6hMid.Wide -and $l6hMid.ChartCols -eq 22 -and (-not $l3hEdge.Wide) -and $l3hEdge.PerRow -eq 1 -and $l3hEdge.ChartCols -eq 18 -and (-not $lCmpLong.Wide) -and $lCmpLong.PerRow -eq 1) 'Get-ChartSheetLayout widens time-series charts when the span exceeds 24h (22/26/36 cols by span), regardless of the time unit'
 
     Write-Host '== 5b. Console progress calculation, formatting, and monotonic tracking'
     $pl1 = Get-ReportProgressPlan 1 $false $false
@@ -765,7 +765,7 @@ try {
             if ($uCase[0] -eq '1h') {
                 $layOk = (($fromCols -join ',') -eq '0' -and ($toCols -join ',') -eq '18' -and $valAxes[1].Contains('<c:majorGridlines>'))
             } else {
-                $layOk = (($fromCols -join ',') -eq '0,9' -and ($toCols -join ',') -eq '9,18')
+                $layOk = (($fromCols -join ',') -eq '0' -and ($toCols -join ',') -eq '18' -and (-not $valAxes[1].Contains('<c:majorGridlines>')))
             }
         }
         Ok ($ru.Code -eq 0 -and $xOk -and $noteOk -and $layOk) ('E2E -ChartTimeUnit ' + $uCase[0] + ' writes exact X-axis majorUnit, chart sheet note & layout')

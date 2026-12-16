@@ -225,31 +225,36 @@ pm_is_secret_key() {
 }
 
 # 引数単位で秘密値を伏せてから空白結合する (値に空白やカンマが含まれていても全体が隠れる)
+pm_is_nonempty_val() {
+    case "$1" in ""|'""'|"''") return 1 ;; esac
+    return 0
+}
+
 pm_mask_args() {
     _pm_out=""
     _pm_ns=0
     for _pm_a in "$@"; do
         if [ "${_pm_ns}" = 1 ]; then
-            [ -n "${_pm_a}" ] && _pm_a="********"
+            pm_is_nonempty_val "${_pm_a}" && _pm_a="********"
             _pm_ns=0
         else
             case "${_pm_a}" in
                 --*=*)
                     _pm_k="${_pm_a%%=*}"; _pm_v="${_pm_a#*=}"
-                    if [ -n "${_pm_v}" ] && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}=********"; fi
+                    if pm_is_nonempty_val "${_pm_v}" && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}=********"; fi
                     ;;
                 --*)
                     if pm_is_secret_key "${_pm_a}"; then _pm_ns=1; fi
                     ;;
                 *=*)
                     _pm_k="${_pm_a%%=*}"; _pm_v="${_pm_a#*=}"
-                    if [ -n "${_pm_v}" ] && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}=********"; fi
+                    if pm_is_nonempty_val "${_pm_v}" && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}=********"; fi
                     ;;
                 *:*)
                     _pm_k="${_pm_a%%:*}"; _pm_v="${_pm_a#*:}"
                     case "${_pm_k}" in
                         *[!A-Za-z0-9_.-]*) ;;
-                        *) if [ -n "${_pm_v}" ] && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}:********"; fi ;;
+                        *) if pm_is_nonempty_val "${_pm_v}" && pm_is_secret_key "${_pm_k}"; then _pm_a="${_pm_k}:********"; fi ;;
                     esac
                     ;;
             esac
@@ -2191,8 +2196,14 @@ pm_run_jcmd() {
             _pm_t1="$(pm_ms)"
             awk -v ts="${PM_TS}" -v epoch="${PM_EPOCH}" -v ms="$((_pm_t1 - _pm_t0))" -v dir="${PM_OUT}" -f "${PM_W}/jcmd.awk" "${PM_W}/jcmd.out" 2>> "${PM_W}/jcmd.err"
             if [ "${PERF_THREADDUMP}" = full ]; then
-                mkdir -p "${PM_OUT}/threaddump" 2>/dev/null
-                awk '/^Full thread dump /{p=1} p{print} /^JNI global refs/{exit}' "${PM_W}/jcmd.out" > "${PM_OUT}/threaddump/threaddump_$(date '+%Y%m%d_%H%M%S').txt"
+                _pm_td_tmp="${PM_W}/threaddump.$$.tmp"
+                awk '/^Full thread dump /{p=1} p{print} /^JNI global refs/{exit}' "${PM_W}/jcmd.out" > "${_pm_td_tmp}" 2>/dev/null
+                if [ -s "${_pm_td_tmp}" ]; then
+                    mkdir -p "${PM_OUT}/threaddump" 2>/dev/null
+                    mv -f "${_pm_td_tmp}" "${PM_OUT}/threaddump/threaddump_$(date '+%Y%m%d_%H%M%S').txt" 2>/dev/null || rm -f "${_pm_td_tmp}" 2>/dev/null
+                else
+                    rm -f "${_pm_td_tmp}" 2>/dev/null
+                fi
             fi
         else
             pm_warn_once "jcmdf${PM_JPID}" "② jcmd ${PM_JPID} -f に失敗しました (詳細: ${PM_W}/jcmd.err)"
@@ -2455,7 +2466,8 @@ END {
 
 # 1 回分の /proc の読み取り対象を「種類 パス」の行で書き出す
 pm_proc_list() {  # mode(top|ps) jboss-pid
-    [ -n "${PM_W:-}" ] && [ -r "${PM_W}/pcmd.cache" ] && echo "pcache ${PM_W}/pcmd.cache"
+    _pm_pc="${PM_W:-}/pcmd.${1:-top}.cache"
+    [ -n "${PM_W:-}" ] && [ -r "${_pm_pc}" ] && echo "pcache ${_pm_pc}"
     [ -n "${PM_PREV:-}" ] && [ -r "${PM_PREV}" ] && echo "prev ${PM_PREV}"
     echo "stat /proc/stat"; echo "loadavg /proc/loadavg"; echo "meminfo /proc/meminfo"; echo "passwd /etc/passwd"
     for _pm_d in /proc/[0-9]*; do
@@ -2473,13 +2485,13 @@ pm_proc_top_once() {
     pm_jboss_alive || PM_JPID="$(pm_find_jboss_pid)" || PM_JPID=""
     pm_now
     pm_proc_list top "${PM_JPID}" > "${PM_W}/proctop.list"
-    _pm_ctmp="${PM_W}/pcmd.cache.$$"
+    _pm_ctmp="${PM_W}/pcmd.top.cache.$$"
     awk -v mode=top -v ts="${PM_TS}" -v epoch="${PM_EPOCH}" -v nowms="$(pm_ms)" -v hz="${PM_HZ}" -v pagekb="${PM_PAGEKB}" \
         -v topn="${PERF_TOP_THREADS}" -v sumf="${PM_OUT}/os_top_summary.csv" -v procf="${PM_OUT}/os_top_process.csv" \
         -v thf="${PM_OUT}/os_top_threads.csv" -v newstate="${PM_W}/proctop.new" \
         -v cacheout="${_pm_ctmp}" -v cachettl=60 \
         "${pm_role_awk}${PM_PROCTOP_AWK}" "${PM_W}/proctop.list" 2>> "${PM_W}/top.err" \
-        && [ -f "${_pm_ctmp}" ] && mv -f "${_pm_ctmp}" "${PM_W}/pcmd.cache" 2>/dev/null \
+        && [ -f "${_pm_ctmp}" ] && mv -f "${_pm_ctmp}" "${PM_W}/pcmd.top.cache" 2>/dev/null \
         || rm -f "${_pm_ctmp}" 2>/dev/null
     mv -f "${PM_W}/proctop.new" "${PM_PREV}" 2>/dev/null
 }
@@ -2559,12 +2571,12 @@ pm_run_ps() {
         PM_PREV=""
         pm_proc_list ps "" > "${PM_W}/procps.list"
         _pm_up="$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
-        _pm_ctmp="${PM_W}/pcmd.cache.$$"
+        _pm_ctmp="${PM_W}/pcmd.ps.cache.$$"
         awk -v mode=ps -v ts="${PM_TS}" -v epoch="${PM_EPOCH}" -v hz="${PM_HZ}" -v pagekb="${PM_PAGEKB}" -v uptime="${_pm_up}" \
             -v procf="${PM_OUT}/os_ps.csv" -v newstate="" \
             -v cacheout="${_pm_ctmp}" -v cachettl=60 \
             "${pm_role_awk}${PM_PROCTOP_AWK}" "${PM_W}/procps.list" 2>> "${PM_W}/ps.err" \
-            && [ -f "${_pm_ctmp}" ] && mv -f "${_pm_ctmp}" "${PM_W}/pcmd.cache" 2>/dev/null \
+            && [ -f "${_pm_ctmp}" ] && mv -f "${_pm_ctmp}" "${PM_W}/pcmd.ps.cache" 2>/dev/null \
             || rm -f "${_pm_ctmp}" 2>/dev/null
         pm_sleep_tick "${PERF_PS_INTERVAL}"
     done
@@ -3652,6 +3664,12 @@ pm_pack() {
             fi
         fi
     fi
+    _pm_real_out="$(cd "${PM_OUT}" 2>/dev/null && pwd -P)"
+    if [ -z "${_pm_real_out}" ] || [ "${_pm_real_out}" = "/" ]; then
+        echo "ERROR: パック対象のディレクトリが不正です: ${PM_OUT}" >&2
+        return 1
+    fi
+    PM_OUT="${_pm_real_out}"
     _pm_par="$(dirname "${PM_OUT}")"
     _pm_base="$(basename "${PM_OUT}")"
     _pm_pbase="$(basename "${_pm_par}")"
@@ -3694,13 +3712,15 @@ pm_pack() {
     if [ "${PERF_PACK_HPROF:-false}" != true ]; then
         set -- "$@" "--exclude=${_pm_dump_glob}" "--exclude=${_pm_dump_glob}.*"
     fi
-    _pm_tar_ok=0
+    _pm_tar_rc=0
     if [ "${_pm_use_gz}" = 1 ]; then
-        tar -C "${_pm_par}" "$@" -czf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
+        tar -C "${_pm_par}" "$@" -czf "${_pm_partial}" "${_pm_base}" || _pm_tar_rc=$?
     else
-        tar -C "${_pm_par}" "$@" -cf "${_pm_partial}" "${_pm_base}" && _pm_tar_ok=1
+        tar -C "${_pm_par}" "$@" -cf "${_pm_partial}" "${_pm_base}" || _pm_tar_rc=$?
     fi
-    if [ "${_pm_tar_ok}" != 1 ]; then
+    if [ "${_pm_tar_rc}" -eq 1 ] && [ -s "${_pm_partial}" ]; then
+        echo "WARN: パック中にファイルが更新されました (tar rc=1)。収集を止めてから pack すると整合性が上がります" >&2
+    elif [ "${_pm_tar_rc}" -ne 0 ]; then
         rm -f "${_pm_partial}" 2>/dev/null
         return 1
     fi
@@ -3727,10 +3747,10 @@ pm_main() {
             PERF_INTERVAL="$(pm_uint_or "${PERF_INTERVAL}" 10)"
             PERF_CLI_INTERVAL="$(pm_uint_or "${PERF_CLI_INTERVAL}" "${PERF_INTERVAL}")"
             PERF_JSTAT_INTERVAL="$(pm_uint_or "${PERF_JSTAT_INTERVAL}" "${PERF_INTERVAL}")"
-            PERF_JCMD_INTERVAL="$(pm_uint_or "${PERF_JCMD_INTERVAL}" 30)"
+            PERF_JCMD_INTERVAL="$(pm_uint_or "${PERF_JCMD_INTERVAL}" 60)"
             PERF_JFR_INTERVAL="$(pm_uint_or "${PERF_JFR_INTERVAL}" "${PERF_INTERVAL}")"
             PERF_TOP_INTERVAL="$(pm_uint_or "${PERF_TOP_INTERVAL}" "${PERF_INTERVAL}")"
-            PERF_PS_INTERVAL="$(pm_uint_or "${PERF_PS_INTERVAL}" 30)"
+            PERF_PS_INTERVAL="$(pm_uint_or "${PERF_PS_INTERVAL}" "${PERF_INTERVAL}")"
             PERF_PROC_INTERVAL="$(pm_uint_or "${PERF_PROC_INTERVAL}" "${PERF_INTERVAL}")"
             PERF_TOP_THREADS="$(pm_u0_or "${PERF_TOP_THREADS}" 10)"
             case "${1:-}" in

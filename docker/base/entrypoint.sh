@@ -431,26 +431,26 @@ mask_args() {
     _next_secret=0
     for _a in "$@"; do
         if [ "${_next_secret}" = 1 ]; then
-            [ -n "${_a}" ] && _a="****"
+            case "${_a}" in ""|'""'|"''") ;; *) _a="****" ;; esac
             _next_secret=0
         else
             case "${_a}" in
                 --*=*)
                     _k="${_a%%=*}"; _v="${_a#*=}"
-                    if [ -n "${_v}" ] && is_secret_key "${_k}"; then _a="${_k}=****"; fi
+                    case "${_v}" in ""|'""'|"''") ;; *) if is_secret_key "${_k}"; then _a="${_k}=****"; fi ;; esac
                     ;;
                 --*)
                     if is_secret_key "${_a}"; then _next_secret=1; fi
                     ;;
                 *=*)
                     _k="${_a%%=*}"; _v="${_a#*=}"
-                    if [ -n "${_v}" ] && is_secret_key "${_k}"; then _a="${_k}=****"; fi
+                    case "${_v}" in ""|'""'|"''") ;; *) if is_secret_key "${_k}"; then _a="${_k}=****"; fi ;; esac
                     ;;
                 *:*)
                     _k="${_a%%:*}"; _v="${_a#*:}"
                     case "${_k}" in
                         *[!A-Za-z0-9_.-]*) ;;
-                        *) if [ -n "${_v}" ] && is_secret_key "${_k}"; then _a="${_k}:****"; fi ;;
+                        *) case "${_v}" in ""|'""'|"''") ;; *) if is_secret_key "${_k}"; then _a="${_k}:****"; fi ;; esac ;;
                     esac
                     ;;
             esac
@@ -1117,8 +1117,11 @@ case "${PERF_METRICS_ENABLED:-false}" in
                     # を standalone.sh の直後へ足す (standalone.sh は '--' より後ろの引数を読まないため)
                     if [ -n "${PERF_SERVER_OPTS:-}" ]; then
                         _cmd="$1"; shift
+                        _pm_had_f=0; case "$-" in *f*) _pm_had_f=1 ;; esac
+                        set -f
                         # shellcheck disable=SC2086
                         set -- "${_cmd}" ${PERF_SERVER_OPTS} "$@"
+                        [ "${_pm_had_f}" = 1 ] || set +f
                     fi
                     # JFR (-XX:StartFlightRecording) と NMT は JVM のオプションなので、standalone.sh が
                     # JAVA_OPTS の前に足す PREPEND_JAVA_OPTS で渡す。JAVA_OPTS を空から設定すると
