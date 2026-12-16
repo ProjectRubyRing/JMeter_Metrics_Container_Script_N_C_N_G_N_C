@@ -13,7 +13,7 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.3)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.4)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -77,7 +77,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.3 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.4 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)
@@ -258,7 +258,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
 | `-UseRecordedTime` | 時刻を PC のタイムゾーンに換算せず、コンテナで記録した時刻のまま表示する |
-| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.3 のものと一致するときだけ実行) |
+| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.4 のものと一致するときだけ実行) |
 | `-MaxRows` | 1 シートの最大行数 (既定 200000) |
 | `-Title` / `-Open` | タイトル / 作成後に Excel で開く |
 | `-ChartTimeUnit` | グラフ横軸 (時間軸) の目盛り間隔 (`auto` = 既定・自動 / `1h` = 1時間単位 / `3h` = 3時間単位 / `6h` = 6時間単位 / `12h` = 12時間単位。データは元の計測間隔のまま描画。`1h` 指定時は見やすいようグラフの横幅を広げた 1 列レイアウトに調整) |
@@ -359,6 +359,13 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
   - **プログラム（ソースクラス）・パッケージ別 増加集計 / クラス別ヒストグラム前後比較**: 無名クラス・インナークラス (`$1`・`$$Lambda` 等) をソースクラス単位へ集約し、パッケージ別・クラス別のインスタンス数とバイト数の前後差分を表示します (複数 ClassLoader にまたがる同名クラス行も正しく合算)。
   - **ヒープダンプ解析（HPROF 1.0.2 / `.hprof.gz` 対応）**: 強参照グラフから Cooper-Harvey-Kennedy 法の Dominator Tree を構築し、保持サイズ (Retained Size) 上位オブジェクト・Static フィールド保持元・GC ルートからの最短参照経路 (`Path to GC Roots`)・増加クラスの直接参照元 (`クラス.フィールド`)・肥大化コレクション (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等のテスト前後要素数増減)・ClassLoader / 重複ロードクラスを抽出します (`WeakReference` / `SoftReference` の弱参照を除外しつつ `ThreadLocalMap$Entry.value` の強参照リークは維持)。250 万オブジェクト超の巨大ヒープダンプではメモリ上限付きのストリーミング解析モードへ自動切替します。
   - **サマリー・比較サマリー・項目説明書との連携**: 対象コンテナのサマリーに「メモリリーク分析結果（ヒストグラム・ヒープダンプ）」と所見・次の一手を追加し、複数タスクの比較サマリーにも「メモリリーク分析結果（対象コンテナ一覧）」を掲載します (`-SummaryFrom` の再出力でも保持)。項目説明書にも全セクション・全列の説明を収録します。
+
+**レポート 3.12.6・perf-metrics.sh 3.3.4 の修正 (2026-12-16)**: 競合でマージできなかった PR #6 (レポート 3.12.1) の修正のうち、現行 main に未反映だったものを移植しました (JMC-02 と NEW-01 は現行 main に別の実装で反映済みのため除く)。
+
+- **`.hprof.gz` の複数メンバー (JMC-01)**: `jcmd GC.heap_dump -gz=N` は 1 MiB ごとの gzip メンバーを連結して書きます。Windows PowerShell 5.1 (.NET Framework 4.x) の GZipStream は最初のメンバーで読むのをやめるため、ヒープダンプの先頭 1 MiB 分しか解析できていませんでした。メンバーごとに読み直し (境界は CRC32・ISIZE で確かめる)、PowerShell 7 と同じく最後まで読みます。
+- **大規模ヒープ (ストリーミング解析) の static 保持 (JMC-05)**: オブジェクト数が 2,500,000 個を超えるときのストリーミング解析でも、static フィールドが直接または 1 段先で参照するコレクション (要素数 500 以上)・配列 (長さ 500 以上) を記録し、要素数の増加を「Static 保持コレクション（要素数）」の候補として判定します。保持サイズ・Dominator Tree は計算しないため、総合判定の説明と「解析の制約」の行にその旨と検出できない範囲 (2 段以上先・要素数の少ないコレクション) を明記します。
+- **秘匿値のマスク (NC-01、perf-metrics.sh 3.3.4・entrypoint.sh)**: `jdbc:mysql://...?password=...` のように値の中にある秘匿値も伏せます (perf-metrics.sh の版番号は、main 側の 3.3.3 (HPROF の pack 分離) と重なるため 3.3.4 としました)。
+- **シートのタブ色 (NC-11)**: PowerShell の変数名は大文字小文字を区別しないため、タブ色の `$T2`・`$T4` がレポート作成中のローカル変数と衝突し、「メモリリーク分析」シートなどのタブ色が空 (`rgb=""`) になって openpyxl で開けませんでした。タブ色の変数名を `$TabC0`～`$TabC4` に変え、ARGB 16 進 8 桁でないタブ色は書かずに警告します。
 
 **レポート 3.12.5 の修正 (2026-12-16)**
 

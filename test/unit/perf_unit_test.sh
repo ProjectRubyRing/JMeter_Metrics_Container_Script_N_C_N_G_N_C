@@ -471,6 +471,13 @@ EOF
   ma_out="$(pm_mask_args java '-Dsecret=has space,comma' --api-key k99 '-Dpassword=' -p 8080)"
   check "I3: pm_mask_args が空白/カンマ入り秘匿値・--api-key を伏せ、空値と -p を保持" \
     '! grep -qF "has space" <<<"$ma_out" && ! grep -qF "comma" <<<"$ma_out" && ! grep -qF "k99" <<<"$ma_out" && grep -qF -- "-Dsecret=********" <<<"$ma_out" && grep -qF -- "--api-key ********" <<<"$ma_out" && grep -qF -- "-Dpassword=" <<<"$ma_out" && ! grep -qF -- "-Dpassword=********" <<<"$ma_out" && grep -qF -- "-p 8080" <<<"$ma_out"'
+  # NC-01 (3.3.4): 値の中に埋め込まれた秘匿値 (JDBC URL の ?password=・カンマ区切り・ネストした --password=) も伏せる。bash と dash の両方
+  for ma_sh in bash dash; do
+    command -v "$ma_sh" >/dev/null 2>&1 || { ok "NC-01: $ma_sh が無いため省略"; continue; }
+    ma_in="$("$ma_sh" -c '. "$1"; pm_mask_args java "jdbc:mysql://db/app?user=u&password=zzLeakA1" -Dx=a,token=zzLeakB2 -Djboss.opts=--password=zzLeakC3 -Dpassword=******** -Dempty.password= -p 8080' sh "$PM" 2>/dev/null)"
+    check "NC-01: pm_mask_args ($ma_sh) が値の中の password=/token=/--password= を伏せ、伏せ済み・空値・-p は保持" \
+      '[ -n "$ma_in" ] && ! grep -qF "zzLeak" <<<"$ma_in" && grep -qF -- "?user=u&password=********" <<<"$ma_in" && grep -qF -- "-Dx=a,token=********" <<<"$ma_in" && grep -qF -- "-Djboss.opts=--password=********" <<<"$ma_in" && grep -qF -- "-Dpassword=******** " <<<"$ma_in" && grep -qF -- "-Dempty.password= " <<<"$ma_in" && grep -qF -- "-p 8080" <<<"$ma_in"'
+  done
   mkdir -p "$T/jm"
   ( PM_W="$T/jm"; PM_JPID=123; pm_tool_exec() { shift; printf '%s\n' "$@"; }
     pm_jcmd_run_masked "$T/jcmd_masked.txt" '-Djavax.net.ssl.trustStorePassword=mysec --token rawtok -p 9990' )
