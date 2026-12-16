@@ -303,7 +303,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.6'
+$Version = '3.12.7'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -9912,6 +9912,10 @@ public static class PerfLeakAnalyzer {
         }
         public void CheckGzipTrailer() {
             if (!_verifyGzip) return;
+            // 複数メンバー gzip は ConcatGzipStream がメンバーごとに CRC32 / ISIZE を検証済みのため、
+            // 最終メンバーのトレーラーと全体を比べる単一メンバー前提の照合は行わない (3.12.7)
+            var concat = _s as ConcatGzipStream;
+            if (concat != null && concat.Members > 1) return;
             uint c = _crc;
             if (_gzipTail != null) {
                 if (BytesRead < _gzipTail.Length) throw new InvalidDataException("gzip の最終ブロックが途中で切れています");

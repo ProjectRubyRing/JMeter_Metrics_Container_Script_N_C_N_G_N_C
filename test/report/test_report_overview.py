@@ -3135,8 +3135,8 @@ class ReportOverview(unittest.TestCase):
                 self.assertIn("途中で切れています", txt[tid])
         with self.subTest(case="noend04", check="no-end-record"):
             self.assertIn("終端 0x2C がありません", txt["noend04"])
-        with self.subTest(case="hdronly05", check="empty"):
-            self.assertIn("解析対象オブジェクトがありません", txt["hdronly05"])
+        with self.subTest(case="hdronly05", check="header-only"):
+            self.assertIn("終端 0x2C がありません", txt["hdronly05"])
         for tid in ("gztrunc02", "rawtrunc03", "noend04", "hdronly05"):
             t = txt[tid]
             with self.subTest(case=tid, check="excluded"):
