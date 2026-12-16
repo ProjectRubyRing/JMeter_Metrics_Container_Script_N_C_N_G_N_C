@@ -3513,7 +3513,7 @@ function Get-ChartSheetLayout([string]$timeUnit, [int]$xTicks, [bool]$isTimeSeri
         }
     }
     return [pscustomobject]@{
-        Wide = $false; PerRow = 2; ChartCols = 9; TotalCols = 18; ChartRows = $CHART_ROWS; Zoom = 85; PagePt = $PAGE_PT
+        Wide = $false; PerRow = 1; ChartCols = 18; TotalCols = 18; ChartRows = $CHART_ROWS; Zoom = 85; PagePt = $PAGE_PT
     }
 }
 # 概況の行の高さ (9 ポイントの文字。列数に応じた幅で折り返しを見積もる)
@@ -3558,7 +3558,7 @@ function Write-ChartsSheet([System.IO.Compression.ZipArchive]$zip, [int]$sheetId
         if ($n -gt 0) { $brk += '<brk id="' + $r + '" max="16383" man="1"/>'; $nbrk++; $used = 0 }
         $r++
         [void]$sb.Append((Row $r (StrC ('A' + $r) ('■ ' + $sec.Title) $S_HEAD) 21)); $used += 21
-        # 通常は 2 つずつ横に並べ (A～I 列・J～R 列)、1時間単位と長期間 (24 時間超) は横広 1 列で配置する。グラフのすぐ下の行に概況を載せる
+        # 常に横 1 段組 (1 行に 1 グラフ)。通常は A～R 列の 18 列幅、1時間単位と長期間 (24 時間超) は期間に応じてさらに横広にする。グラフのすぐ下の行に概況を載せる
         for ($k = 0; $k -lt $sec.Charts.Count; $k += $perRow) {
             $pair = @()
             for ($p = 0; $p -lt $perRow -and ($k + $p) -lt $sec.Charts.Count; $p++) { $pair += $sec.Charts[$k + $p] }

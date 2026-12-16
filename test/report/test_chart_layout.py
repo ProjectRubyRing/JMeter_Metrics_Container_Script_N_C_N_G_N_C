@@ -56,7 +56,7 @@ def execute(root, out, unit, recorded=True, env=None):
 
 
 class ChartLayout(unittest.TestCase):
-    def check_book(self, path, cols, chart_cols, samples=None, min_intervals=0, same_units=None, expect_thinned=False):
+    def check_book(self, path, cols, wide, samples=None, min_intervals=0, same_units=None, expect_thinned=False):
         with ZipFile(path) as z:
             wb = ET.fromstring(z.read("xl/workbook.xml"))
             i = next(i for i, s in enumerate(wb.findall("m:sheets/m:sheet", NS), 1) if "グラフ" == s.get("name"))
@@ -84,9 +84,9 @@ class ChartLayout(unittest.TestCase):
                     return int(anchor.findtext(f"x:{point}/x:{axis}", namespaces=NS))
                 x1, x2, y1, y2 = (coord("from", "col"), coord("to", "col"),
                                   coord("from", "row"), coord("to", "row"))
-                self.assertIn(x1, (0,) if chart_cols == cols else (0, chart_cols))
-                self.assertEqual(x2 - x1, chart_cols)
-                expected_height = 15 if chart_cols != cols else (22 if cols >= 36 else (20 if cols >= 30 else 16))
+                self.assertEqual(x1, 0)  # always a single column
+                self.assertEqual(x2 - x1, cols)
+                expected_height = 15 if (cols == 18 and not wide) else (22 if cols >= 36 else (20 if cols >= 30 else 16))
                 self.assertEqual(y2 - y1, expected_height)
                 self.assertLess(y2 + 1, int(end[2]))
                 self.assertFalse(any(y1 < b <= y2 for b in breaks))
@@ -113,7 +113,7 @@ class ChartLayout(unittest.TestCase):
                 hi = float(time_axis.find("c:scaling/c:max", NS).get("val"))
                 fmt = time_axis.find("c:numFmt", NS).get("formatCode")
                 axes.add((actual, lo, hi, fmt))
-                self.assertEqual(time_axis.find("c:majorGridlines", NS) is not None, chart_cols == cols)
+                self.assertEqual(time_axis.find("c:majorGridlines", NS) is not None, wide)
                 intervals = round((hi - lo) / actual)
                 self.assertLessEqual(intervals, min(36, cols))
                 self.assertGreaterEqual(intervals, min_intervals)
@@ -137,7 +137,7 @@ class ChartLayout(unittest.TestCase):
             root = Path(raw)
             fixtures(root / "in", [("fallback", 24 * 3600 + 1800, start, 7)])
             execute(root / "in", root / "out", "auto", recorded=False, env=dict(os.environ, TZ="America/New_York"))
-            self.check_book(next((root / "out").rglob("perf_report_*_fallback.xlsx")), 22, 22, 7)
+            self.check_book(next((root / "out").rglob("perf_report_*_fallback.xlsx")), 22, True, 7)
 
     def test_width_and_tick_density(self):
         start = int(datetime(2026, 12, 31, 6, 23, 41, tzinfo=timezone.utc).timestamp())
@@ -158,10 +158,10 @@ class ChartLayout(unittest.TestCase):
             for name, _, _, samples, cols in cases:
                 with self.subTest(unit="auto", name=name):
                     path = next(out.rglob(f"perf_report_*_{name}.xlsx"))
-                    _, _, _, fmt = self.check_book(path, cols, cols if cols > 18 else 9, samples)
+                    _, _, _, fmt = self.check_book(path, cols, cols > 18, samples)
                     if name == "week":
                         self.assertIn("yy/", fmt)
-            self.check_book(next(out.rglob("perf_summary_*.xlsx")), 18, 9)
+            self.check_book(next(out.rglob("perf_summary_*.xlsx")), 18, False)
             for unit in ("1h", "3h", "6h", "12h"):
                 suite = [cases[0], cases[-1]]
                 out = generate(suite, unit)
@@ -170,9 +170,9 @@ class ChartLayout(unittest.TestCase):
                         path = next(out.rglob(f"perf_report_*_{name}.xlsx"))
                         fixed = int(unit[:-1])
                         if name == "short":
-                            self.check_book(path, 18, 18 if unit == "1h" else 9, samples, same_units=fixed)
+                            self.check_book(path, 18, unit == "1h", samples, same_units=fixed)
                         else:
-                            actual, lo, hi, _ = self.check_book(path, 36, 36, samples, min_intervals=8,
+                            actual, lo, hi, _ = self.check_book(path, 36, True, samples, min_intervals=8,
                                                                 expect_thinned=True)
                             self.assertAlmostEqual((actual * 24 / fixed) % 1, 0, places=6)
                             self.assertGreaterEqual((hi - lo) * 24, 720)
