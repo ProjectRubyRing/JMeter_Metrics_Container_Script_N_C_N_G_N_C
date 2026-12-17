@@ -159,8 +159,8 @@
     グラフの横軸 (時間軸) の目盛り間隔を指定します (データは元の計測間隔のまま描画します)。
     指定できる値: auto (既定・期間に応じて自動設定) / 1h (1時間単位) / 3h (3時間単位) / 6h (6時間単位) / 12h (12時間単位)。
     1 / 3 / 6 / 12 や 1時間 / 3時間 / 6時間 / 12時間 の表記も受け付けます。
-    1h (1時間単位) を指定した場合は、目盛りや推移を見やすくするためグラフシートを横広の 1 列レイアウトに調整します。
-    また、出力対象期間が 24 時間を超える場合は、時間単位によらず横広の 1 列レイアウトにし、期間に応じて横幅 (22～36 列) を広げます。
+    グラフシートは常に 1 列レイアウト (既定 18 列幅) で出力します。
+    1h (1時間単位) を指定した場合や、出力対象期間が 24 時間を超える場合は、期間に応じて横幅をさらに広げ (22～36 列)、横軸に縦の目盛り線を追加します。
     目盛りが横幅に収まらない場合は間隔を広げ、実際の間隔をシート冒頭に表示します。計測点はそのままです。
 
 .PARAMETER SummaryFrom
@@ -2317,43 +2317,52 @@ function New-TempDir() {
     return $tmp
 }
 # アーカイブを新しい一時ディレクトリに展開して、そのディレクトリを返す
+function Format-WinArg([string]$a) {
+    if ($null -eq $a) { return '""' }
+    if ($a.Length -gt 0 -and $a -notmatch '[\s"]') { return $a }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    for ($i = 0; $i -lt $a.Length; $i++) {
+        $ch = $a[$i]
+        if ($ch -eq '\') {
+            $bs++
+        } elseif ($ch -eq '"') {
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2); $bs = 0 }
+            [void]$sb.Append('\"')
+        } else {
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs); $bs = 0 }
+            [void]$sb.Append($ch)
+        }
+    }
+    if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
 function Expand-PerfArchive([string]$file) {
     $tmp = New-TempDir
     if ([IO.Path]::GetFileName($file).ToLowerInvariant().EndsWith('.zip')) {
-        if ($MemoryLeakAnalysis) {
-            [IO.Compression.ZipFile]::ExtractToDirectory($file, $tmp)
-        } else {
-            # メモリリーク分析を実行しない場合は大容量の .hprof / .hprof.gz の一時展開を省く
-            $za = [IO.Compression.ZipFile]::OpenRead($file)
-            try {
-                $hasHprof = $false
-                foreach ($e in $za.Entries) {
-                    $el = $e.Name.ToLowerInvariant()
-                    if ($el.EndsWith('.hprof') -or $el.EndsWith('.hprof.gz')) { $hasHprof = $true; break }
-                }
-                if (-not $hasHprof) {
-                    $za.Dispose(); $za = $null
-                    [IO.Compression.ZipFile]::ExtractToDirectory($file, $tmp)
+        # 全エントリに対してパス正規化と ZipSlip 防止検査を統一適用する。
+        # メモリリーク分析を実行しない場合は大容量の .hprof / .hprof.gz の一時展開を省く。
+        $za = [IO.Compression.ZipFile]::OpenRead($file)
+        try {
+            $baseFull = ([IO.Path]::GetFullPath($tmp)).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+            foreach ($e in $za.Entries) {
+                $el = $e.Name.ToLowerInvariant()
+                if ((-not $MemoryLeakAnalysis) -and ($el.EndsWith('.hprof') -or $el.EndsWith('.hprof.gz'))) { continue }
+                $rel = $e.FullName.Replace('/', [IO.Path]::DirectorySeparatorChar).Replace('\', [IO.Path]::DirectorySeparatorChar).TrimStart([IO.Path]::DirectorySeparatorChar)
+                if ($rel -eq '') { continue }
+                $dest = [IO.Path]::GetFullPath((Join-Path $tmp $rel))
+                if (-not $dest.StartsWith($baseFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                if ([string]::IsNullOrEmpty($e.Name)) {
+                    [void][IO.Directory]::CreateDirectory($dest)
                 } else {
-                    $baseFull = ([IO.Path]::GetFullPath($tmp)).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-                    foreach ($e in $za.Entries) {
-                        $el = $e.Name.ToLowerInvariant()
-                        if ($el.EndsWith('.hprof') -or $el.EndsWith('.hprof.gz')) { continue }
-                        $rel = $e.FullName.Replace('/', [IO.Path]::DirectorySeparatorChar).TrimStart([IO.Path]::DirectorySeparatorChar)
-                        if ($rel -eq '') { continue }
-                        $dest = [IO.Path]::GetFullPath((Join-Path $tmp $rel))
-                        if (-not $dest.StartsWith($baseFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
-                        if ([string]::IsNullOrEmpty($e.Name)) {
-                            [void][IO.Directory]::CreateDirectory($dest)
-                        } else {
-                            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
-                            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
-                        }
-                    }
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
                 }
-            } finally {
-                if ($null -ne $za) { $za.Dispose() }
             }
+        } finally {
+            if ($null -ne $za) { $za.Dispose() }
         }
     } else {
         $tarExe = 'tar'
@@ -2386,7 +2395,7 @@ function Test-PackTarName([string]$arcName, [string]$parentLeaf) {
 function Read-TarEntryBytes([string]$tarExe, [string]$arcPath, [string]$entryName) {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $tarExe
-    $psi.Arguments = '-xOf "' + $arcPath.Replace('"', '\"') + '" "' + $entryName.Replace('"', '\"') + '"'
+    $psi.Arguments = '-xOf ' + (Format-WinArg $arcPath) + ' -- ' + (Format-WinArg $entryName)
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -2407,7 +2416,7 @@ function Read-TarEntryBytes([string]$tarExe, [string]$arcPath, [string]$entryNam
 function List-TarEntries([string]$tarExe, [string]$arcPath) {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $tarExe
-    $psi.Arguments = '-tf "' + $arcPath.Replace('"', '\"') + '"'
+    $psi.Arguments = '-tf ' + (Format-WinArg $arcPath)
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -2448,7 +2457,7 @@ function Compare-PackIdentity($metaA, $metaB, $trA, $trB, [bool]$hasMetaA, [bool
 function Get-TarEntrySha256([string]$tarExe, [string]$arcPath, [string]$entryName) {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $tarExe
-    $psi.Arguments = '-xOf "' + $arcPath.Replace('"', '\"') + '" "' + $entryName.Replace('"', '\"') + '"'
+    $psi.Arguments = '-xOf ' + (Format-WinArg $arcPath) + ' -- ' + (Format-WinArg $entryName)
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -3297,7 +3306,7 @@ function Chart-Xml($ch, [int]$n) {
     $i = 0; foreach ($s in $ch.Series) { $plot += Ser-Sc $i $s; $i++ }
     $plot += '<c:axId val="' + $ax1 + '"/><c:axId val="' + $ax2 + '"/></c:scatterChart>'
     # X (時刻)。横広表示 (1時間単位・長期間) では縦の目盛り線を入れて時刻を追いやすくする
-    $xGrid = $(if ($script:ChartTimeUnitEff -eq '1h' -or $script:ChartWide) { $GRID } else { '' })
+    $xGrid = $(if ($script:ChartWide) { $GRID } else { '' })
     $plot += '<c:valAx><c:axId val="' + $ax1 + '"/><c:scaling><c:orientation val="minMax"/>' + $script:XSCL + '</c:scaling><c:delete val="0"/><c:axPos val="b"/>' + $xGrid
     $plot += '<c:numFmt formatCode="' + (X $script:XFMT) + '" sourceLinked="0"/><c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="low"/>' + $AXLN + (Tx-Pr 800 '-2700000')
     $plot += '<c:crossAx val="' + $ax2 + '"/><c:crosses val="min"/><c:crossBetween val="midCat"/>' + $(if ($script:XMAJ -ne '') { '<c:majorUnit val="' + $script:XMAJ + '"/>' } else { '' }) + '</c:valAx>'
@@ -3517,7 +3526,7 @@ function Get-ChartSheetLayout([string]$timeUnit, [int]$xTicks, [bool]$isTimeSeri
     }
 }
 # 概況の行の高さ (9 ポイントの文字。列数に応じた幅で折り返しを見積もる)
-function Desc-Ht([string]$s, [int]$cols = 9) {
+function Desc-Ht([string]$s, [int]$cols = 18) {
     if ([string]::IsNullOrEmpty($s)) { return 0 }
     $l = 0
     $lineUnits = ($cols * 9.5) * 1.25
@@ -3531,7 +3540,13 @@ function Write-ChartsSheet([System.IO.Compression.ZipArchive]$zip, [int]$sheetId
     if ($isTimeSeries -and $script:XMAJ -ne '') {
         if ($lay.Wide) { X-Scale -maxIntervals ([Math]::Min(36, [int]$lay.ChartCols)) }
         $actualHrs = [double]::Parse($script:XMAJ, $Inv) * 24
-        $actual = if ($actualHrs -lt 1) { (NumTxt ($actualHrs * 60)) + '分' } else { (NumTxt $actualHrs) + '時間' }
+        $actual = if ($actualHrs -lt 1) {
+            (NumTxt ($actualHrs * 60)) + '分'
+        } elseif ($actualHrs -ge 24 -and [Math]::Abs(($actualHrs / 24.0) - [Math]::Round($actualHrs / 24.0)) -lt 1e-6) {
+            (NumTxt ([Math]::Round($actualHrs / 24.0))) + '日'
+        } else {
+            (NumTxt $actualHrs) + '時間'
+        }
         $note += ' 横軸の実際の目盛り間隔: ' + $actual + '。'
         if ($script:XSpaced) { $note += ' ラベルが過密になるため目盛りだけを間引きました。記録した計測点は間引きません。' }
     }
@@ -3867,7 +3882,7 @@ function Convert-Jfr([string]$dir, [string]$interval) {
     $jd = Join-Path $dir 'jfr'
     $src = Join-Path $jd 'PerfJfrCsv.java'
     if (-not (Test-Path -LiteralPath $src)) { Write-Warning "JFR の変換プログラムがありません: $src"; return $null }
-    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.3.1 が書いたものと同じか確かめる
+    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.3.3 が書いたものと同じか確かめる
     $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
     if ($JfrJavaSha256 -notcontains $hash) {
         Write-Warning ("$src が $JfrJavaFrom の PerfJfrCsv.java と一致しません (SHA-256 $hash)。安全のため変換しません。コンテナで perf-metrics.sh jfr-csv を実行してください")
@@ -4017,25 +4032,41 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $script:FromEpoch = [double]::MinValue; $script:ToEpoch = [double]::MaxValue
     foreach ($pair in @(@($From, 'FromEpoch', '-From'), @($To, 'ToEpoch', '-To'))) {
         if ($pair[0] -eq '') { continue }
-        try {
-            $dt = [DateTime]::Parse($pair[0], $Inv)
-        } catch {
-            throw ("{0} の日時を解釈できません: {1} （例: 2026-10-24 10:00:00）" -f $pair[2], $pair[0])
-        }
-        if ($UseRecordedTime) {
-            $spanDt = $dt - [DateTime]'1970-01-01'
-            if (($spanDt.Ticks % [TimeSpan]::TicksPerMillisecond) -eq 0) {
-                $ep = ([Math]::Round($spanDt.TotalMilliseconds) - ([double]$script:RecOffset * 1000.0)) / 1000.0
-            } else {
-                $ep = $spanDt.TotalSeconds - $script:RecOffset
+        $rawBound = $pair[0].Trim()
+        $hasExplicitTz = ($rawBound -match '(?:[Zz]|[+-]\d{2}:?\d{2})$')
+        if ($hasExplicitTz) {
+            try {
+                $dto = [DateTimeOffset]::Parse($rawBound, $Inv, [Globalization.DateTimeStyles]::RoundtripKind)
+            } catch {
+                throw ("{0} の日時を解釈できません: {1} （例: 2026-10-24 10:00:00）" -f $pair[2], $pair[0])
             }
-        } else {
-            $dto = [DateTimeOffset]::new($dt, [TimeZoneInfo]::Local.GetUtcOffset($dt))
             $spanUtc = $dto.UtcDateTime - [DateTime]'1970-01-01'
             if (($spanUtc.Ticks % [TimeSpan]::TicksPerMillisecond) -eq 0) {
                 $ep = [Math]::Round($spanUtc.TotalMilliseconds) / 1000.0
             } else {
                 $ep = $spanUtc.TotalSeconds
+            }
+        } else {
+            try {
+                $dt = [DateTime]::Parse($rawBound, $Inv)
+            } catch {
+                throw ("{0} の日時を解釈できません: {1} （例: 2026-10-24 10:00:00）" -f $pair[2], $pair[0])
+            }
+            if ($UseRecordedTime) {
+                $spanDt = $dt - [DateTime]'1970-01-01'
+                if (($spanDt.Ticks % [TimeSpan]::TicksPerMillisecond) -eq 0) {
+                    $ep = ([Math]::Round($spanDt.TotalMilliseconds) - ([double]$script:RecOffset * 1000.0)) / 1000.0
+                } else {
+                    $ep = $spanDt.TotalSeconds - $script:RecOffset
+                }
+            } else {
+                $dto = [DateTimeOffset]::new($dt, [TimeZoneInfo]::Local.GetUtcOffset($dt))
+                $spanUtc = $dto.UtcDateTime - [DateTime]'1970-01-01'
+                if (($spanUtc.Ticks % [TimeSpan]::TicksPerMillisecond) -eq 0) {
+                    $ep = [Math]::Round($spanUtc.TotalMilliseconds) / 1000.0
+                } else {
+                    $ep = $spanUtc.TotalSeconds
+                }
             }
         }
         Set-Variable -Scope Script -Name $pair[1] -Value ([double]$ep)
@@ -9639,7 +9670,7 @@ public static class PerfLeakAnalyzer {
         "reactor.", "kotlin.", "scala.", "groovy.", "com.ibm.", "org.jdom.",
         "org.jaxen.", "org.joda.", "org.mapstruct.", "org.mybatis.", "org.ehcache.",
         "net.sf.", "org.h2.", "org.hsqldb.", "com.microsoft.sqlserver.", "com.mchange.",
-        "org.codehaus.", "io.grpc.", "io.swagger.", "io.github.", "org.snakeyaml."
+        "io.grpc.", "io.swagger.", "io.github.", "org.snakeyaml."
     };
 
     public static string DecodeClassName(string raw) {
@@ -10914,13 +10945,27 @@ public static class PerfLeakAnalyzer {
                 // Track static field node edges and large collections
                 List<int> colNodes = new List<int>(1024);
 
-                // Add GC Root edges (sorted so higher-priority roots come first in BFS; note forward-star reverses push order, so push lowest priority first!)
-                roots.Sort(delegate(RootEntry a, RootEntry b) { return RootPriority(b.Kind).CompareTo(RootPriority(a.Kind)); });
-                HashSet<int> rootedNodes = new HashSet<int>();
+                // Deduplicate GC Roots per node keeping highest priority (smallest RootPriority),
+                // then push lowest priority first because forward-star reverses push order for BFS.
+                Dictionary<int, byte> bestRootKind = new Dictionary<int, byte>();
                 for (int i = 0; i < roots.Count; i++) {
                     int ni = idToNode.GetOrDefault(roots[i].ObjId, 0);
-                    if (ni > 0 && rootedNodes.Add(ni)) {
-                        addEdge(0, ni, internField(RootKindLabel(roots[i].Kind)));
+                    if (ni <= 0) continue;
+                    byte curKind;
+                    if (!bestRootKind.TryGetValue(ni, out curKind) || RootPriority(roots[i].Kind) < RootPriority(curKind)) {
+                        bestRootKind[ni] = roots[i].Kind;
+                    }
+                }
+                List<KeyValuePair<int, byte>> dedupRoots = new List<KeyValuePair<int, byte>>(bestRootKind);
+                dedupRoots.Sort(delegate(KeyValuePair<int, byte> a, KeyValuePair<int, byte> b) {
+                    int c = RootPriority(b.Value).CompareTo(RootPriority(a.Value));
+                    return c != 0 ? c : b.Key.CompareTo(a.Key);
+                });
+                HashSet<int> rootedNodes = new HashSet<int>();
+                for (int i = 0; i < dedupRoots.Count; i++) {
+                    int ni = dedupRoots[i].Key;
+                    if (rootedNodes.Add(ni)) {
+                        addEdge(0, ni, internField(RootKindLabel(dedupRoots[i].Value)));
                     }
                 }
                 // ClassLoader -> loaded Class edges (and bootstrap classes rooted from SuperRoot)
@@ -11984,7 +12029,7 @@ function Find-LeakAnalysisFiles([string]$dir) {
                 $parse = [PerfLeakAnalyzer]::ParseHistogram($fi.FullName)
                 $histos.Add([pscustomobject]@{
                     Kind = 'ヒストグラム'; Path = $fi.FullName; Name = $dispName; SizeBytes = $fi.Length
-                    ExplicitRole = $role; Time = $tm; Meta = $m; Valid = [bool]$parse.Valid; Error = [string]$parse.Warning; SelectedRole = ''; RoleNote = ''
+                    ExplicitRole = $role; Time = $tm; Meta = $m; Valid = [bool]$parse.Valid; Error = [string]$parse.Warning; Parsed = $parse; SelectedRole = ''; RoleNote = ''
                 })
             } elseif ($cand -eq 'hprof') {
                 $hdr = [PerfLeakAnalyzer]::ReadHprofHeader($fi.FullName)
@@ -12102,12 +12147,12 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     $hb = $null; $ha = $null
     if ($null -ne $found.HistoPair.Before) {
         Write-Info ('メモリリーク調査: ヒストグラム (テスト前) を読み込み中: ' + $found.HistoPair.Before.Name)
-        $hb = [PerfLeakAnalyzer]::ParseHistogram($found.HistoPair.Before.Path)
+        $hb = $(if ($null -ne $found.HistoPair.Before.PSObject.Properties['Parsed'] -and $null -ne $found.HistoPair.Before.Parsed) { $found.HistoPair.Before.Parsed } else { [PerfLeakAnalyzer]::ParseHistogram($found.HistoPair.Before.Path) })
         if ($hb.Warning -ne '') { $warns.Add($found.HistoPair.Before.Name + ': ' + $hb.Warning) }
     }
     if ($null -ne $found.HistoPair.After) {
         Write-Info ('メモリリーク調査: ヒストグラム (テスト後) を読み込み中: ' + $found.HistoPair.After.Name)
-        $ha = [PerfLeakAnalyzer]::ParseHistogram($found.HistoPair.After.Path)
+        $ha = $(if ($null -ne $found.HistoPair.After.PSObject.Properties['Parsed'] -and $null -ne $found.HistoPair.After.Parsed) { $found.HistoPair.After.Parsed } else { [PerfLeakAnalyzer]::ParseHistogram($found.HistoPair.After.Path) })
         if ($ha.Warning -ne '') { $warns.Add($found.HistoPair.After.Name + ': ' + $ha.Warning) }
     }
     $hasHistoBefore = ($null -ne $hb -and $hb.Valid)
@@ -12268,7 +12313,8 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
         foreach ($k in $sbMap.Keys) { [void]$sKeys.Add($k) }
         foreach ($k in $saMap.Keys) { [void]$sKeys.Add($k) }
         foreach ($sk in $sKeys) {
-            $b = $sbMap[$sk]; $a = $saMap[$sk]
+            $b = $(if ($sbMap.ContainsKey($sk)) { $sbMap[$sk] } else { $null })
+            $a = $(if ($saMap.ContainsKey($sk)) { $saMap[$sk] } else { $null })
             $ref = $(if ($null -ne $a) { $a } else { $b })
             $rb = $(if ($beforeGraph -and $null -ne $b) { [long]$b.RetainedBytes } else { $null })
             $ra = $(if ($afterGraph -and $null -ne $a) { [long]$a.RetainedBytes } else { $null })
@@ -12288,14 +12334,16 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     # ---- 4. Large Collections Diff (HPROF) ----
     $colDiff = New-Object System.Collections.Generic.List[object]
     if ($hasHprofAny) {
-        $cbMap = @{}; $caMap = @{}
+        $cbMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $caMap = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         if ($hasHprofBefore) { foreach ($co in $db.LargeCollections) { $cbMap[$co.Key] = $co } }
         if ($hasHprofAfter) { foreach ($co in $da.LargeCollections) { $caMap[$co.Key] = $co } }
         $cKeys = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::Ordinal)
         foreach ($k in $cbMap.Keys) { [void]$cKeys.Add($k) }
         foreach ($k in $caMap.Keys) { [void]$cKeys.Add($k) }
         foreach ($ck in $cKeys) {
-            $b = $cbMap[$ck]; $a = $caMap[$ck]
+            $b = $(if ($cbMap.ContainsKey($ck)) { $cbMap[$ck] } else { $null })
+            $a = $(if ($caMap.ContainsKey($ck)) { $caMap[$ck] } else { $null })
             $ref = $(if ($null -ne $a) { $a } else { $b })
             $eb = $(if ($null -ne $b) { [int]$b.ElementCount } else { $null })
             $ea = $(if ($null -ne $a) { [int]$a.ElementCount } else { $null })
@@ -12474,14 +12522,24 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
 
     # (c) Suspects from Oversized Collections (especially ThreadLocal / non-static owners!)
     foreach ($co in $colDiff) {
-        if (-not $useHprofScore -or ($hasHprofPair -and $null -eq $co.ElemDelta -and $null -eq $co.RetDelta)) { continue }
-        $singleElem = $(if ($hasHprofAfter) { [int]$co.ElemAfter } else { [int]$co.ElemBefore })
-        $ed = $(if ($hasHprofPair) { [int]$co.ElemDelta } else { $singleElem })
-        $rdMB = $(if ($hasHprofPair -and $null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } elseif ($hasHprofBefore -and $null -ne $co.RetBefore) { [double]$co.RetBefore / $mb } else { 0.0 })
+        if (-not $useHprofScore) { continue }
         if ($co.OwnerLabel.StartsWith('[Static] ', [StringComparison]::Ordinal)) { continue } # already covered by Static Retainers
         $isTl = ($co.OwnerLabel -match 'ThreadLocal' -or $co.PathToRoot -match 'ThreadLocal')
         $isAppOrMw = ($co.OwnerOrigin -ne 'JDK / 配列' -or $isTl)
         if (-not $isAppOrMw) { continue }
+        if ($hasHprofPair -and $null -eq $co.ElemDelta -and $null -eq $co.RetDelta) {
+            $raMB = $(if ($null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } else { 0.0 })
+            $eaVal = $(if ($null -ne $co.ElemAfter) { [int]$co.ElemAfter } else { 0 })
+            if ($graphPair -and ($raMB -ge 2.0 -or ($isTl -and $eaVal -ge 500) -or $eaVal -ge 2000)) {
+                $kindLbl = $(if ($isTl) { 'ThreadLocal 保持（増分未計測）' } else { '肥大化コレクション（増分未計測）' })
+                $det = '【保持元】' + $co.PathToRoot + '（After 要素数: ' + (N0 $eaVal) + ' 件、保持サイズ: 約 ' + (N2 $raMB) + ' MiB 推定）。Before で同じキーを確認できないため増分は未計測です。'
+                Add-LeakSuspect ('col|' + $co.Key) 2 $kindLbl ($co.OwnerLabel + ' (' + $co.CollectionType + ')') $co.OwnerProgram $null $null $null $det
+            }
+            continue
+        }
+        $singleElem = $(if ($hasHprofAfter) { [int]$co.ElemAfter } else { [int]$co.ElemBefore })
+        $ed = $(if ($hasHprofPair) { [int]$co.ElemDelta } else { $singleElem })
+        $rdMB = $(if ($hasHprofPair -and $null -ne $co.RetDelta) { [double]$co.RetDelta / $mb } elseif ($hasHprofAfter -and $null -ne $co.RetAfter) { [double]$co.RetAfter / $mb } elseif ($hasHprofBefore -and $null -ne $co.RetBefore) { [double]$co.RetBefore / $mb } else { 0.0 })
         $lv = 0
         if ($hasHprofPair) {
             if ($rdMB -ge 10.0 -or ($ed -ge 5000 -and $rdMB -ge 1.0)) { $lv = 3 }
@@ -18577,7 +18635,7 @@ function New-ReportOptionsForm($selectedZips, $agg, [hashtable]$state, [string]$
     # --- 7. -ChartTimeUnit ---
     $g7 = New-OptGroup '7. グラフ横軸の時間単位 (-ChartTimeUnit)'
     $l7 = New-Object System.Windows.Forms.Label
-    $l7.Text = "グラフの横軸（時間軸）の目盛り間隔を選択してください（データは元の計測間隔のまま描画します）。`n※ 1時間単位、または対象期間が24時間超の場合は横広の1列表示です。目盛りが多いときは間隔だけを広げます。"
+    $l7.Text = "グラフの横軸（時間軸）の目盛り間隔を選択してください（データは元の計測間隔のまま描画します）。`n※ グラフは常に1列表示です（1時間単位または24時間超はさらに横幅を拡大）。目盛りが多いときは間隔だけを広げます。"
     $l7.AutoSize = $true
     [void]$g7.Inner.Controls.Add($l7)
     $fl7 = New-FlowRow
