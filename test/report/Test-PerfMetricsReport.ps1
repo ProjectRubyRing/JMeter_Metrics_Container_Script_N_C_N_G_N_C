@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Regression test for report/New-PerfMetricsReport.ps1 (Windows PowerShell 5.1 / PowerShell 7).
 
@@ -851,7 +851,7 @@ try {
         $tsDr = $tsChk.Docs['xl/drawings/drawing1.xml'].OuterXml
         $tsToCols = @([regex]::Matches($tsDr, '<xdr:to><xdr:col>(\d+)</xdr:col>') | ForEach-Object { [int]$_.Groups[1].Value } | Select-Object -Unique | Sort-Object)
         Ok ($tsChk.Problems.Count -eq 0 -and $tsAxBad.Count -eq 0 -and $tsChk.Charts -gt 0) ('tiny-gcr perf_summary has valid chart XML (no NaN / majorUnit=0) and readable Y axes (' + $tsChk.Charts + ' charts)' + $(if ($tsChk.Problems.Count) { ' ' + (($tsChk.Problems | Select-Object -First 3) -join '; ') } else { '' }))
-        Ok (($tsToCols -join ',') -eq '9,18') ('perf_summary keeps normal 2-column bar-chart layout even under -ChartTimeUnit 1h (to.col=' + ($tsToCols -join ',') + ')')
+        Ok (($tsToCols -join ',') -eq '18') ('perf_summary keeps standard 1-column 18-col bar-chart layout even under -ChartTimeUnit 1h (to.col=' + ($tsToCols -join ',') + ')')
     }
     if ($tinyReps.Count -gt 0) {
         $trPath = Find-OutputBook $oTiny $tinyReps[0]

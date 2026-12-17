@@ -594,11 +594,24 @@ EOF
     "$T/i2r/out" "$T/i2r/w" "$T/i2r/out/collector.log" "$T/i2r/out/jfr" > "$T/i2r/w/perf-metrics.state"
   printf '%s\n' "$KEEPPID" > "$T/i2r/w/proc.pid"
   printf '%s\n' "$KEEPST" > "$T/i2r/w/proc.start"
-  ( PERF_METRICS_ENABLED=true PERF_WORK_DIR="$T/i2r/w" PERF_OUTPUT_DIR="$T/i2r/out" PERF_COLLECTORS="proc,proc" PERF_JFR=false \
+  ( PERF_METRICS_ENABLED=true PERF_WORK_DIR="$T/i2r/w" PERF_OUTPUT_DIR="$T/i2r/out" PERF_COLLECTORS="proc proc" PERF_JFR=false \
       sh -c '. "$1"; pm_loop_proc() { sleep 30; }; perf_metrics_start' sh "$PM" >/dev/null 2>&1 )
   after_pid="$(cat "$T/i2r/w/proc.pid" 2>/dev/null || true)"
   kill "$KEEPPID" 2>/dev/null; wait "$KEEPPID" 2>/dev/null || true
-  check "I2: 重複 PERF_COLLECTORS でも再 start 時に稼働中の一致 PID を維持する" '[ "$after_pid" = "$KEEPPID" ]'
+  check "I2: 重複 PERF_COLLECTORS でも再 start 時に稼働中の一致 PID を維持する" \
+    '[ "$after_pid" = "$KEEPPID" ] && grep -q "既に実行中のため維持します: proc" "$T/i2r/out/collector.log" && ! grep -q "不明な値" "$T/i2r/out/collector.log"'
+  # 回帰: NC-01 (値内パスワードのマスク) & 空クォート保持 & pm_pack の "." 正規化
+  nc01_masked="$(pm_mask_args '-Djdbc.url=jdbc:mysql://db/app?user=u&password=RealSecret123&ssl=true')"
+  check "NC-01: pm_mask_args は値の中の password= も伏せる (グロブ *=******** 回帰)" \
+    'case "$nc01_masked" in *RealSecret123*) false ;; *"password=********"*) true ;; *) false ;; esac'
+  eq_masked="$(pm_mask_args '-Dempty.secret=""' "--db-password" "''" "-Dreal.secret=abc")"
+  eq_exp="-Dempty.secret=\"\" --db-password '' -Dreal.secret=********"
+  check "回帰: pm_mask_args は空クォート(\"\"/\'\')を伏せず実値のみ伏せる" '[ "$eq_masked" = "$eq_exp" ]'
+  mkdir -p "$T/pack_dot/task1/perf"
+  printf 'a,b\n1,2\n' > "$T/pack_dot/task1/perf/cpu_sched.csv"
+  dot_arc="$(cd "$T/pack_dot/task1/perf" && PERF_OUTPUT_DIR=. sh "$PM" pack 2>/dev/null || true)"
+  check "回帰: pm_pack に PERF_OUTPUT_DIR=. を渡しても正規化して親ディレクトリに正常作成する" \
+    '[ -n "$dot_arc" ] && [ -s "$dot_arc" ] && [ "$(dirname "$dot_arc")" = "$(cd "$T/pack_dot/task1" && pwd -P)" ]'
 
   # I5: rootfs_it_inner.sh の col_max / col_max_gt / col_max_ge / csv_cpu_env_result を各 $AWK で検証
   python3 - "$REPO/test/e2e/rootfs_it_inner.sh" "$T/i5_fn.sh" <<'PY'
