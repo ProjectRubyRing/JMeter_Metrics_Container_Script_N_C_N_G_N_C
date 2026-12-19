@@ -989,6 +989,13 @@ try {
                 $fs = $jl[$i].Split(','); $fs[$cF] = '2'; $fs[$cFt] = '0.800'; $jl[$i] = $fs -join ','
             }
             [IO.File]::WriteAllText($jp, (($jl -join "`n") + "`n"), $Utf8NoBom)
+            # Young and concurrent GCs also ran in this interval, so jstat LGCC cannot identify
+            # the Full GCs. Give one a recorded cause and leave the other unattributed.
+            $sample = $jl[15].Split(',')
+            $gcEpoch = $sample[[Array]::IndexOf($jh, 'epoch')]
+            $jfr = Join-Path $bDir 'jfr_gc.csv'
+            $fullEvent = "$($sample[0]),$gcEpoch,${gcEpoch}000,99999,G1Full,Allocation Failure,400,400,400,420,280,512"
+            [IO.File]::AppendAllText($jfr, $fullEvent + "`n", $Utf8NoBom)
             $dp = Join-Path $bDir 'cli_datasource.csv'; $dl = [IO.File]::ReadAllLines($dp, $Utf8NoBom); $dh = $dl[0].Split(',')
             $cBf = [Array]::IndexOf($dh, 'BlockingFailureCount')
             for ($i = 10; $i -lt $dl.Length; $i++) {
@@ -1026,6 +1033,8 @@ try {
         Ok ($iwX.Count -eq 4) ('intra-web: front + back combined into a single ECS service cross-cutting section (rows=' + $iwX.Count + ')')
         if ($iwX.Count -eq 4) {
             Ok (([string]$iwX[1]['B']).Contains($FRONTJ) -and ([string]$iwX[1]['B']).Contains($BACKJ) -and ([string]$iwX[1]['B']).Contains($PAIR_TAG) -and ([string]$iwX[1]['C']).StartsWith($SEV_HIGH) -and ([string]$iwX[1]['D']).Contains('Full GC')) 'intra-web JVM heap: covers front+back+paired task sum and escalates to HIGH on Full GC'
+            $unknown = U 0x539F, 0x56E0, 0x4E0D, 0x660E
+            Ok (([string]$iwX[1]['B']).Contains('Full GC 2 ') -and ([string]$iwX[1]['B']).Contains($unknown + ' 1 ')) 'intra-web JVM heap: only one of the two Full GCs has a recorded cause'
             Ok (([string]$iwX[2]['B']).Contains($FRONTJ) -and ([string]$iwX[2]['B']).Contains($BACKJ) -and ([string]$iwX[2]['C']).StartsWith($SEV_HIGH) -and ([string]$iwX[2]['D']).Contains($FAIL_TXT)) 'intra-web DB pool: covers front+back and escalates to HIGH on connection failure'
             Ok (([string]$iwX[3]['B']).Contains($PAIR_TAG) -and ([string]$iwX[3]['C']).StartsWith($SEV_HIGH) -and ([string]$iwX[3]['G']).Contains('ActiveProcessorCount')) 'intra-web CPU: checks paired task CPU sum vs task vCPU and escalates to HIGH'
         }

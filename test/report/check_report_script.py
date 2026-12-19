@@ -9,6 +9,7 @@
   - the thread-name groups of the report (C# ThreadGroup, used for top -H) are the same patterns, in the
     same order, as tgroup in perf-metrics.sh (PM_TGROUP_AWK, used for /proc and jcmd Thread.print)
   - the file is UTF-8 (BOM) with CRLF line endings
+  - both distribution patches carry the current collector byte for byte
 
 usage: python test/report/check_report_script.py
 """
@@ -43,6 +44,12 @@ if '\t' in s:
     problems.append('report: tab character at line %d' % (s[:s.index('\t')].count(nl) + 1))
 
 pm = io.open(PERF, encoding='utf-8').read()
+for patch_name in ('pin_method.patch', 'container_link_method.patch'):
+    with open(os.path.join(ROOT, 'patches', patch_name), 'rb') as patch:
+        part = patch.read().partition(b'+++ b/docker/base/perf-metrics.sh\n')[2].split(b'diff --git ', 1)[0]
+    rows = part.splitlines(keepends=True)[1:]
+    if not all(row.startswith(b'+') for row in rows) or b''.join(row[1:] for row in rows) != pm.encode('utf-8'):
+        problems.append('%s: collector differs from docker/base/perf-metrics.sh' % patch_name)
 a = pm.index("PM_JFR_JAVA='") + len("PM_JFR_JAVA='")
 b = pm.index(nl + "}'" + nl, a) + 2
 expect = hashlib.sha256((pm[a:b] + nl).encode('utf-8')).hexdigest().upper()

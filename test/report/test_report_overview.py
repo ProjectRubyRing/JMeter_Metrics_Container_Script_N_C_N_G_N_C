@@ -269,7 +269,7 @@ class ReportOverview(unittest.TestCase):
                 (1792800020, 0, "1009", 256 * 1048576, 40 * 1048576),
             ],
         )
-        self.assertIn("jboss-cli の取得に失敗した回が 2 回", text)
+        self.assertIn("jboss-cli によるデータ取得に 2 回失敗しました", text)
         self.assertNotIn("サーバーの状態が running 以外の回がありました", text)
         self.assertNotIn("server_state 列に JBoss EAP の正規状態", text)
         self.assertEqual(1, digest["metrics"]["f2"])
@@ -1021,7 +1021,8 @@ class ReportOverview(unittest.TestCase):
             "public class GcGen { public static void main(String[] a) throws Exception { "
             "byte[] b = new byte[4*1024*1024]; System.gc(); Thread.sleep(80); System.out.println(b.length); } }\n",
             encoding="utf-8")
-        subprocess.run(["javac", str(src_dir / "PerfJfrCsv.java"), str(src_dir / "GcGen.java")], check=True)
+        subprocess.run(["javac", "-encoding", "UTF-8", str(src_dir / "PerfJfrCsv.java"),
+                        str(src_dir / "GcGen.java")], check=True)
 
         j1 = work / "jvm1.jfr"
         j2 = work / "jvm2.jfr"
@@ -1051,6 +1052,21 @@ class ReportOverview(unittest.TestCase):
         # Confirm repo2 was skipped (only 1 row per (jvm_start_ms, gc_id))
         keys = [(row[-1], row[gc_rows[0].index("gc_id")]) for row in gc_rows[1:]]
         self.assertEqual(len(keys), len(set(keys)), f"duplicate GC rows: {keys}")
+
+        # An output name may already belong to a directory. Do not move it
+        # into the disposable staging tree or replace any of its siblings.
+        conflict = work / "conflict"
+        occupied = conflict / "jfr_summary.csv"
+        occupied.mkdir(parents=True)
+        (occupied / "keep").write_bytes(b"keep")
+        (conflict / "jfr_gc.csv").write_bytes(b"previous")
+        failed = subprocess.run(["java", "-cp", str(src_dir), "PerfJfrCsv", str(conflict), "10", str(jfr_dir)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(0, failed.returncode)
+        self.assertIn("jfr_summary.csv", failed.stderr)
+        self.assertEqual(b"keep", (occupied / "keep").read_bytes())
+        self.assertEqual(b"previous", (conflict / "jfr_gc.csv").read_bytes())
+        self.assertEqual({"jfr_gc.csv", "jfr_summary.csv"}, {path.name for path in conflict.iterdir()})
 
         # Corrupt JFR added -> exit 3 AND existing jfr_gc.csv preserved untouched
         prev_bytes = gc_csv.read_bytes()
@@ -1149,7 +1165,7 @@ class ReportOverview(unittest.TestCase):
         fake_repo = work / "repo"
         (fake_repo / "patches").mkdir(parents=True)
         shutil.copy2(repo / "patches/make_patches.py", fake_repo / "patches/make_patches.py")
-        for rel in ("docker/base/entrypoint.sh", "docker/base/perf-metrics.sh",
+        for rel in ("docker/base/Dockerfile", "docker/base/entrypoint.sh", "docker/base/perf-metrics.sh",
                     "docker/front/Dockerfile", "docker/back/Dockerfile", "ecs/taskdef-perf.example.jsonc"):
             dst = fake_repo / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1173,7 +1189,7 @@ class ReportOverview(unittest.TestCase):
         self.assertNotEqual(0, r2.returncode)
         # 3) broken anchor in base Dockerfile
         for prefix in (base / "pin_method", base):
-            for rel in ("docker/base/entrypoint.sh", "docker/front/Dockerfile",
+            for rel in ("docker/base/Dockerfile", "docker/base/entrypoint.sh", "docker/front/Dockerfile",
                         "docker/back/Dockerfile", "ecs/taskdef-perf.example.jsonc"):
                 dst = prefix / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)

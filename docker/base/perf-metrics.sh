@@ -133,7 +133,8 @@
 # 3.3.2: JFR 変換で時系列・ホットメソッド・競合・I/O・VM 操作・環境の集計を JVM (起動時刻) ごとに分ける
 #        (再起動をまたいでも混ざらない・上書きされない)。対象の CSV には末尾に jvm_start_ms 列が付く
 # 3.3.3: HPROF は通常の pack に含めず、明示指定時のみ権限を絞ったアーカイブに含める
-PERF_METRICS_VERSION="3.3.3"
+# 3.3.4: JFR 変換時に既存のディレクトリを保護し、復元に失敗した CSV を退避先に残す
+PERF_METRICS_VERSION="3.3.4"
 
 # --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 : "${PERF_METRICS_ENABLED:=false}"
@@ -3299,8 +3300,15 @@ public class PerfJfrCsv {
     }
 
     static void commit(Path stage, Path out) throws IOException {
-        Path bak = stage.resolve("bak");
-        Files.createDirectories(bak);
+        // ディレクトリやリンクを CSV として退避すると、後片付けで元のデータを失う。
+        for (String name : CSV_NAMES) {
+            Path dst = out.resolve(name);
+            if (!Files.notExists(dst, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(dst, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Not a regular CSV file: " + dst);
+            }
+        }
+        // stage は失敗時も削除されるため、復元が必要な旧 CSV は別ディレクトリへ移す。
+        Path bak = Files.createTempDirectory(out, ".jfr-backup-");
         List<String> backedUp = new ArrayList<>();
         List<String> moved = new ArrayList<>();
         try {
@@ -3316,17 +3324,23 @@ public class PerfJfrCsv {
                 moved.add(name);
             }
         } catch (IOException | RuntimeException ex) {
+            List<String> errors = new ArrayList<>();
             for (String name : moved) {
-                try { Files.deleteIfExists(out.resolve(name)); } catch (IOException ignored) { }
+                if (backedUp.contains(name)) continue;
+                try { Files.deleteIfExists(out.resolve(name)); }
+                catch (IOException | RuntimeException err) { errors.add(name + ": " + err); }
             }
             for (String name : backedUp) {
-                try {
-                    Path b = bak.resolve(name);
-                    if (Files.exists(b)) moveReplace(b, out.resolve(name));
-                } catch (IOException ignored) { }
+                try { moveReplace(bak.resolve(name), out.resolve(name)); }
+                catch (IOException | RuntimeException err) { errors.add(name + ": " + err); }
             }
+            if (!errors.isEmpty()) {
+                throw new IOException("CSV rollback failed: " + errors + ". Check backups in " + bak, ex);
+            }
+            Files.delete(bak);
             throw ex;
         }
+        deleteTree(bak);
     }
 
     static void deleteTree(Path root) {
@@ -3725,7 +3739,7 @@ pm_pack() {
     [ "${PERF_PACK_JFR:-false}" = true ] || set -- "$@" '--exclude=*.jfr'
     # 取得中に作るディレクトリや未完了ファイルは、明示指定時もパックに含めない。
     _pm_dump_glob='*.[hH][pP][rR][oO][fF]'
-    set -- "$@" '--exclude=.heap-capture-*'
+    set -- "$@" '--exclude=.heap-capture-*' '--exclude=.jfr-csv-*' '--exclude=.jfr-backup-*'
     for _pm_suffix in tmp partial part inprogress; do
         set -- "$@" "--exclude=${_pm_dump_glob}.${_pm_suffix}" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}"             "--exclude=${_pm_dump_glob}.${_pm_suffix}.*" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}.*"
     done

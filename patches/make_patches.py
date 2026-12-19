@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -124,47 +125,53 @@ def verify_patch_with_git(old_root, patch_path, label):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def commit_staged(pairs):
-    """(staged_path, final_path) の組をバックアップ付きで一括置換する。途中失敗時はロールバック。"""
-    pid = os.getpid()
-    backups = []
-    replaced = []
+def commit_staged(pairs, staged_tree, tree):
+    """両パッチと検証用ツリーの公開に失敗したら、置換済みのものを逆順に戻す。"""
+    if os.path.lexists(tree) and (os.path.islink(tree) or not os.path.isdir(tree)):
+        raise NotADirectoryError('出力先は通常のディレクトリを指定してください: ' + tree)
+    rollback = []
+    cleanup = []
     try:
-        for _, final in pairs:
-            if os.path.exists(final):
-                bak = '%s.bak.%d' % (final, pid)
-                shutil.copy2(final, bak)
-                backups.append((bak, final))
         for staged, final in pairs:
+            backup = None
+            if os.path.exists(final):
+                backup = final + '.bak.' + uuid.uuid4().hex
+                cleanup.append(backup)
+                shutil.copy2(final, backup)
             os.replace(staged, final)
-            replaced.append(final)
-    except Exception:
-        bak_map = {final: bak for bak, final in backups}
-        for final in reversed(replaced):
-            bak = bak_map.get(final)
-            if bak and os.path.exists(bak):
-                try:
-                    os.replace(bak, final)
-                except OSError:
-                    pass
-            elif os.path.exists(final):
-                try:
-                    os.remove(final)
-                except OSError:
-                    pass
-        for bak, _ in backups:
-            if os.path.exists(bak):
-                try:
-                    os.remove(bak)
-                except OSError:
-                    pass
-        raise
-    else:
-        for bak, _ in backups:
+            rollback.append((final, backup))
+
+        # 空でないディレクトリは直接置き換えられない。公開が済むまで元のツリーを残す。
+        if os.path.isdir(tree):
+            backup = tree + '.bak.' + uuid.uuid4().hex
+            os.replace(tree, backup)
+            rollback.append((tree, backup))
+            cleanup.append(backup)
+        os.replace(staged_tree, tree)
+    except BaseException as exc:
+        errors = []
+        for final, backup in reversed(rollback):
             try:
-                os.remove(bak)
-            except OSError:
-                pass
+                if backup is None:
+                    os.remove(final)
+                else:
+                    os.replace(backup, final)
+            except OSError as err:
+                if backup is not None:
+                    cleanup.remove(backup)
+                errors.append('%s (復元元: %s): %s' % (final, backup or '新規作成', err))
+        if errors:
+            raise RuntimeError('公開失敗後に復元できなかった出力: ' + ' / '.join(errors)) from exc
+        raise
+    finally:
+        for path in cleanup:
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                elif os.path.exists(path):
+                    os.remove(path)
+            except OSError as err:
+                print('不要になったバックアップを削除できません: %s: %s' % (path, err), file=sys.stderr)
 
 
 # ---- 0. 事前検証 (既存 .patch へ触れる前に両方のベースツリーを検査) ----
@@ -175,21 +182,19 @@ require_files(ROOT, FILES, 'このリポジトリ')
 require_files(pin_src, REQUIRED_BASE_FILES, 'pin_method')
 require_files(SRC, REQUIRED_BASE_FILES, 'container_link')
 
-pid = os.getpid()
+suffix = '.tmp.' + uuid.uuid4().hex
 pin_final = os.path.join(HERE, 'pin_method.patch')
 link_final = os.path.join(HERE, 'container_link_method.patch')
-pin_tmp = '%s.tmp.%d' % (pin_final, pid)
-link_tmp = '%s.tmp.%d' % (link_final, pid)
+pin_tmp = pin_final + suffix
+link_tmp = link_final + suffix
 dst = os.path.join(WORK, 'container_link')
-dst_tmp = '%s.tmp.%d' % (dst, pid)
+dst_tmp = dst + suffix
 
 try:
     # ---- 1. pin 方式 (正本) ----
     udiff(pin_src, ROOT, pin_tmp)
 
     # ---- 2. コンテナ専用リンク方式 (直下): 同じ変更を当てる ----
-    if os.path.exists(dst_tmp):
-        shutil.rmtree(dst_tmp)
     os.makedirs(WORK, exist_ok=True)
     shutil.copytree(os.path.join(SRC, 'docker'), os.path.join(dst_tmp, 'docker'))
     for rel in REQUIRED_BASE_FILES:
@@ -249,10 +254,7 @@ try:
     verify_patch_with_git(SRC, link_tmp, 'container_link_method.patch')
 
     # ---- 4. 両方成功したときだけ本番 .patch と container_link ツリーを置換 ----
-    commit_staged([(pin_tmp, pin_final), (link_tmp, link_final)])
-    if os.path.exists(dst):
-        shutil.rmtree(dst)
-    os.replace(dst_tmp, dst)
+    commit_staged([(pin_tmp, pin_final), (link_tmp, link_final)], dst_tmp, dst)
     print('wrote', pin_final)
     print('wrote', link_final)
     print('container_link tree:', dst)

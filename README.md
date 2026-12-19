@@ -13,7 +13,7 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.3)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.4)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -77,7 +77,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.3 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.4 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)
@@ -131,6 +131,9 @@ aws ecs execute-command --cluster <クラスター> --task <タスク ID> --cont
 | `perf-metrics.sh jfr-csv` | JFR を CSV (`jfr_*.csv`) に変換 (低い優先度で実行。試験の後に実行を推奨) |
 | `perf-metrics.sh stop` | 収集を止める (JFR は JBoss 側で記録を続ける) |
 | `perf-metrics.sh pack` | jfr-csv の後、perf/ を tar 1 ファイルにまとめる (.jfr は `PERF_PACK_JFR=true` のときだけ含める。作業ディレクトリ `.work` は含めない) |
+
+収集器 3.3.4 以降では、変換先の CSV と同名のディレクトリやシンボリックリンクがある場合、既存の出力を置き換える前に JFR の変換を中止します。
+書き込み中に失敗した場合は旧 CSV を復元します。復元できないときは、エラーに表示する `.jfr-backup-*` に未復元のファイルを残します。再変換する前に退避先と出力先の両方を確認してください。変換中の `.jfr-csv-*` と復元用の `.jfr-backup-*` は `pack` の対象外です。
 
 ヒープダンプ（`.hprof` / `.hprof.gz`）はアプリデータや資格情報を含むことがあるため、通常の `pack` から既定で除外します。意図的に回収するときだけ、承認済みの保管先・転送手段を確保し、`PERF_PACK_HPROF=true perf-metrics.sh pack` を使用してください。取得中のダンプは opt-in 時も除外されます。アーカイブやダンプを共有フォルダ・チケット・チャットへ添付しないでください。
 
@@ -258,7 +261,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
 | `-UseRecordedTime` | 時刻を PC のタイムゾーンに換算せず、コンテナで記録した時刻のまま表示する |
-| `-ConvertJfr` / `-JavaPath` | jfr_*.csv が無いとき、perf/jfr/ の .jfr を PC の JDK 17 以降で変換する (入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.3 のものと一致するときだけ実行) |
+| `-ConvertJfr` / `-JavaPath` | `perf/jfr/` の `.jfr` を PC の JDK 17 以降で一時フォルダーに変換し、収集済みの CSV より優先して使う。入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.4 のものと一致するときだけ実行する |
 | `-MaxRows` | 1 シートの最大行数 (既定 200000) |
 | `-Title` / `-Open` | タイトル / 作成後に Excel で開く |
 | `-ChartTimeUnit` | グラフ横軸 (時間軸) の目盛り間隔 (`auto` = 既定・自動 / `1h` = 1時間単位 / `3h` = 3時間単位 / `6h` = 6時間単位 / `12h` = 12時間単位。長期間で目盛りが過密になる場合は目盛りの間隔だけを広げ、実際の間隔をシート冒頭に記載。データは元の計測間隔のまま描画。グラフは常に 1 列レイアウト (既定 18 列幅) で出力し、`1h` 指定時や対象期間が 24 時間を超える場合は期間に応じて横幅を 22〜36 列へさらに広げ、横軸に縦の目盛り線を追加する) |
@@ -359,6 +362,15 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
   - **プログラム（ソースクラス）・パッケージ別 増加集計 / クラス別ヒストグラム前後比較**: 無名クラス・インナークラス (`$1`・`$$Lambda` 等) をソースクラス単位へ集約し、パッケージ別・クラス別のインスタンス数とバイト数の前後差分を表示します (複数 ClassLoader にまたがる同名クラス行も正しく合算)。
   - **ヒープダンプ解析（HPROF 1.0.2 / `.hprof.gz` 対応）**: 強参照グラフから Cooper-Harvey-Kennedy 法の Dominator Tree を構築し、保持サイズ (Retained Size) 上位オブジェクト・Static フィールド保持元・GC ルートからの最短参照経路 (`Path to GC Roots`)・増加クラスの直接参照元 (`クラス.フィールド`)・肥大化コレクション (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等のテスト前後要素数増減)・ClassLoader / 重複ロードクラスを抽出します (`WeakReference` / `SoftReference` の弱参照を除外しつつ `ThreadLocalMap$Entry.value` の強参照リークは維持)。250 万オブジェクト超の巨大ヒープダンプではメモリ上限付きのストリーミング解析モードへ自動切替します。
   - **サマリー・比較サマリー・項目説明書との連携**: 対象コンテナのサマリーに「メモリリーク分析結果（ヒストグラム・ヒープダンプ）」と所見・次の一手を追加し、複数タスクの比較サマリーにも「メモリリーク分析結果（対象コンテナ一覧）」を掲載します (`-SummaryFrom` の再出力でも保持)。項目説明書にも全セクション・全列の説明を収録します。
+
+**レポート 3.12.7 の修正**
+
+- **JFR だけの入力**　`-ConvertJfr` を指定すると、時系列 CSV がなくても `perf/jfr/PerfJfrCsv.java` と `jfr/` 以下の `.jfr` がそろっていれば、フォルダーと ZIP の両方で対象になります。変換プログラムの照合や変換に失敗し、代わりに使える時系列 CSV もない場合はエラーになります。
+- **タスクの識別**　`container.log_id` が空欄、`current`、`perf` の場合は、収集先または入力パスの `mid/<タスク ID>/` から ID を取得します。別タスクを同一タスクと見なして省略するのを防ぎます。
+- **時刻の読み込み**　日時に変換できない範囲の値は、入力の選別とレポート作成の両方で除外します。JFR の GC は `epoch_ms`、`epoch`、`timestamp` の順に、ほかの時系列は `epoch`、`timestamp` の順に有効な値を使います。どの列にも有効な時刻がない行は、読み込み時に警告して読み飛ばします。
+- **HTTP の集計**　「HTTP（リスナー別）」の「毎秒 平均」とグラフの概況では、増分が分かる区間のリクエスト合計を、その区間の合計秒数で割ります。例えば 5 秒、20 秒、5 秒の各区間で 100 件ずつ処理した場合は 300 件 ÷ 30 秒で 10 件/秒です。「主要指標」の平均は各区間の毎秒値の単純平均なので、この例では 15 件/秒です。
+- **HTTP の累計値のリセット**　リクエスト数、エラー数、処理時間のいずれかが前回の有効値より減った場合は、リスナー単位ですべての差分の基準を取り直します。リセット後のエラー率は、リクエスト数とエラー数の両方がそろう観測点が 2 つになるまで空欄です。
+- **処理時間**　CSV の読み込み時に時刻の逆転を検出した場合だけ並べ替えます。比較サマリーの再出力に使う HTTP の区間データは、従来の JSON 形式を維持したまま、埋め込みの C# でまとめて書き出します。
 
 **レポート 3.12.6 の修正 (2026-12-16)**
 
@@ -603,6 +615,8 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 ```
 
 パッチは `python patches/make_patches.py <元のリポジトリ>` で作り直せます。
+生成した 2 本のパッチと作業ディレクトリ内の `container_link/` は、いずれかの置換に失敗すると、置換済みの出力を元に戻します。
+復元にも失敗した場合は、残してあるバックアップのパスをエラーに表示します。再実行する前に、該当ファイルやディレクトリのロックを解消し、バックアップから復元してください。
 
 ## 7. 試験と結果
 
@@ -645,6 +659,8 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 # 単体・フック (WSL / Linux。dash・busybox・mawk があれば全組み合わせ)
 bash test/unit/perf_unit_test.sh gawk mawk "busybox awk"
 bash test/unit/perf_hook_test.sh
+# 配布パッチの生成と失敗時の復元 (一時ディレクトリで実行)
+python3 test/unit/test_make_patches.py
 # パッチを当てたコンテナ専用リンク方式
 python patches/make_patches.py <ECS_EFS_Dockerfile_Symboliclink_lite> /tmp/pw
 bash test/unit/container_link_smoke_test.sh /tmp/pw/container_link
@@ -666,6 +682,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\test\report\Test-PerfInter
 powershell -NoProfile -ExecutionPolicy Bypass -File .\test\report\Test-PerfSummaryRebuild.ps1
 python .\test\report\test_report_overview.py powershell.exe
 python .\test\report\test_csv_headers.py powershell.exe
+$env:HPROF_TEST_POWERSHELL = 'powershell.exe'
+python .\test\report\test_report_calculation_regressions.py
 ```
 
 ## 8. 未検証・制約

@@ -165,6 +165,28 @@ try {
     New-Item -ItemType Directory -Force -Path $inDir | Out-Null
     $D = 86400
 
+    # Discovery must not run Java or require a previously converted CSV.
+    $jfrRoot = Join-Path $work 'only_jfr'
+    $jfrPerf = Join-Path $jfrRoot 'front\logs\intra-web\mid\jfr01\perf'
+    $jfrSub = Join-Path $jfrPerf 'jfr'
+    New-Item -ItemType Directory -Force -Path (Join-Path $jfrSub 'chunks') | Out-Null
+    $jfrZip = Join-Path $work 'only_jfr.zip'
+    [IO.File]::WriteAllText((Join-Path $jfrSub 'PerfJfrCsv.java'), '// discovery only', $Utf8NoBom)
+    $ConvertJfr = $true
+    Ok (-not (Test-PerfDir $jfrPerf)) 'JFR converter without recordings does not qualify'
+    [IO.File]::WriteAllText((Join-Path $jfrSub 'chunks\recording.jfr'), 'test', $Utf8NoBom)
+    New-TestZip $jfrRoot $jfrZip
+    $ConvertJfr = $false
+    Ok (-not (Test-PerfDir $jfrPerf) -and -not (Inspect-PerfZipFile $jfrZip $work).IsReportable) 'JFR-only discovery requires -ConvertJfr'
+    $ConvertJfr = $true
+    $jfrFound = New-Object System.Collections.Generic.List[object]
+    Find-PerfDirs $jfrRoot $jfrRoot $false 0 $jfrFound
+    Ok ($jfrFound.Count -eq 1 -and $jfrFound[0].Dir -eq $jfrPerf) 'Directory scan finds the parent of jfr/ exactly once'
+    Ok ($null -ne (Inspect-PerfDirOnDisk $jfrPerf $jfrPerf)) 'Disk preview recognizes JFR without CSV'
+    $jfrInfo = Inspect-PerfZipFile $jfrZip $work
+    Ok ($jfrInfo.IsReportable -and $jfrInfo.TaskCount -eq 1) 'Zip preview recognizes JFR even without an explicit perf/ entry'
+    $ConvertJfr = $false
+
     # 1a. Work-date 20261106: front_perf_all.zip (sf-api x2, intra-web x1, plus mid/current dup) and back_perf_all.zip (sf-api x1, intra-api x1)
     $inF1 = Join-Path $work 'build\f1'
     New-TaskZip $inF1 'front' 'sf-api' 'aaaa0001' (-1 * $D)
