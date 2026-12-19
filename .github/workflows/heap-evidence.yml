@@ -47,6 +47,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python test/report/test_hprof_snapshot_structure.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test/report/test_report_fixes_3128.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   collector:
     runs-on: ubuntu-latest
     steps:
@@ -57,3 +59,4 @@ jobs:
       - run: python3 test/unit/test_leak_capture_guide.py
       - run: python3 test/unit/test_make_patches.py
       - run: python3 test/report/test_report_overview.py pwsh -k b1_b2 -k b4_make_patches
+      - run: python3 test/report/test_report_fixes_3128.py

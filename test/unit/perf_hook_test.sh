@@ -44,6 +44,7 @@ echo "PREPEND_JAVA_OPTS=${PREPEND_JAVA_OPTS:-<unset>}"
 echo "JAVA_OPTS=${JAVA_OPTS:-<unset>}"
 echo "PM_FROM_ENTRYPOINT=${PM_FROM_ENTRYPOINT:-<unset>}"
 echo "PM_ENTRYPOINT_LOG_DIR=${PM_ENTRYPOINT_LOG_DIR:-<unset>}"
+echo "TZ=${TZ:-<unset>}"
 SS
   chmod +x "$JH/bin/standalone.sh"
 }
@@ -93,6 +94,19 @@ for SH in "${SHELLS[@]}"; do
   check "perf_meta.csv に出力先・LOG_ID・JFR の方式" 'grep -q "^perf,output_dir,\"$D/perf\"" "$D/perf/perf_meta.csv" && grep -q "^container,log_id,\"$(basename "$D")\"" "$D/perf/perf_meta.csv" && grep -q "^perf,jfr_mode,\"startup\"" "$D/perf/perf_meta.csv"'
   check "状態ファイル (status / stop 用) を作業ディレクトリに" 'grep -q "PM_OUT=.$D/perf." "$R/work/perf-metrics.state"'
   check "set -eu で止まらない (preflight OK まで進む)" 'grep -q "preflight OK" <<<"$OUT"'
+  rm -rf "$R"
+
+  echo "  [2b] PERF_TZ は CSV の時刻だけに使い、JBoss には引き継がない"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=true PERF_TZ=UTC -- "$JH/bin/standalone.sh"
+  D=$(own_dir)
+  check "rc=0・JBoss を起動" '[ $RC -eq 0 ] && grep -qx STARTED <<<"$OUT"'
+  check "収集情報の UTC オフセットは PERF_TZ (+0000)" 'grep -q "^perf,utc_offset,\"+0000\"" "$D/perf/perf_meta.csv"'
+  check "JBoss の TZ は元のまま (未設定)" '[ "$(penv TZ)" = "<unset>" ]'
+  rm -rf "$R"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=true PERF_TZ=UTC TZ=JST-9 -- "$JH/bin/standalone.sh"
+  check "JBoss の TZ は元のまま (TZ=JST-9)" '[ "$(penv TZ)" = "JST-9" ]'
   rm -rf "$R"
 
   echo "  [3] CMD=eap (本番の起動方式)"

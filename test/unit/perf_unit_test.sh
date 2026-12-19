@@ -749,6 +749,37 @@ PATH="$T4/bin:$PATH" ROOTFS="$T4/r" FAKE_OUT="/mnt/logs/missing" FAKE_RC=7 bash 
 check "I4: 試験失敗・コピー失敗時は元の試験終了コード (7) を優先" '[ "$r4_both" -eq 7 ]'
 rm -rf "$T4"
 
+echo "################ JFR の変換: 0 バイトの終了時ダンプ (記録中・異常終了した JVM) があっても止めない"
+# -XX:StartFlightRecording:filename=... の JVM は起動時に 0 バイトのファイルを作り、正常終了時だけ中身を書く。
+# 以前はこのファイルで変換全体が中止 (rc=3) になり、記録中に jfr-csv / pack を実行すると常に失敗していた。
+TJ=$(mktemp -d /tmp/pmj.XXXXXX); mkdir -p "$TJ/jfr"
+if command -v java >/dev/null 2>&1 && java -XX:StartFlightRecording:filename="$TJ/jfr/rec.jfr" -version >/dev/null 2>&1 && [ -s "$TJ/jfr/rec.jfr" ]; then
+  printf '%s\n' "$PM_JFR_JAVA" > "$TJ/PerfJfrCsv.java"
+  : > "$TJ/jfr/perf_99_2026_12_19_00_00_00.jfr"
+  java "$TJ/PerfJfrCsv.java" "$TJ/out" 10 "$TJ/jfr" > "$TJ/log" 2>&1; jrc=$?
+  check "JFR の変換: 0 バイトの .jfr を読み飛ばして変換する (rc=0)" '[ "$jrc" -eq 0 ] && [ -s "$TJ/out/jfr_env.csv" ] && grep -q "^files=1 " "$TJ/log"'
+else
+  echo "    skip (JFR を記録できる java が無い)"
+fi
+rm -rf "$TJ"
+
+echo "################ pm_kill_tree: 走査中に終了するプロセスがあっても木全体を止める"
+# 以前は /proc/[0-9]*/stat を awk に渡しており、走査中に終了したプロセスのファイルを開けずに awk が異常終了し、
+# 何も止めずに戻っていた (stop が「停止しました」と表示しても収集が残る)。短命なプロセスを作り続けながら確かめる。
+kt_alive() { [ -r "/proc/$1/stat" ] && ! grep -q ') Z ' "/proc/$1/stat"; }
+( while :; do /bin/true; done ) & kt_churn=$!
+kt_survived=0
+for kt_i in 1 2 3 4 5 6 7 8; do
+  sh -c 'sleep 300 & sleep 300 & wait' & kt_root=$!
+  sleep 0.2
+  sh -c '. "$1"; pm_kill_tree "$2"' sh "$PM" "$kt_root" >/dev/null 2>&1
+  sleep 0.3
+  if kt_alive "$kt_root"; then kt_survived=$((kt_survived + 1)); pkill -P "$kt_root" 2>/dev/null; kill "$kt_root" 2>/dev/null; fi
+  wait "$kt_root" 2>/dev/null
+done
+kill "$kt_churn" 2>/dev/null; wait "$kt_churn" 2>/dev/null
+check "pm_kill_tree: 短命なプロセスが出入りしていても 8 回とも止める" '[ "$kt_survived" -eq 0 ]'
+
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -248,7 +248,7 @@ diff --git a/docker/base/perf-metrics.sh b/docker/base/perf-metrics.sh
 new file mode 100755
 --- /dev/null
 +++ b/docker/base/perf-metrics.sh
-@@ -0,0 +1,3831 @@
+@@ -0,0 +1,3848 @@
 +#!/bin/sh
 +# =============================================================================
 +# perf-metrics.sh
@@ -385,7 +385,9 @@ new file mode 100755
 +#        (再起動をまたいでも混ざらない・上書きされない)。対象の CSV には末尾に jvm_start_ms 列が付く
 +# 3.3.3: HPROF は通常の pack に含めず、明示指定時のみ権限を絞ったアーカイブに含める
 +# 3.3.4: JFR 変換時に既存のディレクトリを保護し、復元に失敗した CSV を退避先に残す
-+PERF_METRICS_VERSION="3.3.4"
++# 3.3.5: 記録中・異常終了後の JFR (0 バイトの終了時ダンプ・書き込み中の最新チャンク) で変換が止まる不具合、
++#        stop で走査中に終了したプロセスがあると何も止めずに戻る不具合、PERF_TZ が JBoss に引き継がれる不具合を修正
++PERF_METRICS_VERSION="3.3.5"
 +
 +# --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 +: "${PERF_METRICS_ENABLED:=false}"
@@ -790,9 +792,12 @@ new file mode 100755
 +# 指定 PID とその子孫を止める (単一パス収集 + starttime 照合で PID 再利用を防止)
 +pm_kill_tree() {  # pid
 +    pm_is_uint "${1:-}" || return 0
-+    _pm_pairs="$(awk -v root="$1" '
++    # /proc/<pid>/stat を cat でまとめて読む。awk に複数ファイルを渡すと、走査中に終了したプロセスの
++    # ファイルを開けずに awk 全体が異常終了し (END も走らない)、何も止めずに戻ってしまうため。
++    # stat の 1 列目は PID そのもの。
++    _pm_pairs="$(cat /proc/[0-9]*/stat 2>/dev/null | awk -v root="$1" '
 +        {
-+            p = FILENAME; sub(/^\/proc\//, "", p); sub(/\/stat$/, "", p)
++            p = $1
 +            i = index($0, ") ")
 +            if (i <= 0) next
 +            rest = substr($0, i + 2)
@@ -812,7 +817,7 @@ new file mode 100755
 +                }
 +            }
 +        }
-+    ' /proc/[0-9]*/stat 2>/dev/null)"
++    ')"
 +    [ -n "${_pm_pairs}" ] || return 0
 +    for _pm_e in ${_pm_pairs}; do
 +        kill -TERM "${_pm_e%%:*}" 2>/dev/null
@@ -1049,10 +1054,14 @@ new file mode 100755
 +perf_metrics_start() {
 +    # エントリポイントの set -e / -u をこの関数の中だけ外す (収集側の都合で起動を止めない)
 +    _pm_saved_flags="$-"
++    # PERF_TZ は CSV の timestamp 列だけに使う。収集プロセスには export 済みの TZ が渡るので、
++    # 戻る前にエントリポイントの TZ を元に戻し、exec する JBoss のタイムゾーン (server.log の時刻) を本番と同じにする。
++    _pm_tz_set="${TZ+1}"; _pm_tz_val="${TZ:-}"
 +    set +eu
 +    PM_NAME=start
 +    pm_start_body "$@"
 +    _pm_rc=$?
++    if [ -n "${_pm_tz_set}" ]; then TZ="${_pm_tz_val}"; export TZ; else unset TZ; fi
 +    case "${_pm_saved_flags}" in *e*) set -e ;; esac
 +    case "${_pm_saved_flags}" in *u*) set -u ;; esac
 +    return "${_pm_rc}"
@@ -1233,7 +1242,7 @@ new file mode 100755
 +    pm_banner_line " ② jstat     : ${PERF_JSTAT_INTERVAL} 秒間隔$(_pm_off jstat)  ヒープ・GC・GC 原因・セーフポイント   jcmd: ${PERF_JCMD_INTERVAL} 秒間隔$(_pm_off jcmd)  (${_pm_jc})"
 +    pm_banner_line "    JFR       : ${PM_JFR_NOTE}"
 +    pm_banner_line " ③ top / ps  : top ${PERF_TOP_INTERVAL} 秒間隔$(_pm_off top) / ps ${PERF_PS_INTERVAL} 秒間隔$(_pm_off ps)  (${_pm_ps_src})  JBoss のスレッド別 CPU・FD・TCP: ${PERF_PROC_INTERVAL} 秒間隔$(_pm_off proc)"
-+    pm_banner_line " ④ CPU 数    : JVM 起動後に ActiveProcessorCount の要否を判定 (cpu_env.csv)。CPU の待ち・steal: ${PERF_PROC_INTERVAL} 秒間隔 (cpu_sched.csv)"
++    pm_banner_line " ④ CPU 数    : JVM 起動後に ActiveProcessorCount の要否を判定 (cpu_env.csv)。CPU の待ち・steal: ${PERF_PROC_INTERVAL} 秒間隔$(_pm_off proc) (cpu_sched.csv)"
 +    [ -n "${PERF_SERVER_OPTS}" ] && pm_banner_line " 統計の有効化: ${PERF_SERVER_OPTS} を standalone.sh へ追加"
 +    [ -n "${PERF_PREPEND_JAVA_OPTS}" ] && pm_banner_line " JVM オプション: PREPEND_JAVA_OPTS へ追加 (JAVA_OPTS は変更しません): ${PERF_PREPEND_JAVA_OPTS}"
 +    pm_banner_line " 作業ディレクトリ: ${PM_W}   状態確認: perf-metrics.sh status (ECS Exec で実行)"
@@ -3106,7 +3115,7 @@ new file mode 100755
 +            }
 +            List<String[]> bad = new ArrayList<>();
 +            for (String[] f : FILES) {
-+                if (!"ok".equals(f[3])) bad.add(f);
++                if (!f[3].startsWith("ok")) bad.add(f);
 +            }
 +            if (!bad.isEmpty()) {
 +                System.err.println("JFR conversion aborted: " + bad.size() + " of " + FILES.size() + " file(s) failed; existing CSV files were preserved.");
@@ -3145,7 +3154,10 @@ new file mode 100755
 +            List<Path> all = new ArrayList<>();
 +            if (Files.isDirectory(p)) {
 +                try (java.util.stream.Stream<Path> s = Files.walk(p)) {
-+                    s.filter(x -> Files.isRegularFile(x) && x.getFileName().toString().endsWith(".jfr")).forEach(all::add);
++                    // A JVM started with -XX:StartFlightRecording:filename=... creates that file with 0 bytes at
++                    // start and fills it only at a clean exit. Skip it: while JBoss runs (or after it crashed) the
++                    // data is in the repository chunks, and a 0-byte file would abort the whole conversion.
++                    s.filter(x -> Files.isRegularFile(x) && x.getFileName().toString().endsWith(".jfr") && fsize(x) > 0).forEach(all::add);
 +                }
 +            } else {
 +                all.add(p);
@@ -3193,9 +3205,13 @@ new file mode 100755
 +            }
 +            if (dirStart != null && coveredStarts.contains(dirStart)) continue;
 +            if (dirStart == null && pid != null && coveredPidsNoStart.contains(pid)) continue;
-+            for (Path c : list) {
-+                read(c, pid == null ? "" : pid, dirStart);
++            for (int ci = 0; ci < list.size(); ci++) {
++                FileData cd = read(list.get(ci), pid == null ? "" : pid, dirStart);
 +                count++;
++                // The newest chunk is still being written while the JVM runs (locked) or was cut off when it
++                // was killed. Keep the events read so far instead of aborting the whole conversion.
++                if (ci == list.size() - 1 && !"ok".equals(cd.status) && (cd.events > 0 || list.size() > 1))
++                    FILES.get(FILES.size() - 1)[3] = "ok (last chunk: " + cd.status + ")";
 +            }
 +        }
 +        for (Path f : others) {
@@ -3724,7 +3740,8 @@ new file mode 100755
 +
 +pm_jfr_csv() {
 +    _pm_dir="${1:-${PM_JFR_DIR:-${PM_OUT}/jfr}}"
-+    _pm_cnt="$(find "${_pm_dir}" -name '*.jfr' -type f 2>/dev/null | wc -l | tr -d ' ')"
++    # 0 バイトの .jfr は、記録中または異常終了した JVM の終了時ダンプの置き場所 (中身は repo/ のチャンク) なので数えない
++    _pm_cnt="$(find "${_pm_dir}" -name '*.jfr' -type f -size +0c 2>/dev/null | wc -l | tr -d ' ')"
 +    if [ "${_pm_cnt:-0}" = 0 ]; then
 +        echo "JFR のファイルがありません (${_pm_dir})。JBoss の終了時に perf_<pid>_<日時>.jfr が書かれ、記録中は repo/ にチャンクがあります (jfr-dump でも作れます)"
 +        return 1
@@ -3931,7 +3948,7 @@ new file mode 100755
 +    fi
 +    _pm_jfr_rc=0
 +    if [ -d "${PM_JFR_DIR}" ] && [ "${1:-}" != "no-jfr-csv" ]; then
-+        _pm_jcnt="$(find "${PM_JFR_DIR}" -name '*.jfr' -type f 2>/dev/null | wc -l | tr -d ' ')"
++        _pm_jcnt="$(find "${PM_JFR_DIR}" -name '*.jfr' -type f -size +0c 2>/dev/null | wc -l | tr -d ' ')"
 +        if [ "${_pm_jcnt:-0}" -gt 0 ]; then
 +            _pm_jc_rc=0
 +            pm_jfr_csv "${PM_JFR_DIR}" >&2 || _pm_jc_rc=$?
