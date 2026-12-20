@@ -141,7 +141,9 @@
 #        URL のユーザー情報 (://ユーザー:秘密@) を伏せる。壊れた終了時ダンプは同じ PID のチャンクがあれば読み飛ばす (JFR 変換)。
 #        PERF_CLI_PASSWORD を cli の収集プロセスだけに渡し JBoss に残さない。jvm_jstat_gc.csv の末尾に pid 列。
 #        ④ のプローブ JVM にヒープの上限 (-Xmx32m)。pack の終了コード 4 の説明
-PERF_METRICS_VERSION="3.3.6"
+# 3.3.7: JFR 変換で壊れた終了時ダンプを読み飛ばす前に未処理のリポジトリチャンクの存在を確かめる。
+#        cpu_env の VM.flags 抽出を 1 回の awk に集約し、proctop の重複マスクを削減。status でヘッダのみの CSV を "-" 表示にする
+PERF_METRICS_VERSION="3.3.7"
 
 # --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 : "${PERF_METRICS_ENABLED:=false}"
@@ -2114,20 +2116,30 @@ pm_cpu_env() {
     # ---- JBoss の JVM が認識した CPU 数と、それで決まったスレッド数 ----
     _pm_apc=""; _pm_eff=""; _pm_gc=""; _pm_gco=""
     if pm_jcmd_run "${PM_W}/flags.all" VM.flags -all; then
-        for _pm_k in ActiveProcessorCount UseContainerSupport ParallelGCThreads ConcGCThreads CICompilerCount UseG1GC UseSerialGC UseParallelGC UseZGC UseShenandoahGC MaxHeapSize MaxRAMPercentage InitialRAMPercentage MaxDirectMemorySize; do
-            # 例: "     int ActiveProcessorCount   = -1   {product} {default}" (由来は {command line} など空白を含む)
-            _pm_l="$(awk -v k="${_pm_k}" '$2 == k { o = ""; if (match($0, /\{[^}]*\}[ ]*$/)) o = substr($0, RSTART, RLENGTH); sub(/ +$/, "", o); print $4 "\t" o; exit }' "${PM_W}/flags.all")"
-            [ -n "${_pm_l}" ] || continue
-            _pm_v="${_pm_l%%"${PM_TAB}"*}"; _pm_o="${_pm_l#*"${PM_TAB}"}"
+        # 例: "     int ActiveProcessorCount   = -1   {product} {default}" (由来は {command line} など空白を含む)
+        awk -v keys="ActiveProcessorCount UseContainerSupport ParallelGCThreads ConcGCThreads CICompilerCount UseG1GC UseSerialGC UseParallelGC UseZGC UseShenandoahGC MaxHeapSize MaxRAMPercentage InitialRAMPercentage MaxDirectMemorySize" '
+            BEGIN { nk = split(keys, K, " "); for (i = 1; i <= nk; i++) want[K[i]] = 1 }
+            ($2 in want) && !($2 in val) {
+                o = ""
+                if (match($0, /\{[^}]*\}[ ]*$/)) o = substr($0, RSTART, RLENGTH)
+                sub(/ +$/, "", o)
+                val[$2] = $4; orig[$2] = o
+            }
+            END {
+                for (i = 1; i <= nk; i++) if (K[i] in val) print K[i] "\t" val[K[i]] "\t" orig[K[i]]
+            }
+        ' "${PM_W}/flags.all" > "${PM_W}/flags.sel"
+        while IFS="${PM_TAB}" read -r _pm_k _pm_v _pm_o; do
+            [ -n "${_pm_k}" ] || continue
             _pm_cr jvm "${_pm_k}" "${_pm_v}" "${_pm_o}"
             case "${_pm_k}" in
                 ActiveProcessorCount) _pm_apc="${_pm_v}" ;;
                 UseG1GC|UseSerialGC|UseParallelGC|UseZGC|UseShenandoahGC)
                     [ "${_pm_v}" = true ] && { _pm_gc="${_pm_k#Use}"; _pm_gc="${_pm_gc%GC}"; _pm_gco="${_pm_o}"; } ;;
             esac
-        done
+        done < "${PM_W}/flags.sel"
         _pm_cr jvm gc "${_pm_gc}" "${_pm_gco}"
-        rm -f "${PM_W}/flags.all" 2>/dev/null
+        rm -f "${PM_W}/flags.all" "${PM_W}/flags.sel" 2>/dev/null
     fi
     if pm_is_uint "${_pm_apc}" && [ "${_pm_apc}" -gt 0 ]; then
         _pm_eff="$(pm_uint_or "${_pm_apc}" "")"
@@ -2506,7 +2518,7 @@ END {
         pid = PIDS[i]; if (!(pid in PT)) continue
         if ((pid in PTST) && PTST[pid] != PST[pid]) continue
         cpu = (PTK[pid] - PT[pid]) * 100.0 / (el * hz); if (cpu < 0) cpu = 0
-        cmd = PCMD[pid]; sub(/ +$/, "", cmd); if (cmd == "") cmd = "[" PCOMM[pid] "]"; cmd = mask(cmd)
+        cmd = PCMD[pid]; sub(/ +$/, "", cmd); if (cmd == "") cmd = mask("[" PCOMM[pid] "]")
         u = (PU[pid] in UN) ? UN[PU[pid]] : PU[pid]
         printf "%s,%s,%s,%s,%s,%s,%s,%.0f,%.0f,%.0f,%s,%.1f,%.1f,%s,%s\n", ts, epoch, pid, role(cmd), csvq(u), PPR[pid], PNI[pid], PVS[pid] / 1024, PRS[pid] * pagekb, PSH[pid] * pagekb, PS[pid], cpu, \
           (memt > 0 ? PRS[pid] * pagekb * 100 / memt : 0), tm(PTK[pid]), csvq(cmd) >> procf
@@ -2521,7 +2533,7 @@ END {
   } else {
     # ps 相当: 累計の CPU 時間・プロセスの経過時間 (pcpu は ps と同じく「寿命の平均」)
     for (i = 1; i <= NP; i++) {
-      pid = PIDS[i]; cmd = PCMD[pid]; sub(/ +$/, "", cmd); if (cmd == "") cmd = "[" PCOMM[pid] "]"; cmd = mask(cmd)
+      pid = PIDS[i]; cmd = PCMD[pid]; sub(/ +$/, "", cmd); if (cmd == "") cmd = mask("[" PCOMM[pid] "]")
       u = (PU[pid] in UN) ? UN[PU[pid]] : PU[pid]
       et = uptime - PST[pid] / hz; if (et < 0) et = 0
       cs = PTK[pid] / hz
@@ -2533,7 +2545,7 @@ END {
     for (i = 1; i <= NP; i++) {
       pid = PIDS[i]
       if (PST[pid] == "" || !(pid in PCMD_EP)) continue
-      printf "%s\t%s\t%s\t%d\t%s\n", pid, PST[pid], cclean(PCOMM[pid]), PCMD_EP[pid], cclean(mask(PCMD[pid])) > cacheout
+      printf "%s\t%s\t%s\t%d\t%s\n", pid, PST[pid], cclean(PCOMM[pid]), PCMD_EP[pid], cclean(PCMD[pid]) > cacheout
     }
     close(cacheout)
   }
@@ -2988,7 +3000,8 @@ public class PerfJfrCsv {
         Collections.sort(others);
         Set<Long> coveredStarts = new HashSet<>();
         Set<String> coveredPidsNoStart = new HashSet<>();
-        Set<String> repoPids = new HashSet<>(repoPid.values());
+        List<FileData> brokenDumps = new ArrayList<>();
+        List<String> brokenDumpPids = new ArrayList<>();
         int count = 0;
         for (Path f : dumps) {
             Matcher m = DUMP_FILE.matcher(f.getFileName().toString());
@@ -2999,15 +3012,13 @@ public class PerfJfrCsv {
                 accept(fd);
                 if (fd.jvmStartMs != null) coveredStarts.add(fd.jvmStartMs);
                 else if (!pid.isEmpty()) coveredPidsNoStart.add(pid);
-            } else if (!pid.isEmpty() && repoPids.contains(pid)) {
-                // A non-empty but broken exit dump (cut off while the JVM was killed during the dump): do not count
-                // its events, and read the repository chunks of the same PID instead of aborting the conversion.
-                FILES.add(new String[] { f.toString(), String.valueOf(fsize(f)), String.valueOf(fd.events),
-                        "skipped (" + fd.status + "; repository chunks used instead)" });
             } else {
-                accept(fd);
+                brokenDumps.add(fd);
+                brokenDumpPids.add(pid);
             }
         }
+        Map<Path, Long> repoDirStarts = new LinkedHashMap<>();
+        List<Map.Entry<Path, List<Path>>> activeRepoDirs = new ArrayList<>();
         for (Map.Entry<Path, List<Path>> en : repoDirs.entrySet()) {
             List<Path> list = en.getValue();
             Collections.sort(list);
@@ -3019,6 +3030,36 @@ public class PerfJfrCsv {
             }
             if (dirStart != null && coveredStarts.contains(dirStart)) continue;
             if (dirStart == null && pid != null && coveredPidsNoStart.contains(pid)) continue;
+            repoDirStarts.put(en.getKey(), dirStart);
+            activeRepoDirs.add(en);
+        }
+        for (int bi = 0; bi < brokenDumps.size(); bi++) {
+            FileData fd = brokenDumps.get(bi);
+            String pid = brokenDumpPids.get(bi);
+            boolean hasReplacementRepo = false;
+            if (!pid.isEmpty()) {
+                for (Map.Entry<Path, List<Path>> en : activeRepoDirs) {
+                    if (!pid.equals(repoPid.get(en.getKey()))) continue;
+                    Long dirStart = repoDirStarts.get(en.getKey());
+                    if (fd.jvmStartMs == null || dirStart == null || fd.jvmStartMs.equals(dirStart)) {
+                        hasReplacementRepo = true;
+                        break;
+                    }
+                }
+            }
+            if (hasReplacementRepo) {
+                // A non-empty but broken exit dump (cut off while the JVM was killed during the dump): do not count
+                // its events, and read the uncovered repository chunks of the same PID instead of aborting.
+                FILES.add(new String[] { fd.path.toString(), String.valueOf(fsize(fd.path)), String.valueOf(fd.events),
+                        "skipped (" + fd.status + "; repository chunks used instead)" });
+            } else {
+                accept(fd);
+            }
+        }
+        for (Map.Entry<Path, List<Path>> en : activeRepoDirs) {
+            List<Path> list = en.getValue();
+            String pid = repoPid.get(en.getKey());
+            Long dirStart = repoDirStarts.get(en.getKey());
             for (int ci = 0; ci < list.size(); ci++) {
                 FileData cd = read(list.get(ci), pid == null ? "" : pid, dirStart);
                 count++;
@@ -3678,11 +3719,18 @@ pm_status() {
     echo "  ファイル (行数 / 最終行の時刻):"
     for _pm_f in "${PM_OUT}"/*.csv; do
         [ -f "${_pm_f}" ] || continue
+        _pm_lines="$(wc -l < "${_pm_f}" | tr -d ' ')"
         case "${_pm_f##*/}" in
             perf_meta.csv|jfr_*.csv) _pm_lt="-" ;;
-            *) _pm_lt="$(tail -n 1 "${_pm_f}" | cut -d, -f1 | tr -d '"')" ;;
+            *)
+                if [ "${_pm_lines}" -le 1 ] 2>/dev/null; then
+                    _pm_lt="-"
+                else
+                    _pm_lt="$(tail -n 1 "${_pm_f}" | cut -d, -f1 | tr -d '"')"
+                fi
+                ;;
         esac
-        printf '    %-24s %8s  %s\n' "$(basename "${_pm_f}")" "$(wc -l < "${_pm_f}" | tr -d ' ')" "${_pm_lt}"
+        printf '    %-24s %8s  %s\n' "$(basename "${_pm_f}")" "${_pm_lines}" "${_pm_lt}"
     done
     if [ -d "${PM_JFR_DIR:-${PM_OUT}/jfr}" ]; then
         echo "  JFR: $(find "${PM_JFR_DIR:-${PM_OUT}/jfr}" -name '*.jfr' -type f 2>/dev/null | wc -l | tr -d ' ') ファイル ($(du -sh "${PM_JFR_DIR:-${PM_OUT}/jfr}" 2>/dev/null | cut -f1))"

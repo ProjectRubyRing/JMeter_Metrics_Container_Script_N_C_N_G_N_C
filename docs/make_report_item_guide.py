@@ -467,7 +467,7 @@ GROUPS = [
     ('jit', 'JIT', 'JIT コンパイラーのスレッド (C1・C2)'),
     ('jfr', 'JFR', 'JFR (Flight Recorder) のスレッド'),
     ('vm', 'JVM 内部', 'JVM 内部のスレッド (VM Thread・Service Thread など)'),
-    ('jvm', 'JVM 内部', 'JVM 内部のスレッド (VM Thread・GC・JIT・Service Thread など)'),
+    ('jvm', 'JVM 内部', 'JVM 内部のスレッド (VM Thread・GC・Service Thread など。3.2.0 以降では JIT・JFR は別区分)'),
     ('other', 'その他', 'その他 (アプリが作ったスレッドなど)'),
 ]
 GL = {g: (lb, d) for g, lb, d in GROUPS}
@@ -1058,7 +1058,7 @@ def build(rep, out):
              'New-PerfMetricsReport.ps1 ' + ver + ' が作成する Excel レポート (タスクごとの perf_report_<コンテナ>_<サービス>_<1行目の日時>-<最終行の日時>_<LOG_ID>.xlsx と、'
              'それらを比べる比較サマリー perf_summary_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx) の、シートと項目の説明です。')
     sh.heading('この説明書について')
-    sh.kv([('対象のレポート', 'New-PerfMetricsReport.ps1 ' + ver + ' (perf-metrics.sh 3.0.0〜3.3.4 の収集結果を Excel にしたもの)', False),
+    sh.kv([('対象のレポート', 'New-PerfMetricsReport.ps1 ' + ver + ' (perf-metrics.sh 3.0.0〜3.3.7 の収集結果を Excel にしたもの)', False),
            ('作成日', today, False),
            ('元のデータ', 'perf-metrics.sh がコンテナの perf/ に出力する CSV・collector.log・perf_meta.csv・jvm_info.txt', False),
            ('作り方', 'docs/make_report_item_guide.py がレポートのスクリプトから列の定義・強調表示の条件・凡例を読み、説明を付けて作成します。', False)])

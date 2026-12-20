@@ -310,18 +310,19 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.10'
+$Version = '3.12.11'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
 $DefaultMaxRows = 200000
 $DefaultInteractiveLatestPerService = 6
 $ExcelMaxDataRows = 1048570
-# perf-metrics.sh 3.0.0 ～ 3.3.6 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
+# perf-metrics.sh 3.0.0 ～ 3.3.7 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
 #   1 件目: 3.0.0 ～ 3.3.0 旧版 (2026-12-06 まで) / 2 件目: 3.3.0 以降 / 3 件目: 3.3.1 (チャンク引き継ぎ・CodeCache 境界補正) / 4 件目: 3.3.2 (集計を JVM ごとに分離し jvm_start_ms 列を追加) / 5 件目: 3.3.4 (既存 CSV の保護)
 #   6 件目: 3.3.5 (0 バイトの終了時ダンプを読み飛ばし、書き込み中の最新チャンクで変換を止めない)
 #   7 件目: 3.3.6 (壊れた終了時ダンプを同じ PID のチャンクで置き換える・URL のユーザー情報を伏せる)
-$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.6'
+#   8 件目: 3.3.7 (壊れた終了時ダンプを読み飛ばす前に未処理のリポジトリチャンクの存在を確かめる)
+$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.7'
 $JfrJavaSha256 = @(
     'FF12E2218FF562D8E4F849FF0C749A757FC7E334F068121A845CC4A8BA5CCA7A',
     '7DDD6FD2E4FB43F4B4C329EB4745E4ECE572999B122A5F8B13D4E212E3556446',
@@ -329,7 +330,8 @@ $JfrJavaSha256 = @(
     'C9FAC30C095663C41C285625BD393133A2376C7FB61C8CD1FEFAA6EF4E606676',
     'C7A8931EDE31E30FD87A1BD926BE72DC4B377B944BC86EC3F679A20E866EA3A5',
     'B4660CEA572F4194E221C9872287C086FD8ACA45297803322A2CF5403CC58523',
-    'F7B6F7DF1346975B216B568C791B1A8E556EF8277611FD594F7E9FCAEBDE59CF'
+    'F7B6F7DF1346975B216B568C791B1A8E556EF8277611FD594F7E9FCAEBDE59CF',
+    '0F1F8D0E2F76A8BE8786573D275DC6482D2058605FC36081F5DF6E3314632394'
 )
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -1527,17 +1529,79 @@ public class PerfRpt {
         return d.ToString("R", Inv);
     }
 
-    // セル参照 (列の文字 + 行番号) は、セルごとに文字列を作らずに直接書く (行数 × 列数のぶん割り当てが減る)
-    static void AppendNum(StringBuilder sb, string col, string rs, int style, object v) {
-        string t;
+    static void AppendXmlEscaped(StringBuilder sb, string s, int len) {
+        int start = 0;
+        for (int i = 0; i < len; i++) {
+            char c = s[i];
+            if (c == '&' || c == '<' || c == '>' || c == '"' || (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c >= '\uFFFE') {
+                if (i > start) sb.Append(s, start, i - start);
+                if (c == '&') sb.Append("&amp;");
+                else if (c == '<') sb.Append("&lt;");
+                else if (c == '>') sb.Append("&gt;");
+                else if (c == '"') sb.Append("&quot;");
+                start = i + 1;
+            }
+        }
+        if (start < len) sb.Append(s, start, len - start);
+    }
+
+    static void AppendXC(StringBuilder sb, string s) {
+        if (string.IsNullOrEmpty(s)) return;
+        if (s.Length > CellMaxChars) {
+            string mark = " …(以下省略。全 " + s.Length.ToString("N0", Inv) + " 文字)";
+            int keep = CellMaxChars - mark.Length;
+            if (char.IsHighSurrogate(s[keep - 1])) keep--;
+            AppendXmlEscaped(sb, s, keep);
+            sb.Append(mark);
+        } else {
+            AppendXmlEscaped(sb, s, s.Length);
+        }
+    }
+
+    static void AppendLong(StringBuilder sb, long v, char[] digits) {
+        if (v == 0) { sb.Append('0'); return; }
+        if (v < 0) { sb.Append('-'); v = -v; }
+        int pos = digits.Length;
+        while (v > 0) {
+            long q = v / 10;
+            digits[--pos] = (char)('0' + (v - q * 10));
+            v = q;
+        }
+        sb.Append(digits, pos, digits.Length - pos);
+    }
+
+    static void FlushSb(TextWriter w, StringBuilder sb, char[] buf) {
+        int total = sb.Length, off = 0;
+        while (off < total) {
+            int n = total - off;
+            if (n > buf.Length) n = buf.Length;
+            sb.CopyTo(off, buf, 0, n);
+            w.Write(buf, 0, n);
+            off += n;
+        }
+        sb.Length = 0;
+    }
+
+    static void AppendNumFast(StringBuilder sb, string colPre, string rs, string emptySuf, string numSuf, object v, char[] digits) {
+        double d;
         if (v is double) {
-            double d = (double)v;
-            if (double.IsNaN(d) || double.IsInfinity(d)) t = "";
-            else t = d.ToString("R", Inv);
-        } else t = NStr(v);
-        sb.Append("<c r=\"").Append(col).Append(rs).Append("\" s=\"").Append(style);
-        if (t.Length == 0) sb.Append("\"/>");
-        else sb.Append("\"><v>").Append(t).Append("</v></c>");
+            d = (double)v;
+        } else {
+            object x = D(v);
+            if (x == null) { sb.Append(colPre).Append(rs).Append(emptySuf); return; }
+            d = (double)x;
+        }
+        if (double.IsNaN(d) || double.IsInfinity(d)) { sb.Append(colPre).Append(rs).Append(emptySuf); return; }
+        sb.Append(colPre).Append(rs).Append(numSuf);
+        if (d >= -9007199254740992.0 && d <= 9007199254740992.0) {
+            double tr = Math.Truncate(d);
+            if (d == tr) {
+                AppendLong(sb, (long)tr, digits);
+                sb.Append("</v></c>");
+                return;
+            }
+        }
+        sb.Append(d.ToString("R", Inv)).Append("</v></c>");
     }
 
     static string TextOf(object v) {
@@ -1554,13 +1618,24 @@ public class PerfRpt {
     public static void WriteRows(TextWriter w, IList rows, string[] fm, int[] st, int textStyle, int firstRow, string[] coln) {
         if (w == null || rows == null || fm == null) return;
         StringBuilder sb = new StringBuilder(65536);
+        char[] flushBuf = new char[65536];
+        char[] digits = new char[24];
         int nc = fm.Length;
-        // 文字の列か (セルごとに書式の名前を比べない)
         bool[] isText = new bool[nc];
+        string[] colPre = new string[nc];
+        string[] emptySuf = new string[nc];
+        string[] numSuf = new string[nc];
+        string[] strSuf = new string[nc];
         for (int c = 0; c < nc; c++) {
             string f = fm[c];
             isText[c] = string.Equals(f, "text", StringComparison.OrdinalIgnoreCase) || string.Equals(f, "textc", StringComparison.OrdinalIgnoreCase) || string.Equals(f, "wrap", StringComparison.OrdinalIgnoreCase);
+            string sStr = st[c].ToString(Inv);
+            colPre[c] = "<c r=\"" + coln[c + 1];
+            emptySuf[c] = "\" s=\"" + sStr + "\"/>";
+            numSuf[c] = "\" s=\"" + sStr + "\"><v>";
+            strSuf[c] = "\" s=\"" + sStr + "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">";
         }
+        string txtStrSuf = "\" s=\"" + textStyle.ToString(Inv) + "\" t=\"inlineStr\"><is><t xml:space=\"preserve\">";
         for (int i = 0; i < rows.Count; i++) {
             object[] vals = AsObjRow(rows[i]);
             string rs = (firstRow + i).ToString(Inv);
@@ -1568,26 +1643,32 @@ public class PerfRpt {
             for (int c = 0; c < nc; c++) {
                 object v = null;
                 if (vals != null && c < vals.Length) v = vals[c];
-                string col = coln[c + 1];
-                if (v == null) { sb.Append("<c r=\"").Append(col).Append(rs).Append("\" s=\"").Append(st[c]).Append("\"/>"); continue; }
+                if (v == null) { sb.Append(colPre[c]).Append(rs).Append(emptySuf[c]); continue; }
                 if (isText[c]) {
-                    sb.Append("<c r=\"").Append(col).Append(rs).Append("\" s=\"").Append(st[c]).Append("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">").Append(XC(TextOf(v))).Append("</t></is></c>");
+                    sb.Append(colPre[c]).Append(rs).Append(strSuf[c]);
+                    AppendXC(sb, TextOf(v));
+                    sb.Append("</t></is></c>");
                 } else if (v is double) {
-                    AppendNum(sb, col, rs, st[c], v);
+                    AppendNumFast(sb, colPre[c], rs, emptySuf[c], numSuf[c], v, digits);
                 } else if (v is string || (Unwrap(v) is string)) {
                     string sv = v as string;
                     if (sv == null) sv = (string)Unwrap(v);
                     object d = D(sv);
-                    if (d == null) sb.Append("<c r=\"").Append(col).Append(rs).Append("\" s=\"").Append(textStyle).Append("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">").Append(XC(sv)).Append("</t></is></c>");
-                    else AppendNum(sb, col, rs, st[c], d);
+                    if (d == null) {
+                        sb.Append(colPre[c]).Append(rs).Append(txtStrSuf);
+                        AppendXC(sb, sv);
+                        sb.Append("</t></is></c>");
+                    } else {
+                        AppendNumFast(sb, colPre[c], rs, emptySuf[c], numSuf[c], d, digits);
+                    }
                 } else {
-                    AppendNum(sb, col, rs, st[c], v);
+                    AppendNumFast(sb, colPre[c], rs, emptySuf[c], numSuf[c], v, digits);
                 }
             }
             sb.Append("</row>");
-            if (sb.Length > 262144) { w.Write(sb.ToString()); sb.Length = 0; }
+            if (sb.Length >= 56000) FlushSb(w, sb, flushBuf);
         }
-        if (sb.Length > 0) w.Write(sb.ToString());
+        if (sb.Length > 0) FlushSb(w, sb, flushBuf);
     }
 
     public static OrderedDictionary GroupBy(PerfRptTable t, string[] keys) {
@@ -1950,6 +2031,108 @@ public class PerfRpt {
             prev = r;
         }
         return new double[] { sum, span, valid, deltas, timedSum };
+    }
+
+    // Multiple columns in a single pass over t.Rows (exact per-column semantics identical to SumCounterDeltas).
+    public static double[][] SumCounterDeltasMulti(PerfRptTable t, string[] colNames, double[] scales) {
+        if (colNames == null) return new double[0][];
+        int k = colNames.Length;
+        double[][] res = new double[k][];
+        if (t == null || t.Rows == null) return res;
+        int[] ci = new int[k];
+        bool any = false;
+        for (int j = 0; j < k; j++) {
+            ci[j] = Col(t, colNames[j]);
+            if (ci[j] >= 0) any = true;
+        }
+        if (!any) return res;
+        int ei = Col(t, "epoch"), ui = Col(t, "uptime_s"), pi = ui >= 0 ? Col(t, "pid") : -1;
+        string[][] prev = new string[k][];
+        double[] sum = new double[k], timedSum = new double[k], span = new double[k];
+        int[] valid = new int[k], deltas = new int[k];
+        foreach (string[] r in t.Rows) {
+            for (int j = 0; j < k; j++) {
+                int c = ci[j];
+                if (c < 0 || V(r, c) == null) continue;
+                valid[j]++;
+                if (prev[j] != null) {
+                    bool restarted;
+                    double elapsed = CounterInterval(r, prev[j], ei, ui, pi, out restarted);
+                    double sc = (scales != null && j < scales.Length) ? scales[j] : 1.0;
+                    double delta = (double)CounterDelta(r, prev[j], c, restarted) * sc;
+                    sum[j] += delta;
+                    deltas[j]++;
+                    if (elapsed > 0) { timedSum[j] += delta; span[j] += elapsed; }
+                }
+                prev[j] = r;
+            }
+        }
+        for (int j = 0; j < k; j++) {
+            if (ci[j] >= 0) res[j] = new double[] { sum[j], span[j], valid[j], deltas[j], timedSum[j] };
+        }
+        return res;
+    }
+
+    public static object FirstValue(IList rows, int col, int a, int b) {
+        if (rows == null || col < 0) return null;
+        if (a < 0) a = 0;
+        if (b >= rows.Count) b = rows.Count - 1;
+        for (int i = a; i <= b; i++) {
+            object[] r = RowAt(rows, i);
+            if (r == null || col >= r.Length) continue;
+            double d;
+            if (TryNum(r[col], out d)) return d;
+        }
+        return null;
+    }
+
+    // C# port of Get-LoadWindow: returns { From, To, N, SFrom (or NaN), STo (or NaN), SSec, SAvg (or NaN) } or null.
+    public static double[] LoadWindow(double[] times, double[] vals, bool http, double interval) {
+        if (times == null || vals == null || times.Length < 3 || times.Length != vals.Length) return null;
+        int n = times.Length;
+        Array.Sort(times, vals);
+        if (double.IsNaN(interval) || interval <= 0) {
+            double[] gaps = new double[n - 1];
+            for (int i = 1; i < n; i++) gaps[i - 1] = (times[i] - times[i - 1]) * 86400.0;
+            Array.Sort(gaps);
+            int gm = gaps.Length;
+            interval = (gm % 2 == 1) ? gaps[gm / 2] : (gaps[gm / 2 - 1] + gaps[gm / 2]) / 2.0;
+        }
+        double gapLimit = Math.Max(5.0, 2.5 * interval);
+        double peak = vals[0];
+        for (int i = 1; i < n; i++) if (vals[i] > peak) peak = vals[i];
+        if (peak <= 0) return null;
+        double threshold = http ? 0.10 * peak : Math.Max(0.05, 0.25 * peak);
+        double band = http ? 0.20 : 0.25;
+        List<double> busy = new List<double>(n);
+        double first = double.NaN, last = double.NaN;
+        for (int i = 0; i < n; i++) {
+            if (vals[i] < threshold) continue;
+            if (double.IsNaN(first)) first = times[i];
+            last = times[i];
+            busy.Add(vals[i]);
+        }
+        if (busy.Count == 0) return null;
+        busy.Sort();
+        int bn = busy.Count;
+        double median = (bn % 2 == 1) ? busy[bn / 2] : (busy[bn / 2 - 1] + busy[bn / 2]) / 2.0;
+        double sFrom = double.NaN, sTo = double.NaN, sSec = 0.0, sAvg = double.NaN;
+        int start = 0;
+        double total = 0.0;
+        for (int i = 0; i < n; i++) {
+            double v = vals[i];
+            bool gap = i > 0 && Math.Round((times[i] - times[i - 1]) * 86400.0, 3) >= gapLimit;
+            if (gap || v < threshold || Math.Abs(v - median) > median * band) {
+                start = i + 1; total = 0.0; continue;
+            }
+            total += v;
+            int cnt = i - start + 1;
+            double secs = Math.Round((times[i] - times[start]) * 86400.0, 3);
+            if (cnt >= 3 && secs > sSec) {
+                sFrom = times[start]; sTo = times[i]; sSec = secs; sAvg = total / cnt;
+            }
+        }
+        return new double[] { first, last, bn, sFrom, sTo, sSec, sAvg };
     }
 
     public static int FullGcCause(string cause) {
@@ -2804,42 +2987,58 @@ function Format-WinArg([string]$a) {
 }
 function Expand-PerfArchive([string]$file) {
     $tmp = New-TempDir
-    if ([IO.Path]::GetFileName($file).ToLowerInvariant().EndsWith('.zip')) {
-        # 全エントリに対してパス正規化と ZipSlip 防止検査を統一適用する。
-        # メモリリーク分析を実行しない場合は大容量の .hprof / .hprof.gz の一時展開を省く。
-        $za = [IO.Compression.ZipFile]::OpenRead($file)
-        try {
-            $baseFull = ([IO.Path]::GetFullPath($tmp)).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-            foreach ($e in $za.Entries) {
-                $el = $e.Name.ToLowerInvariant()
-                if ((-not $MemoryLeakAnalysis) -and ($el.EndsWith('.hprof') -or $el.EndsWith('.hprof.gz'))) { continue }
-                $rel = $e.FullName.Replace('/', [IO.Path]::DirectorySeparatorChar).Replace('\', [IO.Path]::DirectorySeparatorChar).TrimStart([IO.Path]::DirectorySeparatorChar)
-                if ($rel -eq '') { continue }
-                $dest = [IO.Path]::GetFullPath((Join-Path $tmp $rel))
-                if (-not $dest.StartsWith($baseFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
-                if ([string]::IsNullOrEmpty($e.Name)) {
-                    [void][IO.Directory]::CreateDirectory($dest)
-                } else {
-                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
-                    [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+    try {
+        if ([IO.Path]::GetFileName($file).ToLowerInvariant().EndsWith('.zip')) {
+            # 全エントリに対してパス正規化と ZipSlip 防止検査を統一適用する。
+            # メモリリーク分析を実行しない場合は大容量の .hprof / .hprof.gz の一時展開を省く。
+            $za = [IO.Compression.ZipFile]::OpenRead($file)
+            try {
+                $baseTrim = ([IO.Path]::GetFullPath($tmp)).TrimEnd('\', '/')
+                $baseFull = $baseTrim + [IO.Path]::DirectorySeparatorChar
+                $badPathRe = '[' + [regex]::Escape((-join [IO.Path]::GetInvalidPathChars()) + ':*?"<>|') + ']'
+                foreach ($e in $za.Entries) {
+                    $el = $e.Name.ToLowerInvariant()
+                    if ((-not $MemoryLeakAnalysis) -and ($el.EndsWith('.hprof') -or $el.EndsWith('.hprof.gz'))) { continue }
+                    $rel = $e.FullName.Replace('/', [IO.Path]::DirectorySeparatorChar).Replace('\', [IO.Path]::DirectorySeparatorChar).TrimStart([IO.Path]::DirectorySeparatorChar)
+                    if ($rel -eq '' -or $rel -eq '.') { continue }
+                    if ($rel -match $badPathRe) { continue }
+                    try {
+                        $dest = [IO.Path]::GetFullPath((Join-Path $tmp $rel))
+                    } catch {
+                        continue
+                    }
+                    if ($dest.Equals($baseTrim, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    if (-not $dest.StartsWith($baseFull, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    $isDir = [string]::IsNullOrEmpty($e.Name) -or $e.FullName.EndsWith('/') -or $e.FullName.EndsWith('\')
+                    if ($isDir) {
+                        [void][IO.Directory]::CreateDirectory($dest)
+                    } else {
+                        $parentDir = [IO.Path]::GetDirectoryName($dest)
+                        if (-not [string]::IsNullOrEmpty($parentDir)) { [void][IO.Directory]::CreateDirectory($parentDir) }
+                        [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+                    }
                 }
+            } finally {
+                if ($null -ne $za) { $za.Dispose() }
             }
-        } finally {
-            if ($null -ne $za) { $za.Dispose() }
-        }
-    } else {
-        $tarExe = 'tar'
-        if ($env:SystemRoot -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\tar.exe'))) { $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe' }
-        # 作業ディレクトリ .work は展開しない (perf-metrics.sh 3.1.0 までの pack は、/tmp に書けないときの .work と
-        # jboss-cli の FIFO (cli.in) も入れていた。Windows の tar.exe は FIFO を作れずに失敗するため)
-        if ($MemoryLeakAnalysis) {
-            & $tarExe -xf $file -C $tmp --exclude .work
         } else {
-            & $tarExe -xf $file -C $tmp --exclude .work --exclude '*.hprof' --exclude '*.hprof.gz'
+            $tarExe = 'tar'
+            if ($env:SystemRoot -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\tar.exe'))) { $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe' }
+            # 作業ディレクトリ .work は展開しない (perf-metrics.sh 3.1.0 までの pack は、/tmp に書けないときの .work と
+            # jboss-cli の FIFO (cli.in) も入れていた。Windows の tar.exe は FIFO を作れずに失敗するため)
+            if ($MemoryLeakAnalysis) {
+                & $tarExe -xf $file -C $tmp --exclude .work | Out-Null
+            } else {
+                & $tarExe -xf $file -C $tmp --exclude .work --exclude '*.hprof' --exclude '*.hprof.gz' --exclude '*.HPROF' --exclude '*.HPROF.GZ' | Out-Null
+            }
+            if ($LASTEXITCODE -ne 0) { throw "展開に失敗しました: $file" }
         }
-        if ($LASTEXITCODE -ne 0) { throw "展開に失敗しました: $file" }
+        return $tmp
+    } catch {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        [void]$TempDirs.Remove($tmp)
+        throw
     }
-    return $tmp
 }
 # 表示用のパス。アーカイブの中は「front_perf_all.zip > front_logs_sf-api_mid_<タスク ID>_perf.zip > front/logs/...」
 function Sub-Label([string]$label, [string]$root, [string]$path, [bool]$extracted, [bool]$archive) {
@@ -2898,12 +3097,14 @@ function Compare-PackIdentity($metaA, $metaB, $trA, $trB, [bool]$hasMetaA, [bool
     $checked = $false
     if ($hasMetaA -ne $hasMetaB) { return $false }
     if ($hasMetaA -and $hasMetaB) {
-        $checked = $true
+        $anyNonEmpty = $false
         foreach ($k in @('container.component_name', 'container.component_role', 'container.service_name', 'container.log_id', 'perf.output_dir', 'perf.start_epoch', 'perf.start_time')) {
             $va = $(if ($metaA.Contains($k)) { [string]$metaA[$k] } else { '' })
             $vb = $(if ($metaB.Contains($k)) { [string]$metaB[$k] } else { '' })
             if ($va -ne $vb) { return $false }
+            if ($va -ne '') { $anyNonEmpty = $true }
         }
+        if ($anyNonEmpty) { $checked = $true }
     }
     if ($hasCpuA -ne $hasCpuB) { return $false }
     if ($hasCpuA -and $hasCpuB) {
@@ -3021,38 +3222,40 @@ function Test-SiblingPackArchive([string]$arcPath, [string]$arcName, [string]$pa
 # perf-metrics.sh pack 命名の .tar / .tar.gz で中身もその perf/ と一致する場合だけ、重複展開を避けてスキップする。
 function Find-PerfDirs([string]$root, [string]$label, [bool]$extracted, [int]$depth, [System.Collections.Generic.List[object]]$found) {
     if (Test-PerfDir $root) { $found.Add([pscustomobject]@{ Dir = $root; Label = $label; Extracted = $extracted }); return }
-    $dirs = New-Object System.Collections.Generic.List[string]
-    $leakOnlyDirs = New-Object System.Collections.Generic.List[string]
+    $dirSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $leakDirSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $arcs = New-Object System.Collections.Generic.List[object]
     foreach ($f in (Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue)) {
-        if ($DataFiles -contains $f.Name) { if (-not $dirs.Contains($f.DirectoryName)) { $dirs.Add($f.DirectoryName) } }
+        if ($DataFileSet.Contains($f.Name)) { [void]$dirSet.Add($f.DirectoryName) }
         elseif ($ConvertJfr -and $f.Name -eq 'PerfJfrCsv.java' -and $f.Directory.Name -eq 'jfr' -and $null -ne $f.Directory.Parent) {
             $parent = $f.Directory.Parent.FullName
-            if (-not $dirs.Contains($parent) -and (Test-JfrInput $parent)) { $dirs.Add($parent) }
+            if (-not $dirSet.Contains($parent) -and (Test-JfrInput $parent)) { [void]$dirSet.Add($parent) }
         }
         elseif ($ArchiveRe.IsMatch($f.Name)) { $arcs.Add($f) }
         elseif ($MemoryLeakAnalysis) {
             $fl = $f.Name.ToLowerInvariant()
             if ($fl.EndsWith('.hprof') -or $fl.EndsWith('.hprof.gz')) {
-                if (-not $leakOnlyDirs.Contains($f.DirectoryName)) { $leakOnlyDirs.Add($f.DirectoryName) }
-            } elseif ($fl.EndsWith('.txt') -and $fl -ne 'jvm_info.txt' -and -not $dirs.Contains($f.DirectoryName) -and -not $leakOnlyDirs.Contains($f.DirectoryName)) {
+                [void]$leakDirSet.Add($f.DirectoryName)
+            } elseif ($fl.EndsWith('.txt') -and $fl -ne 'jvm_info.txt' -and -not $dirSet.Contains($f.DirectoryName) -and -not $leakDirSet.Contains($f.DirectoryName)) {
+                $dLeaf = $f.Directory.Name.ToLowerInvariant()
+                if ($dLeaf -eq 'threaddump' -or $dLeaf -eq 'jfr') { continue }
                 Initialize-LeakAnalyzer
-                if ([PerfLeakAnalyzer]::IsHistogramFile($f.FullName)) { $leakOnlyDirs.Add($f.DirectoryName) }
+                if ([PerfLeakAnalyzer]::IsHistogramFile($f.FullName)) { [void]$leakDirSet.Add($f.DirectoryName) }
             }
         }
     }
-    foreach ($ld in ($leakOnlyDirs | Sort-Object)) {
-        if ($dirs.Contains($ld)) { continue }
+    foreach ($ld in ($leakDirSet | Sort-Object)) {
+        if ($dirSet.Contains($ld)) { continue }
         # すでに認識された perf/ の直下の leak/ サブフォルダは別タスクとして扱わない
         $pLd = [IO.Path]::GetDirectoryName($ld)
         if ((Split-Path -Leaf $ld).ToLowerInvariant() -eq 'leak') {
-            if ($dirs.Contains($pLd)) { continue }
-            if ((Split-Path -Leaf $pLd).ToLowerInvariant() -eq 'perf') { $dirs.Add($pLd); continue }
+            if ($dirSet.Contains($pLd)) { continue }
+            if ((Split-Path -Leaf $pLd).ToLowerInvariant() -eq 'perf') { [void]$dirSet.Add($pLd); continue }
         }
-        $dirs.Add($ld)
+        [void]$dirSet.Add($ld)
     }
     $parents = @{}
-    foreach ($d in ($dirs | Sort-Object)) {
+    foreach ($d in ($dirSet | Sort-Object)) {
         $found.Add([pscustomobject]@{ Dir = $d; Label = (Sub-Label $label $root $d $extracted $false); Extracted = $extracted })
         $pd = [IO.Path]::GetDirectoryName($d)
         if (-not $parents.ContainsKey($pd)) { $parents[$pd] = New-Object System.Collections.Generic.List[string] }
@@ -3155,6 +3358,7 @@ function New-Sheet([string]$name, [string]$title, [string]$note, [int]$freezeCol
         Groups = (New-Object System.Collections.Generic.List[object])
         CF = (New-Object System.Collections.Generic.List[object])
         C = @{}
+        StatCache = @{}
         Truncated = $false
     }
 }
@@ -3171,6 +3375,7 @@ function Add-Row($sh, [object[]]$vals, [string]$group) {
         $sh.Groups.Add([pscustomobject]@{ Key = $group; Start = $n; End = $n; R1 = 0; R2 = 0 })
     } else { $sh.Groups[$sh.Groups.Count - 1].End = $n }
     $sh.Rows.Add($vals)
+    if ($sh.StatCache.Count -gt 0) { $sh.StatCache.Clear() }
 }
 # 条件付き書式 (列 ID, 種類, 値, dxf)  種類: ge / gt / lt / eq (数値) / eqs (文字列) / bar
 function Add-CF($sh, [string]$id, [string]$kind, [string]$val, [int]$dxf) { if ($sh.C.ContainsKey($id)) { $sh.CF.Add(@($sh.C[$id], $kind, $val, $dxf)) } }
@@ -3264,6 +3469,7 @@ function Drop-EmptyCols($sh, [string[]]$keep) {
     $cols = New-Object System.Collections.Generic.List[object]; $C2 = @{}
     foreach ($c in $idx) { $cols.Add($sh.Cols[$c]); $C2[$ids[$c]] = $cols.Count }
     $sh.Cols = $cols; $sh.Rows = [PerfRpt]::ProjectRows($sh.Rows, $idx); $sh.C = $C2
+    if ($sh.StatCache.Count -gt 0) { $sh.StatCache.Clear() }
     $cf = New-Object System.Collections.Generic.List[object]
     foreach ($x in $sh.CF) { $old = [int]$x[0] - 1; $k = $ids[$old]; if ($C2.ContainsKey($k)) { $cf.Add(@($C2[$k], $x[1], $x[2], $x[3])) } }
     $sh.CF = $cf
@@ -3331,13 +3537,19 @@ function ColStat($sh, [string]$id, $grp = $null) {
     $c = [int]$sh.C[$id] - 1
     $a = 0; $b = $sh.Rows.Count - 1
     if ($null -ne $grp) { $a = [int]$grp.Start; $b = [int]$grp.End }
-    return Wrap-Stat ([PerfRpt]::StatColumn($sh.Rows, $c, $a, $b))
+    $ck = ([string]$c) + '|' + $a + '|' + $b
+    if ($sh.StatCache.ContainsKey($ck)) { return $sh.StatCache[$ck] }
+    $st = Wrap-Stat ([PerfRpt]::StatColumn($sh.Rows, $c, $a, $b))
+    $sh.StatCache[$ck] = $st
+    return $st
 }
 function ColSum($sh, [string]$id, $grp = $null) {
     if ($null -eq $sh -or -not $sh.C.ContainsKey($id)) { return $null }
     $c = [int]$sh.C[$id] - 1
     $a = 0; $b = $sh.Rows.Count - 1
     if ($null -ne $grp) { $a = [int]$grp.Start; $b = [int]$grp.End }
+    $ck = ([string]$c) + '|' + $a + '|' + $b
+    if ($sh.StatCache.ContainsKey($ck)) { $st = $sh.StatCache[$ck]; return $(if ($null -ne $st) { $st.Sum } else { $null }) }
     return [PerfRpt]::SumColumn($sh.Rows, $c, $a, $b)
 }
 function ColMax($sh, [string]$id, $grp = $null) {
@@ -3345,6 +3557,8 @@ function ColMax($sh, [string]$id, $grp = $null) {
     $c = [int]$sh.C[$id] - 1
     $a = 0; $b = $sh.Rows.Count - 1
     if ($null -ne $grp) { $a = [int]$grp.Start; $b = [int]$grp.End }
+    $ck = ([string]$c) + '|' + $a + '|' + $b
+    if ($sh.StatCache.ContainsKey($ck)) { $st = $sh.StatCache[$ck]; return $(if ($null -ne $st) { $st.Max } else { $null }) }
     return [PerfRpt]::MaxColumn($sh.Rows, $c, $a, $b)
 }
 function ColLast($sh, [string]$id, $grp = $null) {
@@ -3374,6 +3588,12 @@ function Write-TableSheet([System.IO.Compression.ZipArchive]$zip, $sh, [int]$she
     $e = $zip.CreateEntry("xl/worksheets/sheet$sheetIdx.xml", [IO.Compression.CompressionLevel]::Fastest)
     $w = New-Object IO.StreamWriter($e.Open(), $Utf8, 1048576)
     try {
+    if ($nc -le 0) {
+        $w.Write((Ws-Begin $sh.Tab $true 0 0 $false 90))
+        $w.Write('<sheetData>' + (Row 1 (StrC 'A1' $sh.Title $S_TITLE) 24) + (Row 2 (StrC 'A2' $sh.Note $S_NOTE) 0) + (Row 7 (StrC 'A7' '（この期間のデータがありません）' $S_NOTE) 0) + '</sheetData>')
+        $w.Write((Ws-End 'landscape' $true $false $sh.Title ''))
+        return
+    }
     $w.Write((Ws-Begin $sh.Tab $true $(if ($nr -gt 0) { $sh.FreezeCols } else { 0 }) $(if ($nr -gt 0) { 6 } else { 0 }) $false 90))
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append('<cols>')
@@ -3414,46 +3634,46 @@ function Write-TableSheet([System.IO.Compression.ZipArchive]$zip, $sh, [int]$she
     for ($c = 0; $c -lt $nc; $c++) { $fm[$c] = $sh.Cols[$c].Fmt; $s2 = $FMTS[$fm[$c]]; if ($null -eq $s2) { $s2 = $S_TEXT }; $st[$c] = $s2 }
     $PerfRpt::WriteRows($w, $sh.Rows, $fm, $st, $S_TEXT, $DATA_ROW, $COLN)
     $w.Write('</sheetData>')
-    $extra = ''
+    $extraSb = New-Object System.Text.StringBuilder
     $last = $DATA_ROW + [Math]::Max($nr, 1) - 1
     if ($nr -gt 0) {
-        $extra += '<autoFilter ref="A6:' + $COLN[$nc] + $last + '"/>'
+        [void]$extraSb.Append('<autoFilter ref="A6:' + $COLN[$nc] + $last + '"/>')
         Add-DefName $sheetIdx '_xlnm._FilterDatabase' ((Quote-Sheet $sh.Name) + '!$A$6:$' + $COLN[$nc] + '$' + $last)
     }
-    $extra += Merges $merges
+    [void]$extraSb.Append((Merges $merges))
     if ($nr -gt 0 -and $sh.CF.Count -gt 0) {
         $prio = 1
         foreach ($cf in $sh.CF) {
             $col = $COLN[[int]$cf[0]]; $sq = $col + $DATA_ROW + ':' + $col + $last
-            $extra += '<conditionalFormatting sqref="' + $sq + '">'
+            [void]$extraSb.Append('<conditionalFormatting sqref="' + $sq + '">')
             switch ($cf[1]) {
-                'ge' { $extra += '<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="greaterThanOrEqual"><formula>' + $cf[2] + '</formula></cfRule>' }
-                'gt' { $extra += '<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="greaterThan"><formula>' + $cf[2] + '</formula></cfRule>' }
-                'lt' { $extra += '<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="lessThan"><formula>' + $cf[2] + '</formula></cfRule>' }
-                'eq' { $extra += '<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="equal"><formula>' + $cf[2] + '</formula></cfRule>' }
-                'eqs' { $extra += '<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="equal"><formula>' + (X ('"' + $cf[2] + '"')) + '</formula></cfRule>' }
-                'bar' { $extra += '<cfRule type="dataBar" priority="' + $prio + '"><dataBar><cfvo type="num" val="0"/><cfvo type="num" val="' + $cf[2] + '"/><color rgb="FFA6A6A6"/></dataBar></cfRule>' }
+                'ge' { [void]$extraSb.Append('<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="greaterThanOrEqual"><formula>' + $cf[2] + '</formula></cfRule>') }
+                'gt' { [void]$extraSb.Append('<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="greaterThan"><formula>' + $cf[2] + '</formula></cfRule>') }
+                'lt' { [void]$extraSb.Append('<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="lessThan"><formula>' + $cf[2] + '</formula></cfRule>') }
+                'eq' { [void]$extraSb.Append('<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="equal"><formula>' + $cf[2] + '</formula></cfRule>') }
+                'eqs' { [void]$extraSb.Append('<cfRule type="cellIs" dxfId="' + $cf[3] + '" priority="' + $prio + '" operator="equal"><formula>' + (X ('"' + $cf[2] + '"')) + '</formula></cfRule>') }
+                'bar' { [void]$extraSb.Append('<cfRule type="dataBar" priority="' + $prio + '"><dataBar><cfvo type="num" val="0"/><cfvo type="num" val="' + $cf[2] + '"/><color rgb="FFA6A6A6"/></dataBar></cfRule>') }
             }
-            $extra += '</conditionalFormatting>'
+            [void]$extraSb.Append('</conditionalFormatting>')
             $prio++
         }
     }
     # リンク (Links = @(セル, 相対パス) の並び。比較サマリーのタスク一覧 → タスクごとのブック)。
     # 関係のファイル (.rels) は、このシートのエントリを閉じた後に書く (zip は 1 つずつしか書けない)
-    $rl = ''
+    $rlSb = New-Object System.Text.StringBuilder
     if ($null -ne $sh.PSObject.Properties['Links'] -and $sh.Links.Count -gt 0) {
-        $hl = ''; $k = 0
+        $hlSb = New-Object System.Text.StringBuilder; $k = 0
         foreach ($lk in $sh.Links) {
             $k++
-            $hl += '<hyperlink ref="' + $lk[0] + '" r:id="rId' + $k + '"/>'
-            $rl += '<Relationship Id="rId' + $k + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="' + (X $lk[1]) + '" TargetMode="External"/>'
+            [void]$hlSb.Append('<hyperlink ref="' + $lk[0] + '" r:id="rId' + $k + '"/>')
+            [void]$rlSb.Append('<Relationship Id="rId' + $k + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="' + (X $lk[1]) + '" TargetMode="External"/>')
         }
-        $extra += '<hyperlinks>' + $hl + '</hyperlinks>'
+        [void]$extraSb.Append('<hyperlinks>' + $hlSb.ToString() + '</hyperlinks>')
     }
     Add-DefName $sheetIdx '_xlnm.Print_Titles' ((Quote-Sheet $sh.Name) + '!$4:$6')
-    $w.Write((Ws-End 'landscape' $true $false $sh.Title $extra))
+    $w.Write((Ws-End 'landscape' $true $false $sh.Title $extraSb.ToString()))
     } finally { $w.Dispose() }
-    if ($rl -ne '') { Add-TextEntry $zip ('xl/worksheets/_rels/sheet' + $sheetIdx + '.xml.rels') ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + $rl + '</Relationships>') }
+    if ($rlSb.Length -gt 0) { Add-TextEntry $zip ('xl/worksheets/_rels/sheet' + $sheetIdx + '.xml.rels') ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + $rlSb.ToString() + '</Relationships>') }
 }
 
 $DefNames = New-Object System.Collections.Generic.List[object]
@@ -3482,7 +3702,7 @@ function Add-CsvSection($sections, $t, [string]$title, [string]$note, [object[]]
         $cols.Add($col)
     }
     if ($t.SyntheticEpoch) { $used['epoch'] = $true }
-    $extras = @($t.H | Where-Object { -not $used.ContainsKey($_) })
+    $extras = @($t.H | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not $used.ContainsKey($_) })
     foreach ($key in $extras) { $cols.Add(@($key, $key, 'text')) }
     if ($cols.Count -eq 0) { return }
     $head = @($cols | ForEach-Object { $_[1] })
@@ -3497,8 +3717,9 @@ function Add-CsvSection($sections, $t, [string]$title, [string]$note, [object[]]
         $values = New-Object 'object[]' $cols.Count
         for ($i = 0; $i -lt $cols.Count; $i++) {
             $col = $cols[$i]
+            $bfmt = ($col[2] -replace '\+[0-9]*$', '')
             if ($col.Count -gt 3) { $values[$i] = & $col[3] }
-            elseif ($col[2] -in @('int', 'dec1', 'dec2')) { $values[$i] = [PerfRpt]::GD($t, $r, $col[0]) }
+            elseif ($bfmt -in @('int', 'dec1', 'dec2', 'dec3', 'pct', 'intb', 'dec1b', 'dec2b', 'pctb')) { $values[$i] = [PerfRpt]::GD($t, $r, $col[0]) }
             else { $values[$i] = [PerfRpt]::G($t, $r, $col[0]) }
         }
         Sec-Add $sec $values
@@ -3519,30 +3740,34 @@ function Sec-Span([string]$fm, [int]$pos, [int]$nc) {
 function Sec-Xml($sec, [double[]]$widths, [ref]$r, [System.Collections.Generic.List[string]]$merges) {
     $nc = $widths.Length
     $sb = New-Object System.Text.StringBuilder
+    $cb = New-Object System.Text.StringBuilder
     $row = $r.Value
     $total = 0.0; foreach ($x in $widths) { $total += $x }
     if ($sec.Title -ne '') { [void]$sb.Append((Row $row (StrC ('A' + $row) ('■ ' + $sec.Title) $S_SEC) 20)); $row++ }
     if ($sec.Note -ne '') {
-        $cells = StrC ('A' + $row) $sec.Note $S_NOTEW
-        for ($j = 2; $j -le $nc; $j++) { $cells += EmptyC ($COLN[$j] + $row) $S_NOTEW }
-        [void]$sb.Append((Row $row $cells ([Math]::Max(15, (WrapHt $sec.Note ($total * 0.98)))))); $merges.Add('A' + $row + ':' + $COLN[$nc] + $row); $row++
+        [void]$cb.Clear()
+        [void]$cb.Append((StrC ('A' + $row) $sec.Note $S_NOTEW))
+        for ($j = 2; $j -le $nc; $j++) { [void]$cb.Append((EmptyC ($COLN[$j] + $row) $S_NOTEW)) }
+        [void]$sb.Append((Row $row $cb.ToString() ([Math]::Max(15, (WrapHt $sec.Note ($total * 0.98))))))
+        if ($nc -gt 1) { $merges.Add('A' + $row + ':' + $COLN[$nc] + $row) }
+        $row++
     }
     if ($null -ne $sec.Head -and $sec.Head.Count -gt 0) {
-        $cells = ''; $pos = 1; $hh = 20
+        [void]$cb.Clear(); $pos = 1; $hh = 20
         for ($i = 0; $i -lt $sec.Head.Count -and $pos -le $nc; $i++) {
             $sp = Sec-Span $sec.Fmt[$i] $pos $nc
-            $cells += StrC ($COLN[$pos] + $row) $sec.Head[$i] $S_HDR
-            for ($j = $pos + 1; $j -le $pos + $sp[1]; $j++) { $cells += EmptyC ($COLN[$j] + $row) $S_HDR }
+            [void]$cb.Append((StrC ($COLN[$pos] + $row) $sec.Head[$i] $S_HDR))
+            for ($j = $pos + 1; $j -le $pos + $sp[1]; $j++) { [void]$cb.Append((EmptyC ($COLN[$j] + $row) $S_HDR)) }
             if ($sp[1] -gt 0) { $merges.Add($COLN[$pos] + $row + ':' + $COLN[$pos + $sp[1]] + $row) }
             # 見出しは太字のため少し広めに見積もって折り返しの行数を求める
             $wd = 0.0; for ($j = $pos; $j -le $pos + $sp[1]; $j++) { $wd += $widths[$j - 1] }
             $h = WrapHt $sec.Head[$i] ($wd * 0.85); if ($h -gt $hh) { $hh = $h }
             $pos += $sp[1] + 1
         }
-        [void]$sb.Append((Row $row $cells $hh)); $row++
+        [void]$sb.Append((Row $row $cb.ToString() $hh)); $row++
     }
     foreach ($vals in $sec.Rows) {
-        $cells = ''; $ht = 0; $pos = 1
+        [void]$cb.Clear(); $ht = 0; $pos = 1
         for ($i = 0; $i -lt $sec.Fmt.Count -and $pos -le $nc; $i++) {
             $sp = Sec-Span $sec.Fmt[$i] $pos $nc
             $fm = $sp[0]
@@ -3550,22 +3775,21 @@ function Sec-Xml($sec, [double[]]$widths, [ref]$r, [System.Collections.Generic.L
             if ($v -is [hashtable]) { if ($v.ContainsKey('F')) { $fm = $v['F'] }; $v = $v['V'] }
             $st = $SEC_STYLE[$fm]; if ($null -eq $st) { $st = $S_TEXT }
             $ref = $COLN[$pos] + $row
-            if ($null -eq $v) { $cells += EmptyC $ref $st }
-            elseif ($v -is [string] -or @('text', 'textc', 'wrap', 'key', 'bold', 'big', 'muted', 'sevh', 'sevm', 'sevl', 'note', 'code') -contains $fm) { $cells += StrC $ref ([string]$v) $st }
-            else { $cells += NumC $ref $v $st }
-            $wd = 0.0; for ($j = $pos; $j -le $pos + $sp[1]; $j++) { $wd += $widths[$j - 1] }
-            for ($j = $pos + 1; $j -le $pos + $sp[1]; $j++) { $cells += EmptyC ($COLN[$j] + $row) $st }
+            if ($null -eq $v) { [void]$cb.Append((EmptyC $ref $st)) }
+            elseif ($v -is [string] -or @('text', 'textc', 'wrap', 'key', 'bold', 'big', 'muted', 'sevh', 'sevm', 'sevl', 'note', 'code') -contains $fm) { [void]$cb.Append((StrC $ref ([string]$v) $st)) }
+            else { [void]$cb.Append((NumC $ref $v $st)) }
+            for ($j = $pos + 1; $j -le $pos + $sp[1]; $j++) { [void]$cb.Append((EmptyC ($COLN[$j] + $row) $st)) }
             if ($sp[1] -gt 0) { $merges.Add($COLN[$pos] + $row + ':' + $COLN[$pos + $sp[1]] + $row) }
-            if ($null -ne $v -and @('wrap', 'bold', 'big', 'key', 'text', 'note', 'sevh', 'sevm', 'sevl', 'code') -contains $fm) {
+            if ($null -ne $v -and @('wrap', 'bold', 'big', 'note', 'sevh', 'sevm', 'sevl', 'code') -contains $fm) {
+                $wd = 0.0; for ($j = $pos; $j -le $pos + $sp[1]; $j++) { $wd += $widths[$j - 1] }
                 # note・code は 9 ポイントのため 1 行に入る文字が多い
                 $h = WrapHt ([string]$v) $(if ($fm -eq 'note' -or $fm -eq 'code') { $wd * 1.15 } else { $wd })
-                if ($fm -eq 'big') { $h = [Math]::Max(30, $h * 1.25) }
-                if ($fm -eq 'text' -or $fm -eq 'key') { $h = 0 }
+                if ($fm -eq 'big') { $h = [Math]::Min(409, [Math]::Max(30, $h * 1.25)) }
                 if ($h -gt $ht) { $ht = $h }
             }
             $pos += $sp[1] + 1
         }
-        [void]$sb.Append((Row $row $cells $ht)); $row++
+        [void]$sb.Append((Row $row $cb.ToString() $ht)); $row++
     }
     $r.Value = $row + 1
     return $sb.ToString()
@@ -3603,7 +3827,7 @@ function Get-SectionLayout($secs, [double[]]$widths, [bool]$hasSub, [bool]$hasNo
 }
 function Write-SectionsSheet([int]$sheetIdx, [string]$name, [string]$title, [string]$note, [double[]]$widths, $secs, [string]$tab, [string]$orient, [bool]$selected, [string]$sub = '') {
     $nc = $widths.Length
-    foreach ($sec in $secs) { $nc = [Math]::Max($nc, $sec.Head.Count) }
+    foreach ($sec in $secs) { if ($null -ne $sec -and $null -ne $sec.Head) { $nc = [Math]::Max($nc, $sec.Head.Count) } }
     if ($nc -ge $COLN.Length) { throw "$name : Excel の上限 (16,384 列) を超えています ($nc 列)" }
     if ($nc -gt $widths.Length) { $widths += @(20.0) * ($nc - $widths.Length) }
     $sb = New-Object System.Text.StringBuilder
@@ -3616,7 +3840,11 @@ function Write-SectionsSheet([int]$sheetIdx, [string]$name, [string]$title, [str
     $total = 0.0; foreach ($x in $widths) { $total += $x }
     $r = 2
     if ($sub -ne '') { [void]$sb.Append((Row $r (StrC ('A' + $r) $sub $S_HEAD) 21)); $r++ }
-    if ($note -ne '') { [void]$sb.Append((Row $r (StrC ('A' + $r) $note $S_NOTEW) ([Math]::Max(15, (WrapHt $note ($total * 0.98)))))); $merges.Add('A' + $r + ':' + $COLN[$nc] + $r); $r++ }
+    if ($note -ne '') {
+        [void]$sb.Append((Row $r (StrC ('A' + $r) $note $S_NOTEW) ([Math]::Max(15, (WrapHt $note ($total * 0.98))))))
+        if ($nc -gt 1) { $merges.Add('A' + $r + ':' + $COLN[$nc] + $r) }
+        $r++
+    }
     $r++
     foreach ($sec in $secs) { if ($null -ne $sec) { [void]$sb.Append((Sec-Xml $sec $widths ([ref]$r) $merges)) } }
     [void]$sb.Append('</sheetData>')
@@ -3949,6 +4177,7 @@ function Add-ConstCol($sh, [string]$id, [string]$after, [string]$cat, [string]$l
     foreach ($k in @($sh.C.Keys)) { if ([int]$sh.C[$k] -gt $pos) { $sh.C[$k] = [int]$sh.C[$k] + 1 } }
     $sh.C[$id] = $pos + 1
     $PerfRpt::InsertColumn($sh.Rows, $pos, $value, -1, $null)
+    if ($sh.StatCache.Count -gt 0) { $sh.StatCache.Clear() }
     for ($i = 0; $i -lt $sh.CF.Count; $i++) { $x = $sh.CF[$i]; if ([int]$x[0] -gt $pos) { $sh.CF[$i] = @(([int]$x[0] + 1), $x[1], $x[2], $x[3]) } }
 }
 # 計算した値の列を列 after の右に足す。byT = 日時 (1 列目の値) → 値 (無い行は空欄)。calc = 計算方法の説明 (項目説明書の「計算方法」)。
@@ -3963,6 +4192,7 @@ function Add-ValCol($sh, [string]$id, [string]$after, [string]$cat, [string]$lab
     $sh.C[$id] = $pos + 1
     # 各行の日時 (差し込む前の行の ct 列) で byT を引いた値を入れる
     $PerfRpt::InsertColumn($sh.Rows, $pos, $null, $ct, $byT)
+    if ($sh.StatCache.Count -gt 0) { $sh.StatCache.Clear() }
     for ($i = 0; $i -lt $sh.CF.Count; $i++) { $x = $sh.CF[$i]; if ([int]$x[0] -gt $pos) { $sh.CF[$i] = @(([int]$x[0] + 1), $x[1], $x[2], $x[3]) } }
 }
 
@@ -4105,7 +4335,9 @@ function Add-TextEntry([System.IO.Compression.ZipArchive]$zip, [string]$name, [s
 # ($wbWriter は呼び出し元の変数を使うため、この関数の変数は wb で始めて、呼び出し元の変数と名前が重ならないようにする)
 # wbStyles = styles.xml (省略時はレポートのモノトーンのスタイル $StylesXml。項目説明書は $GuideStylesXml)
 function Write-Book([string]$wbPath, $wbBook, [scriptblock]$wbWriter, [string]$wbTitle, [string]$wbSubject, [string]$wbStyles = '', $wbDigest = $null) {
-    $wbTmp = Join-Path (Split-Path -Parent $wbPath) ('.' + [IO.Path]::GetFileName($wbPath) + '.' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    $wbDir = Split-Path -Parent $wbPath
+    if ([string]::IsNullOrEmpty($wbDir)) { $wbDir = (Get-Location).ProviderPath }
+    $wbTmp = Join-Path $wbDir ('.perfrpt_' + [Guid]::NewGuid().ToString('N').Substring(0, 12) + '.tmp')
     $wbFs = [IO.File]::Open($wbTmp, [IO.FileMode]::CreateNew)
     $wbZip = $null
     $script:NCH = 0
@@ -4118,43 +4350,43 @@ function Write-Book([string]$wbPath, $wbBook, [scriptblock]$wbWriter, [string]$w
             Add-TextEntry $wbZip 'xl/styles.xml' ($wbStyles.Replace("`r`n", "`n").TrimEnd("`n") + "`n")
             $wbSorted = @($DefNames.ToArray())
             [Array]::Sort($wbSorted, [Comparison[object]] { param($p, $q) $c = [string]::CompareOrdinal([string]$p[1], [string]$q[1]); if ($c -ne 0) { return $c }; return ([int]$p[0]).CompareTo([int]$q[0]) })
-            $wbX = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            $wbX += '<workbookPr/><bookViews><workbookView xWindow="0" yWindow="0" windowWidth="28800" windowHeight="15600" tabRatio="900" activeTab="0"/></bookViews><sheets>'
-            for ($wbI = 0; $wbI -lt $wbBook.Count; $wbI++) { $wbX += '<sheet name="' + (X $wbBook[$wbI].Name) + '" sheetId="' + ($wbI + 1) + '"' + $(if ($wbBook[$wbI].Hidden) { ' state="hidden"' } else { '' }) + ' r:id="rId' + ($wbI + 1) + '"/>' }
-            $wbX += '</sheets>'
+            $wbSb = New-Object System.Text.StringBuilder
+            [void]$wbSb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr/><bookViews><workbookView xWindow="0" yWindow="0" windowWidth="28800" windowHeight="15600" tabRatio="900" activeTab="0"/></bookViews><sheets>')
+            for ($wbI = 0; $wbI -lt $wbBook.Count; $wbI++) { [void]$wbSb.Append('<sheet name="' + (X $wbBook[$wbI].Name) + '" sheetId="' + ($wbI + 1) + '"' + $(if ($wbBook[$wbI].Hidden) { ' state="hidden"' } else { '' }) + ' r:id="rId' + ($wbI + 1) + '"/>') }
+            [void]$wbSb.Append('</sheets>')
             if ($wbSorted.Count -gt 0) {
-                $wbX += '<definedNames>'
+                [void]$wbSb.Append('<definedNames>')
                 foreach ($wbD in $wbSorted) {
-                    if ($wbD[1] -eq '_xlnm._FilterDatabase') { $wbX += '<definedName name="' + $wbD[1] + '" localSheetId="' + $wbD[0] + '" hidden="1">' + (X $wbD[2]) + '</definedName>' }
-                    else { $wbX += '<definedName name="' + $wbD[1] + '" localSheetId="' + $wbD[0] + '">' + (X $wbD[2]) + '</definedName>' }
+                    if ($wbD[1] -eq '_xlnm._FilterDatabase') { [void]$wbSb.Append('<definedName name="' + $wbD[1] + '" localSheetId="' + $wbD[0] + '" hidden="1">' + (X $wbD[2]) + '</definedName>') }
+                    else { [void]$wbSb.Append('<definedName name="' + $wbD[1] + '" localSheetId="' + $wbD[0] + '">' + (X $wbD[2]) + '</definedName>') }
                 }
-                $wbX += '</definedNames>'
+                [void]$wbSb.Append('</definedNames>')
             }
-            $wbX += '<calcPr calcId="191029"/></workbook>'
-            Add-TextEntry $wbZip 'xl/workbook.xml' $wbX
-            $wbX = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            for ($wbI = 0; $wbI -lt $wbBook.Count; $wbI++) { $wbX += '<Relationship Id="rId' + ($wbI + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet' + ($wbI + 1) + '.xml"/>' }
-            $wbX += '<Relationship Id="rId' + ($wbBook.Count + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+            [void]$wbSb.Append('<calcPr calcId="191029"/></workbook>')
+            Add-TextEntry $wbZip 'xl/workbook.xml' $wbSb.ToString()
+            [void]$wbSb.Clear()
+            [void]$wbSb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">')
+            for ($wbI = 0; $wbI -lt $wbBook.Count; $wbI++) { [void]$wbSb.Append('<Relationship Id="rId' + ($wbI + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet' + ($wbI + 1) + '.xml"/>') }
+            [void]$wbSb.Append('<Relationship Id="rId' + ($wbBook.Count + 1) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>')
             if ($null -ne $wbDigest) {
-                $wbX += '<Relationship Id="rId' + ($wbBook.Count + 2) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>'
+                [void]$wbSb.Append('<Relationship Id="rId' + ($wbBook.Count + 2) + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>')
             }
-            Add-TextEntry $wbZip 'xl/_rels/workbook.xml.rels' ($wbX + '</Relationships>')
-            $wbX = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
-            $wbX += '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
-            $wbX += '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-            for ($wbI = 1; $wbI -le $wbBook.Count; $wbI++) { $wbX += '<Override PartName="/xl/worksheets/sheet' + $wbI + '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' }
-            $wbX += '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            [void]$wbSb.Append('</Relationships>')
+            Add-TextEntry $wbZip 'xl/_rels/workbook.xml.rels' $wbSb.ToString()
+            [void]$wbSb.Clear()
+            [void]$wbSb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>')
+            for ($wbI = 1; $wbI -le $wbBook.Count; $wbI++) { [void]$wbSb.Append('<Override PartName="/xl/worksheets/sheet' + $wbI + '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>') }
+            [void]$wbSb.Append('<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>')
             if ($wbN -gt 0) {
-                $wbX += '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
-                for ($wbI = 1; $wbI -le $wbN; $wbI++) { $wbX += '<Override PartName="/xl/charts/chart' + $wbI + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>' }
+                [void]$wbSb.Append('<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>')
+                for ($wbI = 1; $wbI -le $wbN; $wbI++) { [void]$wbSb.Append('<Override PartName="/xl/charts/chart' + $wbI + '.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>') }
             }
             if ($null -ne $wbDigest) {
-                $wbX += '<Override PartName="/customXml/item1.xml" ContentType="application/xml"/><Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/>'
+                [void]$wbSb.Append('<Override PartName="/customXml/item1.xml" ContentType="application/xml"/><Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/>')
                 Add-TaskDigest $wbZip $wbDigest
             }
-            $wbX += '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
-            $wbX += '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>'
-            Add-TextEntry $wbZip '[Content_Types].xml' $wbX
+            [void]$wbSb.Append('<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>')
+            Add-TextEntry $wbZip '[Content_Types].xml' $wbSb.ToString()
             Add-TextEntry $wbZip '_rels/.rels' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>')
             $wbW3c = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', $Inv)
             Add-TextEntry $wbZip 'docProps/core.xml' ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + "`n" + '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>' + (X $wbTitle) + '</dc:title><dc:subject>' + (X $wbSubject) + '</dc:subject><dc:creator>New-PerfMetricsReport.ps1</dc:creator><cp:lastModifiedBy>New-PerfMetricsReport.ps1</cp:lastModifiedBy><dcterms:created xsi:type="dcterms:W3CDTF">' + $wbW3c + '</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">' + $wbW3c + '</dcterms:modified></cp:coreProperties>')
@@ -4203,10 +4435,13 @@ function Read-MetaFile([string]$dir) {
 }
 function Read-Meta([string]$dir) { return Get-PerfMeta (Read-MetaFile $dir) }
 function Get-RecOffsetFromMeta($meta) {
-    $uo = $(if ($null -ne $meta -and $meta.Contains('perf.utc_offset')) { [string]$meta['perf.utc_offset'] } else { '' })
-    if ($uo -match '^([+-])([0-9]{2})([0-9]{2})$') {
-        $sg = $(if ($Matches[1] -eq '-') { -1 } else { 1 })
-        return [double]($sg * ([int]$Matches[2] * 3600 + [int]$Matches[3] * 60))
+    $uo = $(if ($null -ne $meta -and $meta.Contains('perf.utc_offset')) { ([string]$meta['perf.utc_offset']).Trim() } else { '' })
+    if ($uo -match '^(?i)(?:UTC)?([+-])([0-9]{2}):?([0-9]{2})$') {
+        $hh = [int]$Matches[2]; $mm = [int]$Matches[3]
+        if ($hh -le 14 -and $mm -le 59 -and ($hh -lt 14 -or $mm -eq 0)) {
+            $sg = $(if ($Matches[1] -eq '-') { -1 } else { 1 })
+            return [double]($sg * ($hh * 3600 + $mm * 60))
+        }
     }
     return 0.0
 }
@@ -4216,10 +4451,16 @@ function Epoch-ToOffsetDateTime([double]$ep, [double]$recOffset) {
     return ([DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Unspecified)).AddSeconds($ep + $recOffset)
 }
 function Format-UtcOffsetLabel($meta) {
-    $uo = $(if ($null -ne $meta -and $meta.Contains('perf.utc_offset')) { [string]$meta['perf.utc_offset'] } else { '' })
-    if ($uo -match '^([+-])([0-9]{2})([0-9]{2})$') { return 'UTC' + $Matches[1] + $Matches[2] + ':' + $Matches[3] }
-    if ($uo -ne '') { return 'UTC' + $uo }
-    return 'UTC'
+    $uo = $(if ($null -ne $meta -and $meta.Contains('perf.utc_offset')) { ([string]$meta['perf.utc_offset']).Trim() } else { '' })
+    if ($uo -eq '' -or $uo -match '^(?i)(Z|UTC)$') { return 'UTC' }
+    if ($uo -match '^(?i)(?:UTC)?([+-])([0-9]{2}):?([0-9]{2})$') {
+        $hh = [int]$Matches[2]; $mm = [int]$Matches[3]
+        if ($hh -le 14 -and $mm -le 59 -and ($hh -lt 14 -or $mm -eq 0)) {
+            return 'UTC' + $Matches[1] + $Matches[2] + ':' + $Matches[3]
+        }
+    }
+    if ($uo -match '^(?i)UTC') { return $uo }
+    return 'UTC' + $uo
 }
 function Resolve-StartTimeFromCpuRange($tr, $meta) {
     $sortStartEp = $null; $sortEndEp = $null
@@ -4340,7 +4581,9 @@ function Get-WhoFromData($meta, [string]$dirHint, [string]$fallbackLogId, $st, [
     }
 }
 function Get-Who($meta, [string]$dir, [string]$label = '') {
-    $fallbackLid = Split-Path -Leaf (Split-Path -Parent $dir)
+    $parent = Split-Path -Parent $dir
+    $fallbackLid = $(if (-not [string]::IsNullOrEmpty($parent)) { Split-Path -Leaf $parent } else { '' })
+    if ($fallbackLid -match '^perfrpt_[0-9a-fA-F]{32}$') { $fallbackLid = '' }
     $st = Get-StartTime $dir $meta
     return Get-WhoFromData $meta $dir $fallbackLid $st $label
 }
@@ -4349,9 +4592,14 @@ function Get-Who($meta, [string]$dir, [string]$label = '') {
 # JFR (.jfr) → CSV (-ConvertJfr)。perf/jfr/PerfJfrCsv.java (perf-metrics.sh が書いたもの) を PC の JDK で実行する
 #------------------------------------------------------------------------------
 function Find-Java() {
-    if ($JavaPath -ne '') { if (Test-Path -LiteralPath $JavaPath) { return (Resolve-Path -LiteralPath $JavaPath).ProviderPath }; throw "java が見つかりません: $JavaPath" }
-    if ($env:JAVA_HOME) { $j = Join-Path $env:JAVA_HOME 'bin\java.exe'; if (Test-Path -LiteralPath $j) { return $j } }
-    $c = Get-Command java -ErrorAction SilentlyContinue
+    if ($JavaPath -ne '') { if (Test-Path -LiteralPath $JavaPath -PathType Leaf) { return (Resolve-Path -LiteralPath $JavaPath).ProviderPath }; throw "java が見つかりません: $JavaPath" }
+    if ($env:JAVA_HOME) {
+        foreach ($rel in @('bin\java.exe', 'bin/java')) {
+            $j = Join-Path $env:JAVA_HOME $rel
+            if (Test-Path -LiteralPath $j -PathType Leaf) { return $j }
+        }
+    }
+    $c = Get-Command java -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($c) { return $c.Source }
     return $null
 }
@@ -4361,7 +4609,6 @@ function Find-Java() {
 # error・partial・truncated など、ok でも skipped でもない状態は採用しない
 function Test-JfrFileStatusOk([string]$det) {
     $t = $det.Trim()
-    if ($t -match '(?i)(?:^|\s)ok\s*$') { return $true }
     if ($t -match '^(?i)bytes=-?\d+\s+(.*)$') { $t = $Matches[1].Trim() }
     return ($t -match '^(?i)ok(?:\s|$)' -or $t -match '^(?i)skipped(?:\s|\(|$)')
 }
@@ -4377,7 +4624,7 @@ function Convert-Jfr([string]$dir, [string]$interval) {
     $jd = Join-Path $dir 'jfr'
     $src = Join-Path $jd 'PerfJfrCsv.java'
     if (-not (Test-Path -LiteralPath $src)) { Write-Warning "JFR の変換プログラムがありません: $src"; return $null }
-    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.3.6 が書いたものと同じか確かめる
+    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.3.7 が書いたものと同じか確かめる
     $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
     if ($JfrJavaSha256 -notcontains $hash) {
         Write-Warning ("$src が $JfrJavaFrom の PerfJfrCsv.java と一致しません (SHA-256 $hash)。安全のため変換しません。コンテナで perf-metrics.sh jfr-csv を実行してください")
@@ -4391,18 +4638,21 @@ function Convert-Jfr([string]$dir, [string]$interval) {
     if ($interval -notmatch '^[1-9][0-9]*$') { $interval = '10' }
     Write-Info ("JFR を CSV に変換しています ({0} ファイル、{1})..." -f $files.Count, $java)
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $rc = -1
+    $rc = -1; $startErr = $false
     try {
-        & $java -XX:+UseSerialGC -Xmx1g $src $out $interval $jd 2>&1 | ForEach-Object { Write-Info ('  ' + $_) }
+        & $java -Dfile.encoding=UTF-8 -XX:+UseSerialGC -Xmx1g $src $out $interval $jd 2>&1 | ForEach-Object { Write-Info ('  ' + $_) }
         $rc = $LASTEXITCODE
     } catch {
+        $startErr = $true
         Write-Warning ('JFR の変換プログラムを起動できませんでした: ' + $_.Exception.Message)
     } finally { $ErrorActionPreference = $old }
-    if ($rc -ne 0) {
+    if ($startErr -or $rc -ne 0) {
         Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
         [void]$TempDirs.Remove($out)
-        if ($rc -eq 3) { Write-Warning "JFR の変換を中止しました (終了コード 3: 破損・途中切れの .jfr があります)。既存の jfr_*.csv がある場合はそちらを保持して使います" }
-        else { Write-Warning "JFR の変換に失敗しました (終了コード $rc)。既存の jfr_*.csv がある場合はそちらを保持して使います" }
+        if (-not $startErr) {
+            if ($rc -eq 3) { Write-Warning "JFR の変換を中止しました (終了コード 3: 破損・途中切れの .jfr があります)。既存の jfr_*.csv がある場合はそちらを保持して使います" }
+            else { Write-Warning "JFR の変換に失敗しました (終了コード $rc)。既存の jfr_*.csv がある場合はそちらを保持して使います" }
+        }
         return $null
     }
     # 旧版 PerfJfrCsv.java (3.0.0～3.3.0 旧版) は破損 .jfr でも終了コード 0 を返すため、jfr_summary.csv の file 状態も検査する。
@@ -4418,7 +4668,7 @@ function Convert-Jfr([string]$dir, [string]$interval) {
             $reject = 'jfr_summary.csv を読み取れませんでした'
         } else {
             $badFiles = New-Object System.Collections.Generic.List[string]
-            $fileRows = 0
+            $fileRows = 0; $okFiles = 0
             foreach ($r in $st.Rows) {
                 if ([PerfRpt]::G($st, $r, 'kind') -ne 'file') { continue }
                 $fileRows++
@@ -4426,10 +4676,15 @@ function Convert-Jfr([string]$dir, [string]$interval) {
                 if (-not (Test-JfrFileStatusOk $det)) {
                     $fn = [IO.Path]::GetFileName(([string][PerfRpt]::G($st, $r, 'name')).Replace('\', '/'))
                     $badFiles.Add($fn + ' (' + $det.Trim() + ')')
+                } else {
+                    $dtBody = $det.Trim()
+                    if ($dtBody -match '^(?i)bytes=-?\d+\s+(.*)$') { $dtBody = $Matches[1].Trim() }
+                    if ($dtBody -match '^(?i)ok(?:\s|$)') { $okFiles++ }
                 }
             }
             if ($fileRows -eq 0) { $reject = 'jfr_summary.csv に file 行がありません' }
             elseif ($badFiles.Count -gt 0) { $reject = '不完全なファイルが含まれています: ' + ($badFiles.ToArray() -join '、') }
+            elseif ($okFiles -eq 0) { $reject = '有効な (ok) JFR ファイルがありません' }
         }
     }
     if ($null -eq $reject) {
@@ -4454,6 +4709,7 @@ $TsNames = @('cli_datasource', 'cli_undertow', 'cli_session', 'cli_threadpool', 
     'jvm_jstat_gc', 'jvm_jcmd_heap', 'jvm_codecache', 'jvm_nmt', 'jvm_thread_states', 'jfr_gc', 'jfr_stats',
     'os_top_summary', 'os_top_process', 'os_top_threads', 'os_ps', 'os_jboss_threads', 'os_jboss_proc', 'cpu_sched')
 $DataFiles = @('perf_meta.csv', 'cpu_env.csv') + @($TsNames | ForEach-Object { $_ + '.csv' })
+$DataFileSet = [Collections.Generic.HashSet[string]]::new([string[]]$DataFiles, [StringComparer]::OrdinalIgnoreCase)
 $AllNames = @('cpu_env', 'jfr_hot_methods', 'jfr_contention', 'jfr_io', 'jfr_vm_operations', 'jfr_env', 'jfr_summary')
 $TGL = [ordered]@{ 'all' = '全体'; 'http-task' = 'HTTP 処理'; 'http-io' = 'HTTP I/O'; 'ee-ejb' = 'EE・EJB'; 'jboss' = 'JBoss 内部'; 'gc' = 'GC'; 'jit' = 'JIT'; 'jfr' = 'JFR'; 'vm' = 'JVM 内部'; 'jvm' = 'JVM 内部'; 'other' = 'その他'; 'db-pool-wait' = 'DB 接続待ち' }
 function TG([string]$g) { $x = $TGL[$g]; if ($null -eq $x) { return $g }; return $x }
@@ -4464,43 +4720,25 @@ $MB = 1.0 / 1048576; $KM = 1.0 / 1024
 # 連続して基準を満たす観測点を探す。長い欠測の直後の値は、欠測中を含む区間平均になり得る。
 function Get-LoadWindow([hashtable]$series, [bool]$http, $interval) {
     if ($series.Count -lt 3) { return $null }
-    [double[]]$times = $series.Keys
-    [Array]::Sort($times)
-    if ($null -eq $interval -or $interval -le 0) {
-        $gaps = NewList
-        for ($i = 1; $i -lt $times.Length; $i++) { $gaps.Add(($times[$i] - $times[$i - 1]) * 86400.0) }
-        $interval = (Cmp-Stat $gaps).Med
+    $n = $series.Count
+    $times = New-Object 'double[]' $n
+    $vals = New-Object 'double[]' $n
+    $i = 0
+    foreach ($kv in $series.GetEnumerator()) {
+        $times[$i] = [double]$kv.Key
+        $vals[$i] = [double]$kv.Value
+        $i++
     }
-    $gapLimit = [Math]::Max(5.0, 2.5 * $interval)
-    $peak = ($series.Values | Measure-Object -Maximum).Maximum
-    if ($peak -le 0) { return $null }
-    $threshold = $(if ($http) { 0.10 * $peak } else { [Math]::Max(0.05, 0.25 * $peak) })
-    $band = $(if ($http) { 0.20 } else { 0.25 })
-    $busy = NewList
-    $first = $null; $last = $null
-    foreach ($time in $times) {
-        if ($series[$time] -lt $threshold) { continue }
-        if ($null -eq $first) { $first = $time }
-        $last = $time; $busy.Add($series[$time])
+    $iv = $(if ($null -ne $interval -and [double]$interval -gt 0) { [double]$interval } else { [double]::NaN })
+    $r = [PerfRpt]::LoadWindow($times, $vals, $http, $iv)
+    if ($null -eq $r) { return $null }
+    return [pscustomobject]@{
+        From = $r[0]; To = $r[1]; N = [int]$r[2]
+        SFrom = $(if ([double]::IsNaN($r[3])) { $null } else { $r[3] })
+        STo = $(if ([double]::IsNaN($r[4])) { $null } else { $r[4] })
+        SSec = $r[5]
+        SAvg = $(if ([double]::IsNaN($r[6])) { $null } else { $r[6] })
     }
-    if ($busy.Count -eq 0) { return $null }
-    $median = (Cmp-Stat $busy).Med
-    $window = [pscustomobject]@{ From = $first; To = $last; N = $busy.Count; SFrom = $null; STo = $null; SSec = 0.0; SAvg = $null }
-    $start = 0; $total = 0.0
-    for ($i = 0; $i -lt $times.Length; $i++) {
-        $value = $series[$times[$i]]
-        $gap = $i -gt 0 -and [Math]::Round(($times[$i] - $times[$i - 1]) * 86400.0, 3) -ge $gapLimit
-        if ($gap -or $value -lt $threshold -or [Math]::Abs($value - $median) -gt $median * $band) {
-            $start = $i + 1; $total = 0.0; continue
-        }
-        $total += $value
-        $count = $i - $start + 1
-        $seconds = [Math]::Round(($times[$i] - $times[$start]) * 86400.0, 3)
-        if ($count -ge 3 -and $seconds -gt $window.SSec) {
-            $window.SFrom = $times[$start]; $window.STo = $times[$i]; $window.SSec = $seconds; $window.SAvg = $total / $count
-        }
-    }
-    return $window
 }
 
 # perf-metrics.sh 3.3.2 からの jfr_hot_methods / jfr_contention / jfr_io / jfr_vm_operations / jfr_env は、JVM (起動時刻 jvm_start_ms) ごとに
@@ -4517,7 +4755,11 @@ function Select-JfrJvm([hashtable]$tables, [double]$toEpoch) {
         $t = $tables[$n]
         if ($null -eq $t -or -not $t.I.ContainsKey('jvm_start_ms')) { continue }
         $ci = [int]$t.I['jvm_start_ms']
-        foreach ($r in $t.Rows) { $v = [PerfRpt]::V($r, $ci); if ($null -ne $v) { [void]$starts.Add([double]$v) } else { $hasBlank = $true } }
+        foreach ($r in $t.Rows) {
+            $v = [PerfRpt]::V($r, $ci)
+            if ($null -ne $v -and ([double]$v / 1000.0) -ge 946684800.0 -and ([double]$v / 1000.0) -le 4102444800.0) { [void]$starts.Add([double]$v) }
+            else { $hasBlank = $true }
+        }
     }
     if ($starts.Count -eq 0 -or ($starts.Count + $(if ($hasBlank) { 1 } else { 0 })) -lt 2) { return $null }
     $pick = $null; $fallback = $false
@@ -4812,8 +5054,16 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     # 最大ヒープを書く文に添える出典 (構成の前提の -Xmx のときだけ)
     $maxHeapTag = $(if ($maxHeapSrc -eq 'premise') { '、構成の前提の -Xmx' } else { '' })
-    $isG1 = ((CE 'jvm.gc') -eq 'G1')
-    if (-not $isG1 -and $TB.ContainsKey('jvm_jcmd_heap')) { $t = $TB['jvm_jcmd_heap']; $isG1 = ($PerfRpt::G($t, $t.Rows[0], 'gc') -eq 'G1') }
+    $isG1 = ((CE 'jvm.gc') -eq 'G1' -or $aFlags['UseG1GC'] -eq $true)
+    if (-not $isG1 -and $TB.ContainsKey('jvm_jcmd_heap') -and $TB['jvm_jcmd_heap'].Rows.Count -gt 0) { $t = $TB['jvm_jcmd_heap']; $isG1 = ($PerfRpt::G($t, $t.Rows[0], 'gc') -eq 'G1') }
+    if (-not $isG1 -and $TB.ContainsKey('jfr_gc') -and $TB['jfr_gc'].I.ContainsKey('name')) {
+        $t = $TB['jfr_gc']; $ni0 = [int]$t.I['name']
+        foreach ($r0 in $t.Rows) { $nm0 = [string]$r0[$ni0]; if ($nm0 -like 'G1*') { $isG1 = $true; break } }
+    }
+    if (-not $isG1 -and $TB.ContainsKey('jvm_jstat_gc') -and $TB['jvm_jstat_gc'].I.ContainsKey('LGCC')) {
+        $t = $TB['jvm_jstat_gc']; $li0 = [int]$t.I['LGCC']
+        foreach ($r0 in $t.Rows) { $lc0 = [string]$r0[$li0]; if ($lc0 -like 'G1 *') { $isG1 = $true; break } }
+    }
 
     $Sheets = New-Object System.Collections.Generic.List[object]
     $SM = @{}
@@ -4869,7 +5119,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             (C 'mx' '設定値と設定値比' '最大プール（設定値）' 'max_pool_size' 'int' 12 'dflt' 'max_pool_size' 1 20),
             (C 'us' '設定値と設定値比' '使用率（設定値比）' 'InUse÷設定値' 'pct' 12 'ratio' 'InUseCount,max_pool_size' 1 20)
         ) + $splitSpecs + @(
-            (C 'wd' '待ち（区間）' '待ち発生（件）' 'Δ WaitCount' 'int' 12 'delta' 'WaitCount'),
+            (C 'wd' '待ち・失敗（区間）' '待ち発生（件）' 'Δ WaitCount' 'int' 12 'delta' 'WaitCount'),
             (C 'fd' '待ち・失敗（区間）' '取得失敗' 'Δ BlockingFailureCount' 'int' 9 'delta' 'BlockingFailureCount'),
             (C 'bw' '待ち・失敗（区間）' '平均待ちスレッド数' 'Δ TotalBlockingTime÷経過' 'dec2' 11 'rate' 'TotalBlockingTime' 0.001),
             (C 'uc' '待ち・失敗（区間）' '平均使用接続数' 'Δ TotalUsageTime÷経過' 'dec2' 10 'rate' 'TotalUsageTime' 0.001),
@@ -5034,7 +5284,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # ==================== ② jstat / jcmd / JFR ====================
     if ($TB.ContainsKey('jvm_jstat_gc')) {
         Write-Info '集計: ② ヒープ・GC（jstat）'
-        $sh = Build-Sheet $TB['jvm_jstat_gc'] '②ヒープ・GC（jstat）' 'ヒープ・GC・セーフポイント・JIT（jstat、時系列）' ('② jstat' + (MT 'jvm.jstat_option' ' ({0})') + '。容量・使用量は MB、GC の「区間」は前回の行からの増分、GC 時間率 = 区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安。経過時間は JVM の稼働秒の差) です。Concurrent は G1 の並行マーキングの中でアプリを止める停止 (Remark・Cleanup。1 回の並行マーキングで 2 回) の回数・時間で、並行して動く時間は含みません。セーフポイント停止は GC 以外 (コードの最適化の取り消し・スレッドダンプなど) の停止も含みます。Full GC・Old 使用率 85% 以上・GC 時間率 5% 以上は濃淡で表示します。') 1 $T2 @(
+        $sh = Build-Sheet $TB['jvm_jstat_gc'] '②ヒープ・GC（jstat）' 'ヒープ・GC・セーフポイント・JIT（jstat、時系列）' ('② jstat' + (MT 'jvm.jstat_option' ' ({0})') + '。容量・使用量は MB、GC の「区間」は前回の行からの増分、GC 時間率 = 区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安。経過時間は JVM の稼働秒の差) です。Concurrent は G1 の並行マーキングの中でアプリを止める停止 (Remark・Cleanup。1 回の並行マーキングで 2 回) の回数・時間で、並行して動く時間は含みません。セーフポイント停止は GC 以外 (コードの最適化の取り消し・スレッドダンプなど) の停止も含みます。Full GC・Old 使用率 85% 以上・GC 時間率 5% 以上・セーフポイント停止率 5% 以上は濃淡で表示します。') 1 $T2 @(
             (CT), (C 'up' '基本' 'JVM 稼働(秒)' 'uptime_s' 'dec1' 10 'raw' 'uptime_s'),
             (C 'hu' 'ヒープ（MB）' '使用（合計）' 'EU+S0U+S1U+OU' 'dec1' 10 'sum' 'EU,S0U,S1U,OU' $KM),
             (C 'hc' 'ヒープ（MB）' '容量（合計）' 'EC+S0C+S1C+OC' 'dec1' 10 'sum' 'EC,S0C,S1C,OC' $KM),
@@ -5136,11 +5386,13 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $nmtOrder = @($lastV.Keys | Where-Object { $_ -ne 'Total' } | Sort-Object -Property @{ Expression = { $lastV[$_] }; Descending = $true }, { $_ })
         }
         $pv = Pivot-Table $t 'category' @('reserved_kb', 'committed_kb') (@('Total') + $nmtOrder)
+        # 最終時刻に現れなかった分類 (期間途中で消えた領域等) も落とさず末尾に並べる
+        $nmtAll = @($nmtOrder) + @($pv.Groups | Where-Object { $_ -ne 'Total' -and $nmtOrder -notcontains $_ } | Sort-Object)
         $specs = @((CT), (C 'tr' '合計（MB）' '予約' 'Total reserved' 'dec1' 9 'scale' 'Total.reserved_kb' $KM), (C 'tc' '合計（MB）' 'コミット' 'Total committed' 'dec1' 9 'scale' 'Total.committed_kb' $KM))
-        foreach ($cat in $nmtOrder) { $specs += C ('nmt:' + $cat) 'コミット（MB、大きい順）' $cat $cat 'dec1' ([Math]::Max(8, [Math]::Min(14, (Units $cat) * 0.9))) 'scale' ($cat + '.committed_kb') $KM }
+        foreach ($cat in $nmtAll) { $specs += C ('nmt:' + $cat) 'コミット（MB、大きい順）' $cat $cat 'dec1' ([Math]::Max(8, [Math]::Min(14, (Units $cat) * 0.9))) 'scale' ($cat + '.committed_kb') $KM }
         if ($pv.Groups.Count -eq 0) { $specs = @((CT)) }
         $sh = Build-Sheet $pv.T '②NMT' 'ネイティブメモリ（Native Memory Tracking、分類別の時系列）' '② jcmd <pid> VM.native_memory summary (PERF_NMT=summary のときだけ)。コミット = 実際に確保したメモリ。Java Heap = ヒープ、Class = クラスの情報 (メタスペース)、Thread = スレッドのスタック、Code = JIT のコード、GC = GC の管理領域、Internal・Other = JVM 内部・ダイレクトバッファなど。コンテナのメモリが足りなくなるとき、どこが増えているかを確認します。' 1 $T2 $specs
-        $sh | Add-Member -NotePropertyName Order -NotePropertyValue $nmtOrder
+        $sh | Add-Member -NotePropertyName Order -NotePropertyValue $nmtAll
         Put 'nmt' $sh
     }
     if ($TB.ContainsKey('jvm_thread_states')) {
@@ -5215,8 +5467,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             (C 'cs' 'OS' 'コンテキストスイッチ/秒' 'ctx_switch_per_sec' 'int' 11 'raw' 'ctx_switch_per_sec'),
             (C 'rss' 'メモリ（MB）' 'RSS' 'rss_mb' 'dec1' 8 'raw' 'rss_mb'),
             (C 'rsp' 'メモリ（MB）' 'RSS ピーク' 'rss_peak_mb' 'dec1' 9 'raw' 'rss_peak_mb'),
-            (C 'dbc' 'メモリ（MB）' 'ダイレクト 個数' 'direct_buffer_count' 'int' 9 'raw' 'direct_buffer_count'),
-            (C 'dbu' 'メモリ（MB）' 'ダイレクト' 'direct_buffer_used_mb' 'dec2' 9 'raw' 'direct_buffer_used_mb'),
+            (C 'dbc' 'NIO バッファ' 'ダイレクト 個数' 'direct_buffer_count' 'int' 9 'raw' 'direct_buffer_count'),
+            (C 'dbu' 'NIO バッファ' 'ダイレクト(MB)' 'direct_buffer_used_mb' 'dec2' 9 'raw' 'direct_buffer_used_mb'),
             (C 'nr' 'メモリ（MB）' 'NMT 予約' 'nmt_reserved_mb' 'dec1' 9 'raw' 'nmt_reserved_mb'),
             (C 'nc' 'メモリ（MB）' 'NMT コミット' 'nmt_committed_mb' 'dec1' 9 'raw' 'nmt_committed_mb'),
             (C 'ths' 'CPU 制限（区間）' 'スロットリング回数' 'Δ throttled_slices' 'int' 11 'delta' 'throttled_slices'),
@@ -5693,10 +5945,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     if ($null -ne $sh) {
         $reqTotal = 0.0; foreach ($w in $webSum) { $reqTotal += $w.Req }
         foreach ($g in $sh.Groups) {
-            $nm = $g.Key; $rj = Z (ColSum $sh 'rj' $g); $cr = ColSum $sh 'cr' $g; $mxA = ColMax $sh 'act' $g
+            $nm = $g.Key; $rjRaw = ColSum $sh 'rj' $g; $rj = Z $rjRaw; $cr = ColSum $sh 'cr' $g; $mxA = ColMax $sh 'act' $g
             if ($rj -gt 0) { AddF 3 'セッション' ('「' + $nm + '」でセッションの作成が ' + (N0 $rj) + ' 件拒否されました (max-active-sessions の上限)。') }
             if ($cr -ge 100 -and $reqTotal -gt 0 -and $cr / $reqTotal -ge 0.5) { AddF 1 'セッション' ('「' + $nm + '」でリクエストの約 ' + (P0 ($cr / $reqTotal)) + ' が新しいセッションを作っています (期間中 ' + (N0 $cr) + ' 件、同時に最大 ' + (N0 $mxA) + ' 個)。JMeter に HTTP Cookie マネージャーがあるか、アプリが不要なセッションを作っていないかを確認してください (セッションはタイムアウトまでヒープに残ります)。') }
-            KRow 'セッション' ($nm + ' アクティブ') (ColStat $sh 'act' $g) '個' ('期間中の作成 ' + (N0 $cr) + ' 件・拒否 ' + (N0 $rj) + ' 件') 'int'
+            KRow 'セッション' ($nm + ' アクティブ') (ColStat $sh 'act' $g) '個' ('期間中の作成 ' + (N0 $cr) + ' 件・拒否 ' + (N0 $rjRaw) + ' 件') 'int'
         }
     }
     # ---- ① スレッドプール・IO ワーカー・トランザクション・JVM ----
@@ -5805,22 +6057,27 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # -MaxRows でシート表示が打ち切られても、期間全体の GC 時間率・回数・頻度は分子・分母とも
     # 打ち切り前の raw jvm_jstat_gc テーブルの同一有効行から算出する (R1)。
     $rawJs = $TB['jvm_jstat_gc']
-    function JsFullDelta([string]$col, [double]$scale = 1.0) {
-        if ($null -eq $rawJs) { return $null }
-        $r = [PerfRpt]::SumCounterDeltas($rawJs, $col, $scale)
+    $jsMulti = $(if ($null -ne $rawJs) {
+        [PerfRpt]::SumCounterDeltasMulti($rawJs,
+            [string[]]@('FGC', 'FGCT', 'YGC', 'YGCT', 'CGC', 'GCT', 'SPT', 'CMP', 'CMPT'),
+            [double[]]@(1.0, 1000.0, 1.0, 1000.0, 1.0, 1000.0, 1000.0, 1.0, 1000.0))
+    } else { $null })
+    function JsPickDelta([int]$idx) {
+        if ($null -eq $jsMulti -or $idx -ge $jsMulti.Length) { return $null }
+        $r = $jsMulti[$idx]
         if ($null -eq $r -or $r[3] -lt 1) { return $null }
         return [pscustomobject]@{ Sum = [double]$r[0]; Span = [double]$r[1]; Valid = [int]$r[2]; TimedSum = [double]$r[4] }
     }
-    $jsD_fgc = JsFullDelta 'FGC' 1.0
-    $jsD_fgt = JsFullDelta 'FGCT' 1000.0
-    $jsD_ygc = JsFullDelta 'YGC' 1.0
-    $jsD_ygt = JsFullDelta 'YGCT' 1000.0
+    $jsD_fgc = JsPickDelta 0
+    $jsD_fgt = JsPickDelta 1
+    $jsD_ygc = JsPickDelta 2
+    $jsD_ygt = JsPickDelta 3
     $yaAll = $PerfRpt::YoungGcMeanMs($rawJs)
-    $jsD_cgc = JsFullDelta 'CGC' 1.0
-    $jsD_gct = JsFullDelta 'GCT' 1000.0
-    $jsD_spt = JsFullDelta 'SPT' 1000.0
-    $jsD_cmp = JsFullDelta 'CMP' 1.0
-    $jsD_cmt = JsFullDelta 'CMPT' 1000.0
+    $jsD_cgc = JsPickDelta 4
+    $jsD_gct = JsPickDelta 5
+    $jsD_spt = JsPickDelta 6
+    $jsD_cmp = JsPickDelta 7
+    $jsD_cmt = JsPickDelta 8
     $gtEl = $null; $sptEl = $null
     $sh = $SM['js']
     if ($null -ne $sh) {
@@ -5877,7 +6134,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $haS = Stat $jfrAfter; $ha = $haS
         if ($null -ne $ha -and $null -ne $maxHeapMB -and $maxHeapMB -gt 0 -and $ha.P95 / $maxHeapMB -ge 0.85) { AddF 2 'ヒープ' ('GC の直後でもヒープの ' + (P0 ($ha.P95 / $maxHeapMB)) + ' (95% 値 ' + (N0 $ha.P95) + ' MB / 最大 ' + (N0 $maxHeapMB) + ' MB' + $maxHeapTag + ') が使われています。ヒープ不足・メモリリークの可能性があります。') }
         $top = (@($causes.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 4) | ForEach-Object { $_.Key + ' ' + $_.Value + ' 回' }) -join '・'
-        KRow 'GC（JFR）' 'GC の最長停止（1 回ごと）' $lp 'ミリ秒' ('GC ' + (N0 $rawGc.Rows.Count) + ' 回・停止の合計 ' + (N0 $pauseSum) + ' ms・原因: ' + $top) 'dec1'
+        KRow 'GC（JFR）' 'GC の最長停止（1 回ごと）' $lp 'ミリ秒' ('GC ' + (N0 $rawGc.Rows.Count) + ' 回・停止の合計 ' + (N0 $pauseSum) + ' ms' + $(if ($top -ne '') { '・原因: ' + $top } else { '' })) 'dec1'
     }
     $sh = $SM['jst']
     if ($null -ne $sh) {
@@ -6044,7 +6301,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     $jbRestart = ($pidSet.Count -ge 2 -or $upDrop -gt 0)
     if ($jbRestart) {
-        AddF 2 'JBoss' ('期間中に JBoss の JVM が再起動した可能性があります (' + $(if ($pidSet.Count -ge 2) { 'PID が ' + ($pidSet.ToArray() -join ' → ') + ' と変わりました' } else { 'JVM の起動時刻の推定値または稼働時間が ' + (EpFmt $upDropAt) + ' ごろに変化しました' }) + ')。再起動の前後で累計・ヒープ・スレッドなどの値が途切れるため、-From / -To で再起動の後だけに絞って評価してください。原因 (OOM による強制終了・ヘルスチェックの失敗・手動の再起動など) は server.log と ECS のタスクの停止理由で確認してください。')
+        AddF 2 'JBoss' ('期間中に JBoss の JVM が再起動した可能性があります (' + $(if ($pidSet.Count -ge 2) { 'PID が ' + ($pidSet.ToArray() -join ' → ') + ' と変わりました' } elseif ($null -ne $upDropAt) { 'JVM の起動時刻の推定値または稼働時間が ' + (EpFmt $upDropAt) + ' ごろに変化しました' } else { 'JVM の起動時刻の推定値または稼働時間が期間中に変化しました' }) + ')。再起動の前後で累計・ヒープ・スレッドなどの値が途切れるため、-From / -To で再起動の後だけに絞って評価してください。原因 (OOM による強制終了・ヘルスチェックの失敗・手動の再起動など) は server.log と ECS のタスクの停止理由で確認してください。')
     }
     if ($jfrJvmNote -ne '') { AddF 1 'JFR' $jfrJvmNote }
     if (Test-JfrPartialChunk $AT['jfr_summary']) { AddF 1 'JFR' 'JFR の最新チャンクは書き込み中か途中で切れていたため、読めたイベントまでを集計しました。件数は実際より少なくなり得ます。' }
@@ -6298,7 +6555,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # タスク内のほかのコンテナの cpu・memory (cpu_env.csv の ecs.containers。無ければ構成の前提のもう一方のコンテナ) からタスクのサイズを求める
     $aOthers = $null; $aOthersMem = $null; $aOthersPre = $false
     $clist = CE 'ecs.containers'; $myName = CE 'ecs.container_name'; if ($myName -eq '') { $myName = M 'ecs.container.Name' }
-    if ($clist -ne '') {
+    if ($clist -ne '' -and $myName -ne '') {
         $aOthers = 0.0; $aOthersMem = 0.0
         foreach ($mm in [regex]::Matches($clist, '([^;()]+)\(cpu=([0-9]*),mem=([0-9]*),[a-z]+\)')) {
             if ($mm.Groups[1].Value -ne $myName) { $aOthers += (Z (DN $mm.Groups[2].Value)); $aOthersMem += (Z (DN $mm.Groups[3].Value)) }
@@ -6579,7 +6836,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $aRecHeap = RUp ($aXmx * 1.25) 256; if ($null -ne $aLive) { $aRecHeap = [Math]::Max($aRecHeap, (RUp ($aLive * 3.5) 256)) }
         } elseif ($gFullUnknown -gt 0) {
             $aHeapV = '要確認 (Full GC 原因不明)'; $aHeapLv = 1; $aRecHeap = $aXmx
-            $hvWhy.Add('Full GC のうち原因不明 ' + (N0 $gFullUnknown) + ' 回。原因だけではヒープ変更を推奨しません')
+            $hvWhy.Add('Full GC のうち原因不明 ' + (N0 $gFullUnknown) + ' 回。原因が特定できていない段階では、ヒープサイズの変更は推奨しません')
         } elseif ($null -ne $liveR -and $liveR -lt 0.12 -and ($null -eq $gRate -or $gRate -lt 0.01) -and $aXmx -ge 1024 -and [Math]::Max(512.0, (RUp ($aLive * 4) 256)) -lt $aXmx) {
             $aHeapV = '大きめ (減らせる)'; $aHeapLv = 1; $aRecHeap = [Math]::Max(512.0, (RUp ($aLive * 4) 256))
             $hvWhy.Add('ライブデータ量は最大ヒープの ' + (P0 $liveR) + $(if ($null -ne $gRate) { ' にとどまり、GC 時間率も ' + (P1 $gRate) + ' と低水準です' } else { ' にとどまっています' }))
@@ -6598,15 +6855,26 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -eq $nh) { $nh = 256.0; $nhHow = '推定' }
         $thMB = 100.0; if ($null -ne $aThr) { $thMB = $aThr * 0.5 }
         $gcMB = $aXmx * 0.05; $dirMB = Z $aDirect; $othMB = 64.0
+        $estNon = $nh + $thMB + $gcMB + $dirMB + $othMB
         if ($null -ne $aRss) {
             $grow2 = 0.0; if ($null -ne $aHcMax) { $grow2 = [Math]::Max(0.0, $aXmx - $aHcMax) }
             $aFoot = $aRss + $grow2
             $aFootHow = '実測の RSS ' + (N0 $aRss) + ' MB (' + $aRssHow + ')' + $(if ($grow2 -gt 0) { ' + ヒープを最大まで確保したときの増加分 ' + (N0 $grow2) + ' MB' } else { '' })
+            if ($aFoot -lt $aXmx) {
+                # -Xms = -Xmx でも実際にページへ書き込むまで RSS は増えないため、RSS が最大ヒープを下回ることがある。
+                # 非ヒープ分が負にならないよう、最大ヒープまで使った場合の下限 (最大ヒープ + 非ヒープ推定分) で評価する
+                $aNonPart = $estNon
+                if ($null -ne $aHu -and ($aRss - $aHu.Max) -gt $aNonPart) { $aNonPart = $aRss - $aHu.Max }
+                $aFoot = $aXmx + $aNonPart
+                $aFootHow += '（RSS が最大ヒープ未満で未使用ページが多いため、最大ヒープ ' + (N0 $aXmx) + ' MB + ヒープ以外 約 ' + (N0 $aNonPart) + ' MB の下限で評価）'
+            } else {
+                $aNonPart = $aFoot - $aXmx
+            }
         } else {
-            $aFoot = $aXmx + $nh + $thMB + $gcMB + $dirMB + $othMB
+            $aFoot = $aXmx + $estNon
             $aFootHow = '推定: 最大ヒープ ' + (N0 $aXmx) + ' + 非ヒープ ' + (N0 $nh) + ' (' + $nhHow + ') + スレッドのスタック ' + (N0 $thMB) + ' (' + $(if ($null -ne $aThr) { (N0 $aThr) + ' スレッド × 0.5' } else { '推定' }) + ') + GC の管理領域 ' + (N0 $gcMB) + ' (ヒープの 5%) + ダイレクトバッファ ' + (N0 $dirMB) + ' + その他 ' + (N0 $othMB) + ' MB'
+            $aNonPart = $estNon
         }
-        $aNonPart = $aFoot - $aXmx
     }
     $aMemLim = DN (CE 'ecs.container_memory_mib'); if ($null -eq $aMemLim) { $aMemLim = DN (M 'ecs.container.Limits.Memory') }
     # (メトリクスのコンテナの memory $mMemLim と $mContMemKnown は、詳細分析: CPU の初めに求めている)
@@ -6664,12 +6932,15 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $c2 = $(if ($null -ne $aHu) { '最大 ' + (N0 $aHu.Max) + ' MB (' + (P0 ($aHu.Max / $aXmx)) + ')' } else { 'Old 最大 ' + (N0 $aOu.Max) + ' MB' })
             ARow $AnaHeap 'ヒープ使用量' $c2 (($qt -join '。') + '。ヒープは空きがある限り使ってから GC するため、使用量の最大が大きいこと自体は問題ではありません。判断には GC 直後の値 (ライブデータ量) を使います。')
         }
-        if ($null -ne $shJs) {
+        if ($null -ne $shJs -or $null -ne $shJg) {
             $qt = @()
-            $qt += 'Young GC ' + (N0 $gYn) + ' 回 (' + $(if ($null -ne $yaAll) { $(if ($null -ne $youngInterval) { '平均 ' + (N1 $youngInterval) + ' 秒に 1 回、' } else { '' }) + '平均停止 ' + (N1 $yaAll) + ' ms' } else { '平均停止 －' }) + $(if ($null -ne $gYa) { '・区間の最大 ' + (N1 $gYa.Max) + ' ms' } else { '' }) + ')'
+            if ($null -ne $shJs) {
+                $qt += 'Young GC ' + (N0 $gYn) + ' 回 (' + $(if ($null -ne $yaAll) { $(if ($null -ne $youngInterval) { '平均 ' + (N1 $youngInterval) + ' 秒に 1 回、' } else { '' }) + '平均停止 ' + (N1 $yaAll) + ' ms' } else { '平均停止 －' }) + $(if ($null -ne $gYa) { '・区間の最大 ' + (N1 $gYa.Max) + ' ms' } else { '' }) + ')'
+            }
             $qt += 'Full GC ' + (N0 $fullCount) + ' 回' + $(if ($fullCount -gt 0) { ' (System.gc() ' + (N0 $gFullSys) + '・その他確認済み ' + (N0 $gFullOther) + '・原因不明 ' + (N0 $gFullUnknown) + ' 回)' } else { '' })
             # (jstat の CGC は並行マーキングの中の停止 (G1 の Remark・Cleanup) の回数で、並行マーキングの回数ではない。JFR があれば並行マーキングの回数も書く)
-            if ($aGcName -eq 'G1' -or $gCn -gt 0) { $qt += 'Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup) ' + (N0 $gCn) + ' 回' + $(if ($jfrConcN -gt 0) { '・並行マーキング ' + (N0 $jfrConcN) + ' 回 (JFR)' } else { '' }) }
+            if ($null -ne $shJs -and ($aGcName -eq 'G1' -or $gCn -gt 0)) { $qt += 'Concurrent GC の停止 (G1 の並行マーキングの Remark・Cleanup) ' + (N0 $gCn) + ' 回' + $(if ($jfrConcN -gt 0) { '・並行マーキング ' + (N0 $jfrConcN) + ' 回 (JFR)' } else { '' }) }
+            elseif ($jfrConcN -gt 0) { $qt += '並行マーキング ' + (N0 $jfrConcN) + ' 回 (JFR)' }
             if ($null -ne $gRate) { $qt += 'GC 時間率 (期間全体) ' + (P1 $gRate) + $(if ($null -ne $gRateS) { '・区間の最大 ' + (P1 $gRateS.Max) } else { '' }) }
             if ($null -ne $gLp) { $qt += 'JFR の GC の最長停止 ' + (N0 $gLp.Max) + ' ms' }
             ARow $AnaHeap 'GC' ('GC 時間率 ' + $(if ($null -ne $gRate) { P1 $gRate } else { '－' }) + '・Full GC ' + (N0 $fullCount) + ' 回') (($qt -join '。') + '。目安: GC 時間率 2% 未満・Full GC 0 回。')
@@ -6754,7 +7025,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         ARow $AnaHeap '判断の確度' $qcl $(if ($qcr.Count -gt 0) { ($qcr -join '。') + '。' + $needHint } else { '判断に必要なデータがそろっています。' })
         # GC 未計測は評価欄で説明する。メモリ上限の警告は GC の有無によらず残す。
         if ($hasHeapEvidence -or $aMemLv -ge 2) {
-            AddF $lvH '詳細分析: ヒープ' ('評価: ' + $vt + '。' + $(if ($null -ne $aXmxRec) { '推奨 -Xms' + [int]$aXmxRec + 'm -Xmx' + [int]$aXmxRec + 'm' } else { 'ヒープの推奨値は算出していません。' }) + $(if ($null -ne $aMemRec) { '・コンテナの memory ' + (N0 $aMemRec) + ' MiB' } else { '' }) + ' (現在 最大 ' + (N0 $aXmx) + ' MB' + $(if ($null -ne $aLive) { '・ライブデータ量 約 ' + (N0 $aLive) + ' MB' } else { '' }) + $(if ($null -ne $gRate) { '・GC 時間率 ' + (P1 $gRate) } else { '' }) + ')。根拠と改善案は下の「詳細分析: ヒープメモリ」。')
+            $recPart = $(if ($null -ne $aXmxRec) { '推奨 -Xms' + [int]$aXmxRec + 'm -Xmx' + [int]$aXmxRec + 'm' + $(if ($null -ne $aMemRec) { '・コンテナの memory ' + (N0 $aMemRec) + ' MiB' } else { '' }) } elseif ($null -ne $aMemRec) { 'ヒープの推奨値は算出していません。コンテナの memory ' + (N0 $aMemRec) + ' MiB を推奨します' } else { 'ヒープの推奨値は算出していません' })
+            AddF $lvH '詳細分析: ヒープ' ('評価: ' + $vt + '。' + $recPart + ' (現在 最大 ' + (N0 $aXmx) + ' MB' + $(if ($null -ne $aLive) { '・ライブデータ量 約 ' + (N0 $aLive) + ' MB' } else { '' }) + $(if ($null -ne $gRate) { '・GC 時間率 ' + (P1 $gRate) } else { '' }) + ')。根拠と改善案は下の「詳細分析: ヒープメモリ」。')
         }
     } else {
         ARow $AnaHeap '評価' @{ V = '判断できません'; F = 'sevl' } '最大ヒープが分かりません (jboss-cli のヒープの上限・cpu_env.csv の MaxHeapSize・jvm_info.txt がありません)。'
@@ -6824,7 +7096,17 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $ioMax += $limit
         }
     }
-    $eeMax = 0.0; if ($null -ne $SM['tp']) { foreach ($g in $SM['tp'].Groups) { $eeMax += (Z (ColLast $SM['tp'] 'mx' $g)) } }
+    $eeMax = 0.0
+    if ($null -ne $SM['tp']) {
+        if ($SM['tp'].Truncated) { $eeMax = $null }
+        else {
+            foreach ($g in $SM['tp'].Groups) {
+                $tlim = ColLast $SM['tp'] 'mx' $g
+                if ($null -eq $tlim -or [double]$tlim -le 0) { $eeMax = $null; break }
+                $eeMax += [double]$tlim
+            }
+        }
+    }
     # CLI の別々の取得回を突き合わせると、リクエスト終了後に接続が残ったかのように見える。
     $jvmLastEp = $null; $arLast = $null
     if ($null -ne $TB['cli_jvm'] -and $TB['cli_jvm'].Rows.Count -gt 0) {
@@ -6869,7 +7151,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $noStat = ($d.StatsOff -and -not $d.Used)
             if (-not $d.Used -and -not $noStat) {
                 $unusedDs.Add($d.Name + ' (最大 ' + (N0 $d.Max) + ')')
-                if ($bothVal) { AddF 2 'DB 接続プール' ('「' + $d.Name + '」は期間中の使用が無くても、validate-on-match と background-validation が両方 true です。JBoss EAP 6.4・7.0 の公式ドキュメントでは、この 2 つを同時に有効にしないよう明記されています。') }
+                if ($bothVal) { AddF 2 'DB 接続プール' ('「' + $d.Name + '」は期間中の使用はありませんでしたが、validate-on-match と background-validation が両方 true です。JBoss EAP 6.4・7.0 の公式ドキュメントでは、この 2 つを同時に有効にしないよう明記されています。') }
                 continue
             }
             # 設定の生の値 (空欄 = 既定値)
@@ -6949,7 +7231,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 }
             }
             $capNote = ''
-            if ($null -ne $ioMax -and $ioMax -gt 0 -and $recMax -gt $curMax) {
+            if ($null -ne $ioMax -and $ioMax -gt 0 -and $null -ne $eeMax -and $recMax -gt $curMax) {
                 $cap = $ioMax + $eeMax
                 if ($recMax -gt $cap) { $recMax = [Math]::Max($curMax, $cap); $capNote = '接続を使うのは HTTP の処理スレッド (上限 ' + (N0 $ioMax) + ') と EE・EJB のスレッド (上限の合計 ' + (N0 $eeMax) + ') のため、それより多くしても効果はありません。' }
             }
@@ -7129,12 +7411,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             else { $dsCapText += ' タスクやコンテナをまたいだ合計は、このブックだけでは出ません。' }
             $bothPs = @($dgDsList | Where-Object { $_.BothVal })
             if ($bothPs.Count -gt 0) {
-                $p0 = $bothPs[0]
                 $dsCliIm = '「' + ((@($bothPs | ForEach-Object { $_.Name })) -join '」「') + '」は、貸出時の検証と定期検証が同時に有効です。'
-                if ($p0.Bgm -ne '') { $dsCliIm += ' 定期検証の周期は ' + $p0.Bgm + ' ms です。' }
-                $idleN = DN $p0.IdleMin
-                if ($null -ne $idleN -and $idleN -ge 30) { $dsCliIm += ' アイドル接続の保持は ' + (N0 $idleN) + ' 分で、' + $(if ($preProxy) { '接続先の RDS Proxy (構成の前提) が IdleClientTimeout (既定 30 分) で先に切ると' } else { '途中のプロキシがこれより短い無通信で切ると' }) + '、プール内の接続が先に無効になります。' }
-                $dsCliIm += ' 無効な接続の破棄、再接続、取得待ちが重なる可能性はあります。' + $(if ($preProxy) { 'RDS Proxy の IdleClientTimeout の実際の値' } else { 'プロキシのアイドル秒数' }) + 'と JMeter の JTL 全行はこのレポートに無いため、原因としては断定しません。応答時間がおよそ 1 分ごとに悪化して見えるときは、JTL を全行で見て、抜粋の間隔が周期に見えていないかを確認してください。'
+                $bgmVals = @($bothPs | Where-Object { $_.Bgm -ne '' } | ForEach-Object { if ($bothPs.Count -eq 1) { $_.Bgm + ' ms' } else { $_.Name + ' ' + $_.Bgm + ' ms' } })
+                if ($bgmVals.Count -gt 0) { $dsCliIm += ' 定期検証の周期は ' + ($bgmVals -join '・') + ' です。' }
+                $idleHit = @($bothPs | Where-Object { $in0 = DN $_.IdleMin; $null -ne $in0 -and $in0 -ge 30 } | ForEach-Object { $in0 = DN $_.IdleMin; if ($bothPs.Count -eq 1) { (N0 $in0) + ' 分' } else { $_.Name + ' ' + (N0 $in0) + ' 分' } })
+                if ($idleHit.Count -gt 0) { $dsCliIm += ' アイドル接続の保持は ' + ($idleHit -join '・') + ' で、' + $(if ($preProxy) { '接続先の RDS Proxy (構成の前提) が IdleClientTimeout (既定 30 分) で先に切ると' } else { '途中のプロキシがこれより短い無通信で切ると' }) + '、プール内の接続が先に無効になります。' }
+                $dsCliIm += ' 無効な接続の破棄、再接続、取得待ちが重なる可能性はあります。' + $(if ($preProxy) { 'RDS Proxy の IdleClientTimeout の実際の値' } else { 'プロキシのアイドル秒数' }) + 'と JMeter の JTL 全行はこのレポートに無いため、原因としては断定しません。応答時間が一定周期で悪化して見える場合は、JMeter の JTL の全行を確認し、集計や抜粋の区切りが周期のように見えていないかも併せて確認してください。'
             }
         }
         if ($AnaDs.Count -eq 0) {
@@ -7148,33 +7430,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
     }
 
-    if (@($Find | Where-Object { $_[0] -ge 2 }).Count -eq 0) {
-        $evOk = New-Object System.Collections.Generic.List[string]
-        $evMiss = New-Object System.Collections.Generic.List[string]
-        $evUnav = New-Object System.Collections.Generic.List[string]
-        if ($null -eq $SM['ds']) { $evMiss.Add('DB 接続プール') }
-        elseif ($dsSum.Count -eq 0 -or @($dsSum | Where-Object { -not $_.StatsOff }).Count -eq 0) { $evUnav.Add('DB 接続プール (統計無効)') }
-        else { $evOk.Add('DB 接続プール') }
-        if ($null -eq $SM['web']) { $evMiss.Add('HTTP') }
-        elseif ($null -eq $httpRequests) { $evUnav.Add('HTTP (リクエスト数の増分なし)') }
-        else { $evOk.Add('HTTP') }
-        if ($null -eq $SM['tp'] -and $null -eq $SM['iow']) { $evMiss.Add('スレッドプール / IO ワーカー') }
-        else { $evOk.Add('スレッドプール / IO ワーカー') }
-        if ($null -eq $SM['js']) { $evMiss.Add('GC（jstat）') }
-        elseif ($null -eq $jsD_gct -or $jsD_gct.Valid -lt 2 -or $jsD_gct.Span -le 0) { $evUnav.Add('GC（jstat、行数不足）') }
-        else { $evOk.Add('GC（jstat）') }
-        if ($null -eq $SM['jgc']) { $evMiss.Add('GC 停止（JFR）') }
-        elseif ($SM['jgc'].Rows.Count -eq 0) { $evUnav.Add('GC 停止（JFR、0 行）') }
-        else { $evOk.Add('GC 停止（JFR）') }
-        if ($null -eq $SM['cpu']) { $evMiss.Add('CPU スケジューリング') }
-        elseif ($null -eq $cpuEv['jc']) { $evUnav.Add('CPU スケジューリング (JBoss の CPU 使用量が不明)') }
-        else { $evOk.Add('CPU スケジューリング') }
-        $gParts = @()
-        if ($evOk.Count -gt 0) { $gParts += '確認できた項目: ' + ($evOk.ToArray() -join '、') }
-        if ($evUnav.Count -gt 0) { $gParts += '評価不能: ' + ($evUnav.ToArray() -join '、') }
-        if ($evMiss.Count -gt 0) { $gParts += '未観測 (データなし): ' + ($evMiss.ToArray() -join '、') }
-        AddF 0 '全般' ('要対応・注意の項目はありません (' + ($gParts -join ' / ') + ')。')
-    }
+    # (「要対応・注意の項目はありません」の判定は、メモリリーク分析の所見を追加した後のサマリー作成直前で行う)
 
     # ==================== グラフ ====================
     # cpu_env.csv が無いときは、詳細分析で求めた取り分・JVM の CPU 数 (perf_meta.csv・collector.log・jboss-cli から) を
@@ -7267,7 +7523,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     function TrDir($sh, [string]$id, $grp = $null) { $tr = TrendOf $sh $id $grp; if ($null -eq $tr) { return '' }; return $tr.Dir }
     # 0 より大きい値があった取得の数
     function CountPos($sh, [string]$id, $grp = $null) { return (ColCountCmp $sh $id 1 0.0 $grp) }
-    function FirstV($sh, [string]$id) { foreach ($v in (ColVals $sh $id $null)) { return $v }; return $null }
+    function FirstV($sh, [string]$id) {
+        if ($null -eq $sh -or -not $sh.C.ContainsKey($id)) { return $null }
+        return [PerfRpt]::FirstValue($sh.Rows, [int]$sh.C[$id] - 1, 0, $sh.Rows.Count - 1)
+    }
     # ヒープの概況の共通の結び (詳細分析: ヒープメモリの結果)
     $heapTail = ''
     if ($null -ne $aGrow) { $heapTail += 'GC の後の下限が期間の前半から後半にかけて約 ' + (N0 $aGrow) + ' MB 上がっており、使われ続けるデータ (ライブデータ) が増えています (メモリリークの可能性)。' }
@@ -7530,7 +7789,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $t3 = SD '1 区間の GC 時間' $sh 'gt' $null ' ms'
         if ($t3 -ne '') {
             $t3 += ' でした。'
-            if ($null -ne $gRate) { $t3 += '期間全体の GC 時間率 (アプリが GC で止まっていた割合の目安) は ' + (P1 $gRate) + $(if ($gRate -ge 0.05) { ' で、目安の 5% を超えています (ヒープ不足・オブジェクトの作りすぎ)。' } elseif ($gRate -ge 0.02) { ' で、やや高めです (目安 2% 未満)。' } else { ' で、GC の負担は小さい状態です。' }) + '分子は jstat の GCT です。G1 ではアプリが止まっていた時間だけで、並行マーキングが進んでいた時間は含みません。分母は稼働秒の合計です。5% 以上は ▲ 注意です。' }
+            if ($null -ne $gRate) { $t3 += '期間全体の GC 時間率 (アプリが GC で止まっていた割合の目安) は ' + (P1 $gRate) + $(if ($gRate -ge 0.05) { ' で、注意基準の 5% 以上です (ヒープ不足・オブジェクトの作りすぎ)。' } elseif ($gRate -ge 0.02) { ' で、やや高めです (目安 2% 未満)。' } else { ' で、GC の負担は小さい状態です。' }) + '分子は jstat の GCT です。G1 ではアプリが止まっていた時間だけで、並行マーキングが進んでいた時間は含みません。分母は稼働秒の合計です。5% 以上は ▲ 注意です。' }
             # (平均停止は期間の Young GC の時間の合計 ÷ 回数。サマリーの主要指標・詳細分析と同じ値)
             $yaS = ColStat $sh 'ya'; if ($null -ne $yaAll) { $t3 += 'Young GC 1 回の平均停止は ' + (N1 $yaAll) + ' ms' + $(if ($null -ne $yaS) { ' (区間ごとの平均の最大 ' + (N1 $yaS.Max) + ' ms)' } else { '' }) + ' です。' }
         }
@@ -7685,9 +7944,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($sh.C.ContainsKey('us')) {
             $idMin = $null; $idS = ColStat $sh 'id'; if ($null -ne $idS) { $idMin = $idS.Min }
             $t2 = 'us (アプリ) は最大 ' + (N1 (ColMax $sh 'us')) + '%・sy (カーネル) は最大 ' + (N1 (ColMax $sh 'sy')) + '%・wa (I/O 待ち) は最大 ' + (N1 (ColMax $sh 'wa')) + '%・st (steal) は最大 ' + (N1 (ColMax $sh 'st')) + '%' + $(if ($null -ne $idMin) { '・id (アイドル) は最小 ' + (N1 $idMin) + '%' } else { '' }) + ' でした (VM 全体の CPU を 100%)。'
-            $cu0 = [int]$sh.C['us'] - 1; $cs0 = $(if ($sh.C.ContainsKey('sy')) { [int]$sh.C['sy'] - 1 } else { -1 }); $busyMax = 0.0
-            foreach ($row in $sh.Rows) { $u0 = $row[$cu0]; if ($null -eq $u0 -or $u0 -is [string]) { continue }; $y0 = 0.0; if ($cs0 -ge 0 -and $null -ne $row[$cs0] -and $row[$cs0] -isnot [string]) { $y0 = [double]$row[$cs0] }; if ([double]$u0 + $y0 -gt $busyMax) { $busyMax = [double]$u0 + $y0 } }
-            if ($busyMax -ge 90) { $t2 += 'us + sy が 90% 以上になった時間があり、VM の CPU をほぼ使い切っています。' } else { $t2 += 'us + sy の最大は ' + (N0 $busyMax) + '% で、VM の CPU には空きがあります。' }
+            $cu0 = [int]$sh.C['us'] - 1; $cs0 = $(if ($sh.C.ContainsKey('sy')) { [int]$sh.C['sy'] - 1 } else { -1 }); $busyMax = 0.0; $hasBusy = $false
+            foreach ($row in $sh.Rows) { $u0 = $row[$cu0]; if ($null -eq $u0 -or $u0 -is [string]) { continue }; $hasBusy = $true; $y0 = 0.0; if ($cs0 -ge 0 -and $null -ne $row[$cs0] -and $row[$cs0] -isnot [string]) { $y0 = [double]$row[$cs0] }; if ([double]$u0 + $y0 -gt $busyMax) { $busyMax = [double]$u0 + $y0 } }
+            if ($hasBusy) {
+                if ($busyMax -ge 90) { $t2 += 'us + sy が 90% 以上になった時間があり、VM の CPU をほぼ使い切っています。' } else { $t2 += 'us + sy の最大は ' + (N0 $busyMax) + '% で、VM の CPU には空きがあります。' }
+            }
             $stS = ColStat $sh 'st'; if ($null -ne $stS -and $stS.P95 -ge 10) { $t2 += 'steal が多く、ほかの VM に CPU を取られています。' }
             if ((Z (ColMax $sh 'wa')) -ge 10) { $t2 += 'I/O 待ちが多い時間があります。' }
         }
@@ -7825,14 +8086,20 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $tVm += ' でした (VM 全体の CPU を 100%)。'
                 $cuIdx = $(if ($sh.C.ContainsKey('cu')) { [int]$sh.C['cu'] - 1 } else { -1 })
                 $csIdx = $(if ($sh.C.ContainsKey('cs')) { [int]$sh.C['cs'] - 1 } else { -1 })
-                $vmBusyMax = 0.0
+                $vmBusyMax = 0.0; $hasVmBusy = $false
                 foreach ($row in $sh.Rows) {
-                    $uv = $(if ($cuIdx -ge 0 -and $null -ne $row[$cuIdx] -and $row[$cuIdx] -isnot [string]) { [double]$row[$cuIdx] } else { 0.0 })
-                    $sv = $(if ($csIdx -ge 0 -and $null -ne $row[$csIdx] -and $row[$csIdx] -isnot [string]) { [double]$row[$csIdx] } else { 0.0 })
+                    $uOk = ($cuIdx -ge 0 -and $null -ne $row[$cuIdx] -and $row[$cuIdx] -isnot [string])
+                    $sOk = ($csIdx -ge 0 -and $null -ne $row[$csIdx] -and $row[$csIdx] -isnot [string])
+                    if (-not $uOk -and -not $sOk) { continue }
+                    $hasVmBusy = $true
+                    $uv = $(if ($uOk) { [double]$row[$cuIdx] } else { 0.0 })
+                    $sv = $(if ($sOk) { [double]$row[$csIdx] } else { 0.0 })
                     if ($uv + $sv -gt $vmBusyMax) { $vmBusyMax = $uv + $sv }
                 }
-                if ($vmBusyMax -ge 90) { $tVm += 'user + system が 90% 以上になった時間があり、VM の CPU をほぼ使い切っています。' }
-                else { $tVm += 'user + system の最大は ' + (N0 $vmBusyMax) + '% です。' }
+                if ($hasVmBusy) {
+                    if ($vmBusyMax -ge 90) { $tVm += 'user + system が 90% 以上になった時間があり、VM の CPU をほぼ使い切っています。' }
+                    else { $tVm += 'user + system の最大は ' + (N0 $vmBusyMax) + '% です。' }
+                }
             }
             Add-Chart 'VM の CPU 内訳（%、全 CPU）' '%' '#,##0' $sVmCpu 100 -desc $tVm
         }
@@ -7869,14 +8136,14 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $tCtx = (SD 'OS 全体のコンテキストスイッチ' $sh 'ctx' $null ' 回/秒') + ' でした (/proc/stat の ctxt 増分 ÷ 経過秒)。'
             Add-Chart 'コンテキストスイッチ（毎秒、CPU スケジューリング）' '回/秒' '#,##0' @($ctxSr) -desc $tCtx
         }
-        $psS = ColStat $sh 'ps'; $pfS = ColStat $sh 'pf'; $thrN = Z (ColSum $sh 'ct'); $thrMs = Z (ColSum $sh 'ctm')
+        $psS = ColStat $sh 'ps'; $pfS = ColStat $sh 'pf'; $thrNRaw = ColSum $sh 'ct'; $thrN = Z $thrNRaw; $thrMs = Z (ColSum $sh 'ctm')
         if ($null -eq $psS -and $null -eq $pfS) { $t4 = 'PSI (CPU を待った時間の割合) はこの環境では取得できませんでした (線がありません)。' }
         else {
             $t4 = ''
             if ($null -ne $psS) { $t4 += 'PSI some (一部のタスクが CPU を待った時間の割合) は最大 ' + (N1 $psS.Max) + '%' + (PeakP $sh 'ps') + '・95% 値 ' + (N1 $psS.P95) + '%' + $(if ($psS.P95 -ge 20) { ' で、CPU を待つ時間が長い状態です (注意)。' } else { ' です (目安 20% 未満)。' }) }
             if ($null -ne $pfS) { $t4 += 'PSI full (全タスクが待った割合) は最大 ' + (N1 $pfS.Max) + '% です。' }
         }
-        $t4 += $(if (-not $sh.C.ContainsKey('ct')) { '' } elseif ($thrN -gt 0) { 'cgroup の CPU 上限によるスロットリングが ' + (N0 $thrN) + ' 周期 (合計 ' + (N0 $thrMs) + ' ms) ありました。' } else { 'スロットリング (cgroup の CPU 上限で止められた時間) はありません (Fargate は CPU の上限を使わないため、通常は 0)。' })
+        $t4 += $(if (-not $sh.C.ContainsKey('ct') -or $null -eq $thrNRaw) { '' } elseif ($thrN -gt 0) { 'cgroup の CPU 上限によるスロットリングが ' + (N0 $thrN) + ' 周期 (合計 ' + (N0 $thrMs) + ' ms) ありました。' } else { 'スロットリング (cgroup の CPU 上限で止められた時間) はありません (Fargate は CPU の上限を使わないため、通常は 0)。' })
         Add-Chart 'CPU の待ち（PSI）・スロットリング' '' '#,##0.0' @((Sr 'PSI some avg10 (%)' $sh 'ps'), (Sr 'PSI full avg10 (%)' $sh 'pf'), (Sr 'スロットリング ms' $sh 'ctm')) -desc $t4
         $pmSr = Sr '待ち時間（区間 ms）' $sh 'pm'
         if ($null -ne $pmSr) {
@@ -8131,6 +8398,37 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             }
         }
     }
+    if (@($Find | Where-Object { $_[0] -ge 2 }).Count -eq 0) {
+        $evOk = New-Object System.Collections.Generic.List[string]
+        $evMiss = New-Object System.Collections.Generic.List[string]
+        $evUnav = New-Object System.Collections.Generic.List[string]
+        if ($null -eq $SM['ds']) { $evMiss.Add('DB 接続プール') }
+        elseif ($dsSum.Count -eq 0 -or @($dsSum | Where-Object { -not $_.StatsOff }).Count -eq 0) { $evUnav.Add('DB 接続プール (統計無効)') }
+        else { $evOk.Add('DB 接続プール') }
+        if ($null -eq $SM['web']) { $evMiss.Add('HTTP') }
+        elseif ($null -eq $httpRequests) { $evUnav.Add('HTTP (リクエスト数の増分なし)') }
+        else { $evOk.Add('HTTP') }
+        if ($null -eq $SM['tp'] -and $null -eq $SM['iow']) { $evMiss.Add('スレッドプール / IO ワーカー') }
+        else { $evOk.Add('スレッドプール / IO ワーカー') }
+        if ($null -eq $SM['js']) { $evMiss.Add('GC（jstat）') }
+        elseif ($null -eq $jsD_gct -or $jsD_gct.Valid -lt 2 -or $jsD_gct.Span -le 0) { $evUnav.Add('GC（jstat、行数不足）') }
+        else { $evOk.Add('GC（jstat）') }
+        if ($null -eq $SM['jgc']) { $evMiss.Add('GC 停止（JFR）') }
+        elseif ($SM['jgc'].Rows.Count -eq 0) { $evUnav.Add('GC 停止（JFR、0 行）') }
+        else { $evOk.Add('GC 停止（JFR）') }
+        if ($null -eq $SM['cpu']) { $evMiss.Add('CPU スケジューリング') }
+        elseif ($null -eq $cpuEv['jc']) { $evUnav.Add('CPU スケジューリング (JBoss の CPU 使用量が不明)') }
+        else { $evOk.Add('CPU スケジューリング') }
+        if ($null -ne $leakAna) {
+            if ($leakAna.HasHisto -or $leakAna.HasHprof) { $evOk.Add('メモリリーク分析') }
+            else { $evUnav.Add('メモリリーク分析 (解析不能)') }
+        }
+        $gParts = @()
+        if ($evOk.Count -gt 0) { $gParts += '確認できた項目: ' + ($evOk.ToArray() -join '、') }
+        if ($evUnav.Count -gt 0) { $gParts += '評価不能: ' + ($evUnav.ToArray() -join '、') }
+        if ($evMiss.Count -gt 0) { $gParts += '未観測 (データなし): ' + ($evMiss.ToArray() -join '、') }
+        AddF 0 '全般' ('要対応・注意の項目はありません (' + ($gParts -join ' / ') + ')。')
+    }
     $secSum = New-Object System.Collections.Generic.List[object]
     $sec = New-Sec '所見' '' @('重要度', '分類', '内容') @('sevl', 'bold', 'wrap+')
     # 重要度の高い順。同じ重要度は追加した順 (Sort-Object は安定ソートではないため 2 番目のキーに追加順を使う)。
@@ -8310,7 +8608,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($e -gt 0) { $tx += '、' + $(if ($d -ge 0) { '+' } else { '−' }) + ([Math]::Abs($d / $e)).ToString('0%', $Inv) }
             return $tx + ')'
         }
-        function LkAdd([string]$name, $cands, [string]$unit, [int]$dec, [double]$absMin, [double]$relMin, [int]$upLv, [string]$whyUp, [string]$whyFlat) {
+        function LkAdd([string]$name, $cands, [string]$unit, [int]$dec, [double]$absMin, [double]$relMin, [int]$upLv, [string]$whyUp, [string]$whyFlat, [string]$whySlight = '') {
             # (候補が 1 つのときは @(, @(...)) で渡す。@(@(...)) だと 1 段に平らになる)
             foreach ($cd in $cands) {
                 if ($cd -isnot [array] -or $null -eq $cd[0]) { continue }
@@ -8320,7 +8618,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $lv = 0
                 if ($d -ge $absMin -and $d -ge $tr.Early * $relMin) { $lv = $upLv }
                 elseif ($d -ge $absMin * 0.5 -and $d -ge $tr.Early * $relMin * 0.5) { $lv = 1 }
-                $lkRows.Add([pscustomobject]@{ Name = $name; Tx = (LkTx $tr.Early $tr.Late $unit $dec) + ' (' + $cd[2] + ')'; Lv = $lv; Why = $(if ($lv -ge 1) { $whyUp } else { $whyFlat }) })
+                $whyTxt = $(if ($lv -ge 2) { $whyUp } elseif ($lv -eq 1) { $(if ($whySlight -ne '') { $whySlight } else { 'わずかに増えています。負荷や一時的な変動によるものか、より長い試験で増え続けるかを確かめてください。' }) } else { $whyFlat })
+                $lkRows.Add([pscustomobject]@{ Name = $name; Tx = (LkTx $tr.Early $tr.Late $unit $dec) + ' (' + $cd[2] + ')'; Lv = $lv; Why = $whyTxt })
                 return
             }
         }
@@ -8350,7 +8649,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $lkSlight = @($lkRows | Where-Object { $_.Lv -eq 1 } | ForEach-Object { $_.Name })
         $lkHas = (@($lkRows | Where-Object { $_.Lv -ge 0 }).Count -gt 0)
         $lkShort = ($null -ne $durSec -and $durSec -lt 3600)
-        $lkShortTx = $(if ($lkShort) { '期間が ' + (N0 ($durSec / 60.0)) + ' 分と短いため、ゆっくりしたリークは見えにくい可能性があります (同じ負荷で 1 時間以上を推奨)。' } else { '' })
+        $lkShortTx = $(if ($lkShort) { '期間が ' + (Dur-Jp $durSec) + ' と短いため、ゆっくりしたリークは見えにくい可能性があります (同じ負荷で 1 時間以上を推奨)。' } else { '' })
         $sec = New-Sec 'メモリリークの兆候（このブックのデータ）' 'このブックのデータで、使われ続けるメモリが増えているかを観点ごとに確かめた結果です。前半・後半 = 期間の最初の 10% (起動・ウォームアップ) を除いた残りを 3 等分した最初と最後の部分で、その中の最小値 (GC の後など、下がったときの値) を比べています。負荷が同じなら、リークしているものは下がったときの値も上がり続けます。' @('観点', '前半の最小 → 後半の最小', '判断', '見方・疑われる原因') @('key', 'wrap', 'sevl+1', 'wrap+')
         if ($lkMax -ge 3) { $ovL = V2 'リークの疑いあり' 'sevh'; $ovT = 'ヒープの GC の後に残る量が増え続けています' + $(if ($lkUp.Count -gt 1) { ' (ほかに ' + (@($lkUp | Where-Object { -not $_.StartsWith('ヒープ') }) -join '・') + ' も増加)' } else { '' }) + '。下の「原因のプログラムを特定するために必要なメトリクス」の優先度「高」から集め、何が増え、誰が離さないのかを特定します。' }
         elseif ($lkMax -eq 2) { $ovL = V2 '要確認' 'sevm'; $ovT = (@($lkUp) -join '・') + 'が増えています。リークか、負荷・キャッシュによる増加かを、同じ負荷のより長い試験で確かめ、増え続けるなら下のデータを集めます。' }
@@ -8374,7 +8673,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $nd.Add(@($(if ($heapSusp -or -not $nonHeap) { 3 } else { 2 }), 'クラス別ヒストグラムの時系列（GC.class_histogram）', '何が増えているか: クラスごとのインスタンスの数とバイト数。期間の最初と最後で比べ、増え続けるクラス (特にアプリのパッケージのクラス) を見つけます。', '方法 1: PERF_COLLECTORS に leak を足す (jvm_class_histo.csv)。方法 2: perf-leak.sh (leak/class_histo.csv)。手で取るとき: jcmd <PID> GC.class_histogram。このブック: なし (perf-metrics.sh の既定の収集では取りません)。'))
         $nd.Add(@($(if ($heapSusp) { 3 } else { 2 }), 'JFR の OldObjectSample（GC ルートへの経路付き）', 'どこから参照されて離されないか (GC ルートからの参照の経路: どの static フィールド・コレクション・スレッドが保持しているか) と、どのコードが作ったか (settings=profile のときの割り当て元のスタックトレース)。ヒープダンプより軽く、試験中に取れます。', ('jcmd <PID> JFR.dump name=perf-metrics path-to-gc-roots=true filename=<ファイル>。方法 1・方法 2 とも定期的に書き出せます。このブック: ' + $(if ($jfrBook) { 'JFR を記録しています。GC ルートへの経路付きの書き出しを足すだけで取れます。' } else { 'JFR の記録はありません (perf-metrics.sh の PERF_JFR=true で記録します)。' }))))
         $nd.Add(@($(if ($hpLv -ge 3) { 3 } else { 2 }), 'ヒープダンプ（増える前と後の 2 回以上）', '誰が保持しているか: Eclipse MAT の Leak Suspects・Dominator Tree で保持サイズの大きいオブジェクトと GC ルートへの経路、2 つのダンプの比較で増えたオブジェクト。最も確実ですが、JVM が止まり、ファイルが大きく、個人情報を含み得ます。', 'jcmd <PID> GC.heap_dump -gz=1 <ファイル>。方法 1: PERF_LEAK_HEAPDUMP_AT、方法 2: LEAK_HEAPDUMP_AT で時刻を決めて自動で取れます。このブック: なし。'))
-        $nd.Add(@($(if ($nonHeap -and -not $heapSusp) { 3 } elseif ($nonHeap) { 2 } else { 1 }), 'NMT の差分（VM.native_memory summary.diff）', 'ヒープの外で何が増えたか: Java Heap・Class (メタスペース)・Thread (スレッドのスタック)・Internal・Other (ダイレクトバッファ)・GC などの領域別の増減。RSS が増えるのにヒープが増えないときに使います。', ('PERF_NMT=summary で JVM を起動し (JVM が数 % 重くなる)、基準を取ってから差分を保存します (方法 1・方法 2 とも自動)。このブック: ' + $(if ($nmtBook) { 'NMT は有効です (②NMT は合計の推移。領域別の差分は無い)。' } else { 'NMT は無効です。' }))))
+        $nd.Add(@($(if ($nonHeap -and -not $heapSusp) { 3 } elseif ($nonHeap) { 2 } else { 1 }), 'NMT の差分（VM.native_memory summary.diff）', 'ヒープの外で何が増えたか: Java Heap・Class (メタスペース)・Thread (スレッドのスタック)・Internal・Other (ダイレクトバッファ)・GC などの領域別の増減。RSS が増えるのにヒープが増えないときに使います。', ('PERF_NMT=summary で JVM を起動し (JVM が数 % 重くなる)、基準を取ってから差分を保存します (方法 1・方法 2 とも自動)。このブック: ' + $(if ($nmtBook) { 'NMT は有効です (②NMT で分類別コミット量の推移を確認できますが、基準時点からの差分 (summary.diff) は未取得です)。' } else { 'NMT は無効です。' }))))
         $nd.Add(@($(if ((LkLv 'メタスペース') -ge 2 -or (LkLv 'ロード済みのクラス数') -ge 2) { 3 } else { 1 }), 'クラスローダーの内訳（VM.classloader_stats・VM.metaspace show-loaders）', 'どのクラスローダーがクラスを溜めているか (再デプロイで古いデプロイメントのクラスローダーが残る、動的に作られるクラスが増え続ける)。', 'jcmd <PID> VM.classloader_stats・jcmd <PID> VM.metaspace show-loaders を時間をおいて 2 回。このブック: なし。'))
         $nd.Add(@($(if ((LkLv 'スレッド数') -ge 2) { 3 } else { 1 }), 'スレッドダンプの時系列（Thread.print）', 'どのスレッドが増えているか (スレッド名・作った処理)。止められないスレッドプール・Timer を特定します。', ('perf-metrics.sh threaddump、または PERF_THREADDUMP=full (全文を定期的に保存)。jcmd <PID> Thread.print -l。このブック: ' + $(if ($null -ne $SM['ts']) { 'スレッドの状態の集計 (②スレッド状態) はあります。名前ごとの全文はありません。' } else { 'なし。' }))))
         $nd.Add(@($(if ((LkLv 'ファイル記述子') -ge 2) { 3 } else { 1 }), 'ファイル記述子の一覧の時系列（/proc/<PID>/fd）', 'どのファイル・ソケットが閉じられずに増えているか (ファイル名・接続先)。', ('ls -l /proc/<PID>/fd を時間をおいて 2 回以上。このブック: ' + $(if ($null -ne $SM['fd']) { '数の推移 (③FD・TCP) はあります。一覧はありません。' } else { 'なし。' }))))
@@ -8408,8 +8707,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $ri++
                 $badge = switch ($sp.Lv) { 3 { V2 '■ 高' 'sevh' } 2 { V2 '▲ 中' 'sevm' } default { V2 '● 低' 'sevl' } }
                 $szBits = @()
-                if ($null -ne $sp.RetDeltaMB) { $szBits += ('保持 ' + $(if ($sp.RetDeltaMB -ge 0) { $pSign } else { '' }) + (N2 $sp.RetDeltaMB) + ' MB') }
-                if ($null -ne $sp.ShDeltaMB) { $szBits += ('浅 ' + $(if ($sp.ShDeltaMB -ge 0) { $pSign } else { '' }) + (N2 $sp.ShDeltaMB) + ' MB') }
+                if ($null -ne $sp.RetDeltaMB) { $szBits += ('保持サイズ ' + $(if ($sp.RetDeltaMB -ge 0) { $pSign } else { '' }) + (N2 $sp.RetDeltaMB) + ' MB') }
+                if ($null -ne $sp.ShDeltaMB) { $szBits += ('浅いサイズ ' + $(if ($sp.ShDeltaMB -ge 0) { $pSign } else { '' }) + (N2 $sp.ShDeltaMB) + ' MB') }
                 if ($null -ne $sp.InstDelta -and $sp.InstDelta -gt 0) { $szBits += ($pSign + (N0 $sp.InstDelta) + ' 個') }
                 $firstLine = ($sp.Detail -split "`n")[0]
                 Sec-Add $sec @(('疑い候補 ' + $ri + ' (' + $sp.Kind + ')'), $badge, ($sp.Name + $(if ($szBits.Count -gt 0) { '（' + ($szBits -join '、') + '）' } else { '' }) + "`n" + $firstLine))
@@ -8569,12 +8868,17 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         BnAdd $ioSc 'HTTP の処理スレッド' $ioWhy 4
         # EE・EJB のスレッドプール
-        $tpSc = 0; $tpWhy = ''; $shT0 = $SM['tp']
+        $tpSc = 0; $tpWhy = ''; $tpPoolName = ''; $tpWhyDetail = ''; $shT0 = $SM['tp']
         if ($null -ne $shT0) {
             foreach ($g in $shT0.Groups) {
                 $rj = Z (ColSum $shT0 'rj' $g); $qm = Z (ColMax $shT0 'q' $g)
                 $s0 = $(if ($rj -gt 0) { 3 } elseif ($qm -gt 0) { 2 } else { 0 })
-                if ($s0 -gt $tpSc) { $kk = $g.Key -split "`t"; $pl = $POOLL[$kk[0]]; if ($null -eq $pl) { $pl = $kk[0] }; $tpSc = $s0; $tpWhy = '「' + $pl + ' ' + $kk[1] + '」' + $(if ($rj -gt 0) { 'で拒否 ' + (N0 $rj) + ' 件' } else { 'のキュー 最大 ' + (N0 $qm) + ' 件' }) }
+                if ($s0 -gt $tpSc) {
+                    $kk = $g.Key -split "`t"; $pl = $POOLL[$kk[0]]; if ($null -eq $pl) { $pl = $kk[0] }
+                    $tpSc = $s0; $tpPoolName = '「' + $pl + ' ' + $kk[1] + '」'
+                    $tpWhyDetail = $(if ($rj -gt 0) { '拒否 ' + (N0 $rj) + ' 件' } else { 'キュー最大 ' + (N0 $qm) + ' 件' })
+                    $tpWhy = $tpPoolName + $(if ($rj -gt 0) { 'で拒否 ' + (N0 $rj) + ' 件' } else { 'のキュー 最大 ' + (N0 $qm) + ' 件' })
+                }
             }
         }
         BnAdd $tpSc 'EE・EJB のスレッドプール' $tpWhy 5
@@ -8628,7 +8932,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($gapHit.Count -gt 0) { $dq.Add('取得の抜けが ' + (@($gapHit | ForEach-Object { $_.Name + ' ' + $_.N + ' 回 (最大 ' + (N0 $_.Max) + ' 秒)' }) -join '・') + ' あります。'); $dqLv = [Math]::Min($dqLv, 2); $dqWhy.Add('取得の抜け') }
         elseif ($gapList.Count -gt 0) { $dq.Add('確認できた範囲では、収集間隔が通常の 2.5 倍以上かつ 5 秒以上に延びた箇所はありません。') }
         $cliFail0 = ColCountCmp $SM['jvm'] 'ok' 0 0
-        if ($cliFail0 -gt 0) { $dq.Add('jboss-cli によるデータ取得に ' + $cliFail0 + ' 回失敗しました。失敗した時点の値は不明です。') }
+        if ($cliFail0 -gt 0) { $dq.Add('jboss-cli によるデータ取得に ' + $cliFail0 + ' 回失敗しました。失敗した時点の値は不明です。'); $dqLv = [Math]::Min($dqLv, 2); $dqWhy.Add('jboss-cli の取得失敗') }
         if ($jbRestart) { $dq.Add('期間中に JBoss の JVM が再起動した可能性があり、前後の値が途切れています。'); $dqLv = 1; $dqWhy.Add('JBoss の再起動') }
         $marks = @{}; foreach ($s in $Sheets) { $marks[$s.Name.Substring(0, 1)] = 1 }
         if ($secJfrTop.Count -gt 0 -or $secJfrRec.Count -gt 0) { $marks['②'] = 1 }
@@ -8700,7 +9004,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $ovKey.Add('・DB 接続プール: ' + ($parts -join '、') + '。')
                 if ($dsCapText -ne '') { $ovKey.Add('・DB 接続の上限: ' + $dsCapText) }
                 $bothNames = @($dgDsList | Where-Object { $_.BothVal } | ForEach-Object { $_.Name })
-                if ($bothNames.Count -gt 0) { $ovKey.Add('・接続検証: 「' + ($bothNames -join '」「') + '」は validate-on-match と background-validation が両方 true です。公式ドキュメントが同時に有効にしないと定める組み合わせです。詳細は下の「接続検証」です。') }
+                if ($bothNames.Count -gt 0) { $ovKey.Add('・接続検証: 「' + ($bothNames -join '」「') + '」は validate-on-match と background-validation が両方 true です。公式ドキュメントで同時有効化を避けるよう案内されている組み合わせです。詳細は下の「詳細分析: DB 接続プール」の「接続検証」行を参照してください。') }
             } else { $ovKey.Add('・DB 接続プール: 使用状況を評価できるデータソースがありません。') }
         }
         if ($null -ne $shI -and $shI.Groups.Count -gt 0) {
@@ -8715,8 +9019,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 elseif ($shI.C.ContainsKey('bt')) { $ovKey.Add('・HTTP の処理スレッド: 使用数と上限を同時に取得できず、使用率は不明です。') }
             }
         }
-        $covered = @('④ ActiveProcessorCount', '詳細分析: CPU', '詳細分析: ヒープ', '詳細分析: DB 接続プール', 'DB 接続プール', 'CPU', 'IO ワーカー')
-        $oth = @($Find | Where-Object { [int]$_[0] -ge 2 -and $covered -notcontains [string]$_[1] } | Sort-Object -Property @{ Expression = { $_[0] }; Descending = $true }, @{ Expression = { $_[3] } })
+        $covered = New-Object System.Collections.Generic.List[string]
+        foreach ($cv in @('④ ActiveProcessorCount', '詳細分析: CPU', '詳細分析: ヒープ', '詳細分析: DB 接続プール', 'IO ワーカー')) { $covered.Add($cv) }
+        if ($null -ne $shD) { $covered.Add('DB 接続プール') }
+        if ($null -ne $shC) { $covered.Add('CPU') }
+        $oth = @($Find | Where-Object { [int]$_[0] -ge 2 -and -not $covered.Contains([string]$_[1]) } | Sort-Object -Property @{ Expression = { $_[0] }; Descending = $true }, @{ Expression = { $_[3] } })
         if ($oth.Count -gt 0) { $ovKey.Add('・そのほかの要対応・注意: ' + (@($oth | Select-Object -First 4 | ForEach-Object { '[' + $_[1] + '] ' + (OvCut ([string]$_[2])) }) -join ' / ') + $(if ($oth.Count -gt 4) { ' ほか ' + ($oth.Count - 4) + ' 件' } else { '' }) + '。') }
 
         # ---- 試験の概要 (1 文を 1 行にして、セルの中で読みやすくする) ----
@@ -8806,7 +9113,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             ActAdd 2.4 ('コンテナの cpu を ' + (N0 $aFinalUnits) + ' ユニット (' + (N2 $aFinalVcpu) + ' vCPU) に' + $actTaskTxt + $(if ($null -ne $gcR -and $gcR -ge 0.15) { '。ヒープの見直しで GC の CPU が減ってから最終的な値を決めると無駄がありません' } else { '' }))
         }
         if ($ioSc -ge 2) { ActAdd 2.3 ('HTTP の処理スレッドの上限 (task-max-threads) と、遅い処理 (DB の待ちなど) を確認') }
-        if ($tpSc -ge 2) { ActAdd 2.2 ('EE・EJB のスレッドプール ' + $tpWhy + ' の上限・キューを確認') }
+        if ($tpSc -ge 2) { ActAdd 2.2 ('EE・EJB のスレッドプール ' + $tpPoolName + ' の上限・キューを確認（' + $tpWhyDetail + '）') }
         if ($lkSc -ge 2) { ActAdd 2.0 $(if ($AT.ContainsKey('jfr_contention')) { '「②JFR上位」でロック待ちの場所と待ち時間を確認' } else { 'スレッドダンプまたは JFR でロック待ちの場所と待ち時間を確認' }) }
         if ($null -ne $aXms -and $null -ne $aXmxRec -and $aXms -lt $aXmxRec * 0.9) { ActAdd 1.6 ('-Xms を -Xmx と同じ値に (ヒープの拡張に伴う GC と、負荷の立ち上がりの遅れを防ぐ)') }
         if ($null -ne $exS -and $exS.Avg -ge 100) { ActAdd 1.5 '例外の発生源を JFR (JDK Mission Control の例外のページ) で確認' }
@@ -8814,7 +9121,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($aCpuV -like '余裕が大きい*') { ActAdd 1.3 ('コンテナの cpu を ' + (N0 $aFinalUnits) + ' ユニットに減らせる見込み (本番の想定ピークを見込んで判断)') }
         if ($aHeapV -like '大きめ*' -and $null -ne $aXmxRec) { ActAdd 1.2 ('最大ヒープを ' + [int]$aXmxRec + ' MB に減らせる見込み (ライブデータ量の 4 倍以上を保つ)') }
         if ($null -ne $lp -and $null -ne $lp.SFrom -and -not $filtered -and ($lp.SFrom -gt $lp.From -or $lp.STo -lt $lp.To)) {
-            ActAdd 1.1 ('定常の時間帯だけで評価し直す: -From "' + (OvDt $lp.SFrom) + '" -To "' + (OvDt $lp.STo) + '" を付けて作成 (立ち上がり・終わりを除いた CPU・GC を見られます)')
+            ActAdd 1.1 ('定常の時間帯だけで評価し直す: -From "' + (OvDt $lp.SFrom) + '" -To "' + (OvDt $lp.STo) + '"' + $(if ($UseRecordedTime) { ' -UseRecordedTime' } else { '' }) + ' を付けて作成 (立ち上がり・終わりを除いた CPU・GC を見られます)')
         }
         if ($null -ne $durSec -and $durSec -lt 600) { ActAdd 1.0 '10 分以上の定常負荷で再試験し、結果の再現性を確認' }
         $hiNeed = @($AnaNeed | Where-Object { $_.Pri -ge 3 })
@@ -8875,8 +9182,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # 期間の長さは「時:分:秒」(24 時間以上も時間を通算する。hh だと日の部分が落ちて 26 時間が 02:00:00 になる)
     $range = $(if ($null -ne $script:TMin -and $null -ne $script:TMax) { (SerialText $script:TMin) + ' ～ ' + (SerialText $script:TMax) + '（' + (Dur-Text $durSec) + '）' } else { '時系列 CSV なし（' + $(if ($null -ne $leakAna) { $leakAna.SourceLabel } else { 'ヒストグラム・ヒープダンプ' }) + '分析）' })
     # -UseRecordedTime: perf_meta.csv の utc_offset (+0900 など) を表示する (以前は未定義の変数を参照して「(UTC)」だけになっていた)
-    $uo = M 'perf.utc_offset'
-    $uoTxt = $(if ($uo -match '^([+-])([0-9]{2})([0-9]{2})$') { 'UTC' + $Matches[1] + $Matches[2] + ':' + $Matches[3] } elseif ($uo -ne '') { 'UTC' + $uo } else { 'UTC。perf_meta.csv に utc_offset が無いため UTC として扱っています' })
+    $uo = (M 'perf.utc_offset').Trim()
+    $uoTxt = $(if ($uo -ne '') { Format-UtcOffsetLabel $meta } else { 'UTC。perf_meta.csv に utc_offset が無いため UTC として扱っています' })
     $tzNote = $(if ($UseRecordedTime) { 'コンテナで記録した時刻 (' + $uoTxt + ')' } else { 'この PC のタイムゾーン (' + [TimeZoneInfo]::Local.DisplayName + ')' })
     $Book = New-Object System.Collections.Generic.List[object]
     # Desc / Src = 凡例のシートの一覧に載せる内容と元のファイル (このブックの作成に使ったものだけ)。
@@ -9058,7 +9365,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             'charts' {
                 Write-Info 'グラフを作成しています...'
                 $xUnitNote = $(if ($script:ChartTimeUnitEff -eq '1h') { '、横軸目盛の設定: 1時間単位' } elseif ($script:ChartTimeUnitEff -ne 'auto') { '、横軸目盛の設定: ' + (Get-ChartTimeUnitLabel $script:ChartTimeUnitEff) } else { '' })
-                Add-TextEntry $zip $ent (Write-ChartsSheet $zip $idx $b.Name ('グラフ　' + $who.Label + '　' + $who.LogId) ('時系列グラフの時間軸は全グラフ共通 (' + $range + '、' + $tzNote + $xUnitNote + ')。モノトーン表示のため、折れ線は線の種類 (実線 → 破線 → 点線 → 長破線 → 一点鎖線 の順)、棒グラフは濃淡で系列を区別しています。各グラフの下の「概況」は、そのグラフのデータから読み取れる状況です。元データは各シートにあります。') $true ([double]$durSec))
+                $chTitle = ('グラフ' + $(if ($who.Label -ne '') { '　' + $who.Label } else { '' }) + $(if ($who.LogId -ne '') { '　' + $who.LogId } else { '' }))
+                Add-TextEntry $zip $ent (Write-ChartsSheet $zip $idx $b.Name $chTitle ('時系列グラフの時間軸は全グラフ共通 (' + $range + '、' + $tzNote + $xUnitNote + ')。モノトーン表示のため、折れ線は線の種類 (実線 → 破線 → 点線 → 長破線 → 一点鎖線 の順)、棒グラフは濃淡で系列を区別しています。各グラフの下の「概況」は、そのグラフのデータから読み取れる状況です。元データは各シートにあります。') $true ([double]$durSec))
             }
             'jfrtop' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の上位（CPU・ロック・I/O・VM の操作）' ('② JFR (Flight Recorder) の記録全体の集計 (perf-metrics.sh jfr-csv)。' + $(if ($filtered) { '-From / -To の期間指定は反映されません。' } else { '' }) + $jfrJvmNote + $jfrNote) @(6, 14, 10, 12, 10, 10, 60, 64) $secJfrTop $T2 'landscape' $false) }
             'jfrrec' { Add-TextEntry $zip $ent (Write-SectionsSheet $idx $b.Name 'JFR の記録' ('② JFR の記録ファイル・JVM の情報・イベントの件数。.jfr は JDK Mission Control で開けます。' + $jfrJvmNote) @(14, 40, 12, 19, 19, 80) $secJfrRec $T2 'landscape' $false) }
@@ -9156,7 +9464,7 @@ P|・時刻は既定で、レポートを作成した PC のタイムゾーン�
 P|・シート名の ① ～ ④ は収集の区分です。① jboss-cli (JBoss の統計)、② jstat・jcmd・JFR (JVM)、③ top・ps・/proc (OS から見たプロセス・スレッド・CPU の待ち)、④ CPU 数の判定 (-XX:ActiveProcessorCount)。
 P|・各データシートは 4 行目が分類、5 行目が見出し、6 行目が元の CSV の列名です。6 行目にオートフィルターがあります。グラフは「グラフ」シートにまとめ、時間軸を全グラフで揃えています。
 P|・「グラフ」シートの各グラフの下の「概況」は、そのグラフのデータ (最大・平均・最大になった時刻・期間の前後の変化) と、所見・詳細分析の判定から、読み取れる状況を自動で文章にしたものです。Y 軸の目盛りは値の大きさに合わせて小数の桁数を変えています (例: 0.00・0.02・0.04 … は 0.02 刻み。CPU のコアなら 0.02 コア = CPU 1 個の 2%)。
-P|・「区間」は前回の取得からの増分です。値が取れなかった回 (jboss-cli が応答しなかった回など) は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。累計カウンタが減った場合 (サーバーの再起動・統計のクリア) は、その回の値をそのまま増分として扱います。「毎秒」は区間の増分 ÷ 経過秒です (値が取れなかった回をはさんだときは、その間を含めた秒数)。
+P|・「区間」は前回の取得からの増分です。値が取れなかった回 (jboss-cli が応答しなかった回など) は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。累計カウンタが減った場合 (サーバーの再起動・統計のクリア) は、その回の値をそのまま増分として扱います (ただし HTTP リスナーではリセット直後の基準を破棄し、次の計測から増分を再開します)。「毎秒」は区間の増分 ÷ 経過秒です (値が取れなかった回をはさんだときは、その間を含めた秒数)。
 P|・95% 値は、期間中の取得値を小さい順に並べたときに 95% の位置にある値です (一時的なスパイク（突出値）に引きずられない「ほぼ最大」)。
 P|・評価と概要は、構成の前提 (ECS のタスク・コンテナの cpu と memory・ヒープ・ALB・RDS Proxy・Aurora) も使います。メトリクスで取得できた値を優先し、取得できない値だけ前提の値で評価します。使った値と前提との違いはサマリーの「構成の前提とメトリクスの照合」にあります (-NoPremise を付けたときは前提を使いません)。
 B|
