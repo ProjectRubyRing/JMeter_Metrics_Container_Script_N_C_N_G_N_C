@@ -72,6 +72,12 @@ for AWK in "${AWKS[@]}"; do
   sed -e 's/"statistics-enabled" => true/"statistics-enabled" => false/' "$FX/cli/sample_wildfly35.out" > "$T/off.out"
   $AWK -v ts=t -v epoch=1 -v cli_ms=1 -v ok=1 -v pid=1 -v osthr=1 -v dir="$T" -v enlist="$T/enable2" -v failf="" -v metaf="$T/meta.csv" -f "$T/cli.awk" "$T/off.out"
   check "統計が無効なデータソースを有効化リストへ (種類<TAB>名前)" 'grep -qx "data-source	ExampleDS" "$T/enable2" && grep -qx "xa-data-source	ExampleXADS" "$T/enable2"'
+  # 実際の応答: 統計が無効なプールは InUseCount 等が undefined で返る (B7)
+  mkdir -p "$T/undef"
+  sed -e 's/"statistics-enabled" => true/"statistics-enabled" => false/' -e 's/"InUseCount" => [0-9]*/"InUseCount" => undefined/' "$FX/cli/sample_wildfly35.out" > "$T/undef.out"
+  $AWK -v mode=header -v dir="$T/undef" -f "$T/cli.awk" /dev/null
+  $AWK -v ts=t -v epoch=1 -v cli_ms=1 -v ok=1 -v pid=1 -v osthr=1 -v dir="$T/undef" -v enlist="$T/enable3" -v failf="" -v metaf="$T/meta.csv" -f "$T/cli.awk" "$T/undef.out"
+  check "InUseCount が undefined で統計が無効なプールも有効化リストへ (CSV 行は書かない)" 'grep -qx "data-source	ExampleDS" "$T/enable3" && grep -qx "xa-data-source	ExampleXADS" "$T/enable3" && [ "$(rows "$T/undef/cli_datasource.csv")" = 0 ]'
   check "接続検証の列は末尾にあり、古い応答では空欄" '[ "$(col "$T/cli_datasource.csv" 2 validate_on_match)" = "" ] && [ "$(col "$T/cli_datasource.csv" 2 no_tx_separate_pool)" = "" ]'
   mkdir -p "$T/cfg"
   cat > "$T/cfg.out" <<'EOF'
@@ -241,7 +247,10 @@ EOF
       'Timestamp         S0C         S1C         S0U         S1U          EC           EU           OC           OU          MC         MU       CCSC      CCSU     YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT       SPN       SPT        SPS     THR   DTHR   PTHR     CLS   UCLS     CMP      CMPT LGCC' \
       '           82.6         0.0      9216.0         0.0      9216.0      68608.0      58368.0     416768.0     285184.1    86272.0    83703.2   11072.0   10015.2    554     2.909     0     0.000   138     0.402     3.310      729     3.414      0.154     85     24    165   15517      0   11879    23.915 G1 Evacuation Pause' \
       '           87.6         0.0      9216.0         0.0      9216.0      68608.0      58368.0     416768.0     285184.1    86272.0    83703.2   11072.0   10015.2    554     2.909     1     0.120   138     0.402     3.430      731     3.534      0.155     85     24    165   15517      0   11879    23.915 Metadata GC Threshold' \
-      | pm_jstat_csv "$T/jstat.csv"
+      | PM_JPID=152 pm_jstat_csv "$T/jstat.csv"
+    # B2: 旧版で書き始めたファイル (見出しに pid が無い) には、見出しを変えず pid も書かない
+    printf 'timestamp,epoch,uptime_s,S0C,GCT\n' > "$T/jstat_old.csv"
+    printf '%s\n' 'Timestamp S0C GCT' '  5.0 1.0 0.5' | PM_JPID=152 pm_jstat_csv "$T/jstat_old.csv"
     printf '%s\n' \
       'Timestamp           S0C         S1C         S0U         S1U          EC           EU           OC           OU          MC         MU       CCSC      CCSU     YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT   ' \
       '           10.8         0.0      2048.0         0.0      2048.0       7168.0       2048.0      67584.0      33238.7    12928.0    12701.9    1536.0    1432.7     36     0.095     0     0.000    20     0.019     0.113' \
@@ -250,6 +259,8 @@ EOF
   )
   check "perfgc: 列数がそろい、GC の原因 (空白を含む) を 1 列に" 'wellformed "$T/jstat.csv" && [ "$(col "$T/jstat.csv" 2 LGCC)" = "G1 Evacuation Pause" ] && [ "$(col "$T/jstat.csv" 3 LGCC)" = "Metadata GC Threshold" ]'
   check "perfgc: セーフポイント・スレッド・JIT の列" '[ "$(col "$T/jstat.csv" 2 SPN)" = 729 ] && [ "$(col "$T/jstat.csv" 2 THR)" = 85 ] && [ "$(col "$T/jstat.csv" 2 CMPT)" = 23.915 ] && [ "$(col "$T/jstat.csv" 2 uptime_s)" = 82.6 ]'
+  check "B2: 新しいファイルは見出しの末尾に pid、各行の末尾に JBoss の PID" '[ "$(head -n 1 "$T/jstat.csv" | awk -F, "{print \$NF}")" = pid ] && [ "$(col "$T/jstat.csv" 2 pid)" = 152 ] && [ "$(col "$T/jstat.csv" 3 pid)" = 152 ]'
+  check "B2: 見出しに pid の無い既存ファイルは見出しを変えず、行にも pid を足さない" '[ "$(head -n 1 "$T/jstat_old.csv")" = "timestamp,epoch,uptime_s,S0C,GCT" ] && wellformed "$T/jstat_old.csv" && [ "$(col "$T/jstat_old.csv" 2 GCT)" = 0.5 ]'
   check "-gc (予備): 最後の列 GCT・値の無い列 (-) もずらさない" 'wellformed "$T/jstat_gc.csv" && [ "$(col "$T/jstat_gc.csv" 2 GCT)" = 0.113 ] && [ "$(col "$T/jstat_gc.csv" 3 S0C)" = - ] && [ "$(col "$T/jstat_gc.csv" 3 GCT)" = 0.122 ]'
 
   echo "  [3] ② jcmd -f (GC.heap_info・Compiler.codecache・VM.native_memory・Thread.print) → CSV"
@@ -472,6 +483,13 @@ EOF
   $AWK -v ts=t -v epoch=1 "${pm_role_awk}${PM_PS_AWK}" "$T/ps_i3.txt" > "$T/ps_i3.csv"
   check "I3: AWK mask が 9 語幹・--db-password・引用符を伏せ、空値と -p 8080 を保持" \
     '( for v in v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 "q tok"; do grep -qF "$v" "$T/ps_i3.csv" && exit 1; done; true ) && grep -qF -- "--db-password ********" "$T/ps_i3.csv" && grep -qF -- "-Dempty.password= " "$T/ps_i3.csv" && ! grep -qF -- "-Dempty.password=********" "$T/ps_i3.csv" && grep -qF -- "-p 8080" "$T/ps_i3.csv"'
+  # B10: URL のユーザー情報は鍵の名前が無くても伏せる (ps の awk・sed・pm_mask_args)。password="a" は伏せ、"" は残す
+  printf '  3     0 root     S        1  10  20  0.0  0.0     5 00:00:00 java -Djdbc.url=jdbc:mysql://app:S3cret@db:3306/app -Dpassword="a" -Dpassword=""\n' > "$T/ps_b10.txt"
+  $AWK -v ts=t -v epoch=1 "${pm_role_awk}${PM_PS_AWK}" "$T/ps_b10.txt" > "$T/ps_b10.csv"
+  b10_args="$(pm_mask_args java '-Djdbc.url=jdbc:mysql://app:S3cret@db:3306/app' '-Dpassword="a"' '-Dpassword=""')"
+  b10_sed="$(printf '%s' '-Djdbc.url=jdbc:mysql://app:S3cret@db:3306/app' | sed "${PM_MASK_SED}")"
+  check "B10: URL の user:password@ を awk mask・pm_mask_args・sed で伏せ、ホストとパスは残す" \
+    '! grep -q S3cret "$T/ps_b10.csv" && grep -qF "mysql://********:********@db:3306/app" "$T/ps_b10.csv" && [ "$b10_args" = "java -Djdbc.url=jdbc:mysql://********:********@db:3306/app -Dpassword=******** -Dpassword=\"\"" ] && [ "$b10_sed" = "-Djdbc.url=jdbc:mysql://********:********@db:3306/app" ]'
   ma_out="$(pm_mask_args java '-Dsecret=has space,comma' --api-key k99 '-Dpassword=' -p 8080)"
   check "I3: pm_mask_args が空白/カンマ入り秘匿値・--api-key を伏せ、空値と -p を保持" \
     '! grep -qF "has space" <<<"$ma_out" && ! grep -qF "comma" <<<"$ma_out" && ! grep -qF "k99" <<<"$ma_out" && grep -qF -- "-Dsecret=********" <<<"$ma_out" && grep -qF -- "--api-key ********" <<<"$ma_out" && grep -qF -- "-Dpassword=" <<<"$ma_out" && ! grep -qF -- "-Dpassword=********" <<<"$ma_out" && grep -qF -- "-p 8080" <<<"$ma_out"'
@@ -573,6 +591,13 @@ EOF
   p_kept="$(PERF_WORK_DIR="$T/no" PERF_OUTPUT_DIR="$T/b7/perf" sh -c '. "$1"; pm_jfr_csv() { echo "jfr err"; return 3; }; pm_pack' sh "$PM" 2>"$T/b7/err2")"; rc_k=$?
   check "B7: JFR 変換失敗 (既存 CSV あり) は rc=4・stderr に jfr-csv-status=kept-previous" \
     '[ "$rc_k" -eq 4 ] && [ -f "$p_kept" ] && grep -q "WARN: jfr-csv-status=kept-previous" "$T/b7/err2"'
+  check "I4: 終了コード 4 のとき、標準出力のアーカイブが作成済みで使えることを標準エラーに書く (tar も中身がある)" \
+    'grep -q "アーカイブは作成済み" "$T/b7/err1" && grep -qF "$p_fail" "$T/b7/err1" && tar -tzf "$p_fail" > /dev/null 2>&1 && ! grep -q "アーカイブは作成済み" <<<"$p1"'
+  # I6: 取り分が 0.5 vCPU 未満なら推奨 1 は「指定できる最小」と説明する (0.5 以上の丸めの文は変えない)
+  i6a="$($AWK -v tcpu=0.25 -v ccpu=2 -v napp=1 -v q= -v apc= -v eff=2 "$PM_JUDGE_AWK")"
+  i6b="$($AWK -v tcpu=1 -v ccpu=512 -v napp=1 -v q= -v apc= -v eff=4 "$PM_JUDGE_AWK")"
+  check "I6: 0.25 vCPU・JVM 2 CPU は 要・推奨 1・説明に「最小」。512 ユニットは 要・推奨 1 で「最小」は付かない" \
+    '[ "$(printf "%s" "$i6a" | cut -f1-2)" = "要	1" ] && printf "%s" "$i6a" | cut -f5 | grep -q "指定できる最小の値で、取り分 0.25 vCPU を四捨五入した値ではありません" && [ "$(printf "%s" "$i6b" | cut -f1-2)" = "要	1" ] && ! printf "%s" "$i6b" | grep -q "最小"'
 
   # I2: 空白入り PERF_WORK_DIR・.perf-metrics.work 再発見・重複コレクタ除去・再利用 PID 非 kill
   mkdir -p "$T/i2/work with space" "$T/i2/out"
@@ -758,10 +783,36 @@ if command -v java >/dev/null 2>&1 && java -XX:StartFlightRecording:filename="$T
   : > "$TJ/jfr/perf_99_2026_12_19_00_00_00.jfr"
   java "$TJ/PerfJfrCsv.java" "$TJ/out" 10 "$TJ/jfr" > "$TJ/log" 2>&1; jrc=$?
   check "JFR の変換: 0 バイトの .jfr を読み飛ばして変換する (rc=0)" '[ "$jrc" -eq 0 ] && [ -s "$TJ/out/jfr_env.csv" ] && grep -q "^files=1 " "$TJ/log"'
+  # B9: 0 バイトではないが壊れた終了時ダンプは、同じ PID のリポジトリのチャンクがあれば読み飛ばし、集計に入れない
+  mkdir -p "$TJ/b9a/2026_12_19_00_00_00_77" "$TJ/b9b/2026_12_19_00_00_00_77" "$TJ/b9c"
+  cp "$TJ/jfr/rec.jfr" "$TJ/b9a/2026_12_19_00_00_00_77/c1.jfr"; cp "$TJ/jfr/rec.jfr" "$TJ/b9b/2026_12_19_00_00_00_77/c1.jfr"
+  head -c 40000 "$TJ/jfr/rec.jfr" > "$TJ/b9b/perf_77_2026_12_19_00_00_01.jfr"; cp "$TJ/b9b/perf_77_2026_12_19_00_00_01.jfr" "$TJ/b9c/"
+  java "$TJ/PerfJfrCsv.java" "$TJ/b9a.out" 10 "$TJ/b9a" > "$TJ/b9a.log" 2>&1
+  java "$TJ/PerfJfrCsv.java" "$TJ/b9b.out" 10 "$TJ/b9b" > "$TJ/b9b.log" 2>&1; b9rc=$?
+  java "$TJ/PerfJfrCsv.java" "$TJ/b9c.out" 10 "$TJ/b9c" > "$TJ/b9c.log" 2>&1; b9crc=$?
+  check "JFR の変換: 壊れた終了時ダンプは skipped にしてリポジトリのチャンクで変換する (rc=0・イベント数はダンプ無しと同じ)" \
+    '[ "$b9rc" -eq 0 ] && grep -q "skipped (truncated" "$TJ/b9b.out/jfr_summary.csv" && [ "$(sed -n "s/.* events=\([0-9]*\) .*/\1/p" "$TJ/b9a.log")" = "$(sed -n "s/.* events=\([0-9]*\) .*/\1/p" "$TJ/b9b.log")" ]'
+  check "JFR の変換: 同じ PID のチャンクが無い壊れたダンプは、これまでどおり中止 (rc=3)" '[ "$b9crc" -eq 3 ]'
+  # B10: URL のユーザー情報 (://ユーザー:秘密@) を JFR の環境 (JVM 引数) でも伏せる
+  mkdir -p "$TJ/b10"
+  if java -Djdbc.url=jdbc:mysql://app:S3cret@db:3306/app -XX:StartFlightRecording:filename="$TJ/b10/rec.jfr" -version >/dev/null 2>&1; then
+    java "$TJ/PerfJfrCsv.java" "$TJ/b10.out" 10 "$TJ/b10" > "$TJ/b10.log" 2>&1
+    check "JFR の変換: JVM 引数の URL のパスワードを伏せる (jfr_env.csv に S3cret が無い)" '[ -s "$TJ/b10.out/jfr_env.csv" ] && ! grep -q S3cret "$TJ/b10.out/jfr_env.csv" && grep -qF "mysql://********:********@db:3306/app" "$TJ/b10.out/jfr_env.csv"'
+  fi
 else
   echo "    skip (JFR を記録できる java が無い)"
 fi
 rm -rf "$TJ"
+
+echo "################ P4: ④ のプローブ JVM はヒープの上限だけ付ける (GC の種類は強制しない)"
+p4_lines="$(grep -c '"\${_pm_java}" -XX:-UsePerfData \${PM_PROBE_HEAP} ' "$PM")"
+p4_heap="$(sed -n 's/^ *PM_PROBE_HEAP="\(.*\)"$/\1/p' "$PM")"
+check "P4: 3 つのプローブに -Xms8m -Xmx32m を付け、-XX:+UseSerialGC は付けない" '[ "$p4_lines" = 3 ] && [ "$p4_heap" = "-Xms8m -Xmx32m" ] && ! grep "UsePerfData \${PM_PROBE_HEAP} " "$PM" | grep -q -- "-XX:+UseSerialGC\|TieredStopAtLevel"'
+if command -v java >/dev/null 2>&1; then
+  p4_flags() { (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; java -XX:-UsePerfData "$@" -XX:+PrintFlagsFinal -version 2>/dev/null) | awk '$2 ~ /^(ActiveProcessorCount|ParallelGCThreads|ConcGCThreads|CICompilerCount|UseG1GC|UseSerialGC|UseParallelGC)$/ { printf "%s=%s ", $2, $4 }'; }
+  # shellcheck disable=SC2086
+  check "P4: ヒープを 32MB に制限しても、判定に使うフラグ (CPU 数・GC の種類) は制限無しと同じ" '[ -n "$(p4_flags)" ] && [ "$(p4_flags)" = "$(p4_flags $p4_heap)" ]'
+fi
 
 echo "################ pm_kill_tree: 走査中に終了するプロセスがあっても木全体を止める"
 # 以前は /proc/[0-9]*/stat を awk に渡しており、走査中に終了したプロセスのファイルを開けずに awk が異常終了し、
@@ -779,6 +830,19 @@ for kt_i in 1 2 3 4 5 6 7 8; do
 done
 kill "$kt_churn" 2>/dev/null; wait "$kt_churn" 2>/dev/null
 check "pm_kill_tree: 短命なプロセスが出入りしていても 8 回とも止める" '[ "$kt_survived" -eq 0 ]'
+
+echo "################ pm_kill_tree: starttime が記録と違う PID には SIGTERM も送らない (B8)"
+# 走査のあとに PID が再利用された状態を、pm_proc_start のすり替えで作る
+sleep 30 & kt_victim=$!
+sh -c '. "$1"; pm_proc_start() { echo 1; }; pm_kill_tree "$2"' sh "$PM" "$kt_victim" >/dev/null 2>&1
+sleep 0.2
+check "pm_kill_tree: starttime が一致しないプロセスには SIGTERM を送らない" 'kt_alive "$kt_victim"'
+kill "$kt_victim" 2>/dev/null; wait "$kt_victim" 2>/dev/null
+sleep 30 & kt_match=$!
+sh -c '. "$1"; pm_kill_tree "$2"' sh "$PM" "$kt_match" >/dev/null 2>&1
+sleep 0.2
+check "pm_kill_tree: starttime が一致するプロセスは SIGTERM で止める" '! kt_alive "$kt_match"'
+kill "$kt_match" 2>/dev/null; wait "$kt_match" 2>/dev/null
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

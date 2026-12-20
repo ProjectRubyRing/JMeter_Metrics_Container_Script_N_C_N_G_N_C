@@ -45,6 +45,7 @@ echo "JAVA_OPTS=${JAVA_OPTS:-<unset>}"
 echo "PM_FROM_ENTRYPOINT=${PM_FROM_ENTRYPOINT:-<unset>}"
 echo "PM_ENTRYPOINT_LOG_DIR=${PM_ENTRYPOINT_LOG_DIR:-<unset>}"
 echo "TZ=${TZ:-<unset>}"
+echo "PERF_CLI_PASSWORD=${PERF_CLI_PASSWORD:-<unset>}"
 SS
   chmod +x "$JH/bin/standalone.sh"
 }
@@ -250,6 +251,19 @@ SS
   D=$(own_dir)
   check "PRESERVE_JAVA_OPTS=true + PERF_JFR=false: 偽の JFR 警告を出さず NMT 無効を記録" \
     '[ $RC -eq 0 ] && ! grep -q "JFR は起動後に jcmd で" <<<"$OUT" && grep -q "^perf,jfr_mode,\"off\"" "$D/perf/perf_meta.csv" && grep -q "^perf,nmt,\"無効 (PRESERVE_JAVA_OPTS=true のため)\"" "$D/perf/perf_meta.csv"'
+  rm -rf "$R"
+
+  echo "  [16] I1: 管理インタフェースのパスワードは cli の収集プロセスだけに渡し、JBoss・ほかの収集には残さない"
+  mkroot
+  run_ep PERF_METRICS_ENABLED=true "PERF_CLI_PASSWORD=pw with 'q\" sp" -- "$JH/bin/standalone.sh"
+  D=$(own_dir)
+  check "JBoss (exec 後) の環境に PERF_CLI_PASSWORD が無い" '[ $RC -eq 0 ] && [ "$(penv PERF_CLI_PASSWORD)" = "<unset>" ]'
+  check "perf_meta.csv・起動ログにパスワードの平文が出ない" '! grep -qF "pw with" "$D/perf/perf_meta.csv" && ! grep -qF "pw with" <<<"$OUT"'
+  # 収集プロセスの代わりに環境を書き出すだけの疑似スクリプトで、起動時の環境を確かめる
+  printf '#!/bin/sh\nprintf "%%s\\n" "${PERF_CLI_PASSWORD:-<unset>}" > "$OUTD/$2.env"\n' > "$R/stub.sh"
+  mkdir -p "$R/spawn"
+  OUTD="$R/spawn" PERF_CLI_PASSWORD="pw with 'q\" sp" $SH -c '. "$1"; PM_SELF="$2"; for c in cli jstat top; do pm_spawn_collector "$c"; done; wait' sh "$PM" "$R/stub.sh"
+  check "cli の起動環境にだけパスワードがあり、jstat・top には無い" '[ "$(cat "$R/spawn/cli.env")" = "pw with '"'"'q\" sp" ] && [ "$(cat "$R/spawn/jstat.env")" = "<unset>" ] && [ "$(cat "$R/spawn/top.env")" = "<unset>" ]'
   rm -rf "$R"
 done
 

@@ -101,7 +101,7 @@ class ReportFixes3129(unittest.TestCase):
             leak = sheet_text(sheets['メモリリーク調査'])
             self.assertIn('PERF_PACK_HPROF=true', leak)
             self.assertNotIn('PERF_PACK_HEAPDUMP', leak)
-            self.assertIn('perf-metrics.sh 3.3.1 ～ 3.3.5 に追加できます', leak)
+            self.assertIn('perf-metrics.sh 3.3.1 ～ 3.3.6 に追加できます', leak)
             self.assertIn('9 か所に追加・置き換え', leak)
 
             # -To で再起動の前に絞ると、そのときに動いていた (古い) JVM の集計になる
