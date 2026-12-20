@@ -106,7 +106,7 @@ class ReportCalculationRegressions(unittest.TestCase):
             report.run_report("-InputPath", root, "-OutputPath", book, "-NoPremise", "-NoItemGuide")
             sheets = report.read_sheets(book)
             summary = sheets["サマリー"]
-            header = next(ref for ref, text in summary.items() if text == "毎秒 平均")
+            header = next(ref for ref, text in summary.items() if text == "毎秒（合計÷秒）")
             # 300 / 30 = 10, while the sample mean of 20, 5, 20 is 15.
             self.assertEqual(10, float(summary[header[0] + str(int(header[1:]) + 1)]))
             self.assertIn("HTTP 500 エラーは集計できません", "\n".join(summary.values()))

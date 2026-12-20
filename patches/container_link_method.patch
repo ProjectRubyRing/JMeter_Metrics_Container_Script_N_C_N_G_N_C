@@ -118,7 +118,7 @@ diff --git a/docker/base/perf-metrics.sh b/docker/base/perf-metrics.sh
 new file mode 100755
 --- /dev/null
 +++ b/docker/base/perf-metrics.sh
-@@ -0,0 +1,3848 @@
+@@ -0,0 +1,3932 @@
 +#!/bin/sh
 +# =============================================================================
 +# perf-metrics.sh
@@ -166,8 +166,8 @@ new file mode 100755
 +# 【出力先】 (readonlyRootFilesystem=true でも書き込める場所)
 +#   JBoss のログと同じタスク専用ディレクトリの下の perf/ に書く。
 +#     /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf/
-+#     例) /mnt/logs/front/logs/intra-web/mid/current/perf/
-+#         (current はエントリポイントが「最後に起動したタスクの <LOG_ID>」へ張る目印)
++#     例) /mnt/logs/front/logs/intra-web/mid/<LOG_ID>/perf/
++#         (mid/current/perf/ からも辿れる。current はエントリポイントが「最後に起動したタスクの <LOG_ID>」へ張る目印)
 +#   current は全タスクが共有して張り替えるリンクなので、書き込みの経路には使わない
 +#   (server.log を実体パスへ固定 (pin) しているのと同じ理由。元のプロジェクト
 +#   ECS_EFS_Dockerfile_Symboliclink_lite の pin_method/docs/LOG_ROTATION.md)。
@@ -197,6 +197,7 @@ new file mode 100755
 +#   JFR       : perf-metrics.sh jfr-dump | jfr-csv
 +#   スレッド  : perf-metrics.sh threaddump        (その場で 1 回取得)
 +#   まとめる  : perf-metrics.sh pack              (jfr-csv の後、perf/ を tar 1 ファイルにする)
++#               終了コード 0 = tar と JFR の CSV 変換が成功 / 4 = tar は作成済み・JFR の CSV 変換は失敗 / 1 = tar を作れていない
 +#   レポート  : perf/ を Windows に持ってきて New-PerfMetricsReport.ps1 で Excel にする
 +#
 +# 【設定】 (環境変数。ビルド時の ENV・タスク定義の environment のどちらでも指定できる)
@@ -257,7 +258,11 @@ new file mode 100755
 +# 3.3.4: JFR 変換時に既存のディレクトリを保護し、復元に失敗した CSV を退避先に残す
 +# 3.3.5: 記録中・異常終了後の JFR (0 バイトの終了時ダンプ・書き込み中の最新チャンク) で変換が止まる不具合、
 +#        stop で走査中に終了したプロセスがあると何も止めずに戻る不具合、PERF_TZ が JBoss に引き継がれる不具合を修正
-+PERF_METRICS_VERSION="3.3.5"
++# 3.3.6: 統計が無効で InUseCount が undefined のデータソースも実行時の有効化の対象にする。stop の SIGTERM も starttime を照合する。
++#        URL のユーザー情報 (://ユーザー:秘密@) を伏せる。壊れた終了時ダンプは同じ PID のチャンクがあれば読み飛ばす (JFR 変換)。
++#        PERF_CLI_PASSWORD を cli の収集プロセスだけに渡し JBoss に残さない。jvm_jstat_gc.csv の末尾に pid 列。
++#        ④ のプローブ JVM にヒープの上限 (-Xmx32m)。pack の終了コード 4 の説明
++PERF_METRICS_VERSION="3.3.6"
 +
 +# --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 +: "${PERF_METRICS_ENABLED:=false}"
@@ -335,6 +340,9 @@ new file mode 100755
 +    PM_MASK_SED="${PM_MASK_SED}; s/\\(--${_pm_kp}[ ${PM_TAB}][ ${PM_TAB}]*\\)'[^']*[^']'/\\1********/g"
 +    PM_MASK_SED="${PM_MASK_SED}; s/\\(--${_pm_kp}[ ${PM_TAB}][ ${PM_TAB}]*\\)${_pm_nq}${_pm_nq}*/\\1********/g"
 +done
++# URL のユーザー情報 (例 jdbc:mysql://app:S3cret@db:3306/app) は鍵の名前が無くても伏せる。ホスト名とパスは残す
++PM_MASK_URL_SED="s|://[^/@: ${PM_TAB},\"';&]*:[^/@ ${PM_TAB},\"';&][^/@ ${PM_TAB},\"';&]*@|://********:********@|g"
++PM_MASK_SED="${PM_MASK_SED}; ${PM_MASK_URL_SED}"
 +unset _pm_nq _pm_st _pm_kp
 +
 +pm_is_secret_key() {
@@ -391,6 +399,9 @@ new file mode 100755
 +                esac
 +            fi
 +        fi
++        case "${_pm_a}" in
++            *://*:*@*) _pm_a="$(printf '%s' "${_pm_a}" | sed "${PM_MASK_URL_SED}" 2>/dev/null || printf '%s' '********')" ;;
++        esac
 +        _pm_out="${_pm_out}${_pm_out:+ }${_pm_a}"
 +    done
 +    printf '%s' "${_pm_out}"
@@ -689,8 +700,13 @@ new file mode 100755
 +        }
 +    ')"
 +    [ -n "${_pm_pairs}" ] || return 0
++    # SIGTERM の前にも starttime を照合する (走査から送るまでに終わった PID が別のプロセスに再利用されていたら送らない)。
++    # starttime が取れていない組 (空) は、これまでどおり PID へ送る
 +    for _pm_e in ${_pm_pairs}; do
-+        kill -TERM "${_pm_e%%:*}" 2>/dev/null
++        _pm_p="${_pm_e%%:*}"; _pm_s="${_pm_e#*:}"
++        if [ -z "${_pm_s}" ] || [ "$(pm_proc_start "${_pm_p}" 2>/dev/null)" = "${_pm_s}" ]; then
++            kill -TERM "${_pm_p}" 2>/dev/null
++        fi
 +    done
 +    _pm_alive=0
 +    for _pm_e in ${_pm_pairs}; do
@@ -931,10 +947,23 @@ new file mode 100755
 +    PM_NAME=start
 +    pm_start_body "$@"
 +    _pm_rc=$?
++    # 管理インタフェースのパスワードは cli の収集プロセスへ渡し終えた。この後 exec する JBoss には残さない
++    unset PERF_CLI_PASSWORD
 +    if [ -n "${_pm_tz_set}" ]; then TZ="${_pm_tz_val}"; export TZ; else unset TZ; fi
 +    case "${_pm_saved_flags}" in *e*) set -e ;; esac
 +    case "${_pm_saved_flags}" in *u*) set -u ;; esac
 +    return "${_pm_rc}"
++}
++
++# 収集プロセスを 1 つバックグラウンドで起動する ($! が収集プロセスの PID)。
++# 管理インタフェースのパスワード (PERF_CLI_PASSWORD) は jboss-cli を使う cli にだけ渡し、ほかの収集には渡さない
++pm_spawn_collector() {  # name
++    if [ "$1" = cli ]; then
++        ( if [ -n "${PERF_CLI_PASSWORD:-}" ]; then export PERF_CLI_PASSWORD; else unset PERF_CLI_PASSWORD; fi
++          exec /bin/sh "${PM_SELF}" run "$1" ) < /dev/null > /dev/null &
++    else
++        ( unset PERF_CLI_PASSWORD; exec /bin/sh "${PM_SELF}" run "$1" ) < /dev/null > /dev/null &
++    fi
 +}
 +
 +pm_start_body() {
@@ -1038,11 +1067,11 @@ new file mode 100755
 +        PERF_PREPEND_JAVA_OPTS=""
 +    fi
 +
-+    # 収集プロセスへ渡す値
++    # 収集プロセスへ渡す値 (PERF_CLI_PASSWORD は cli の収集プロセスだけに渡す。pm_spawn_collector)
 +    export PM_OUT PM_W PM_LOG_FILE PM_SELF PM_JFR_DIR PM_JFR_MODE TZ \
 +        PERF_INTERVAL PERF_CLI_INTERVAL PERF_JSTAT_INTERVAL PERF_JCMD_INTERVAL PERF_JFR_INTERVAL PERF_TOP_INTERVAL \
 +        PERF_PS_INTERVAL PERF_PROC_INTERVAL PERF_COLLECTORS PERF_TZ PERF_CLI_ENABLE_DS_STATS PERF_CLI_CONTROLLER \
-+        PERF_CLI_USER PERF_CLI_PASSWORD PERF_CLI_TIMEOUT PERF_CLI_CONNECT_TIMEOUT PERF_CLI_HEAP PERF_JFR \
++        PERF_CLI_USER PERF_CLI_TIMEOUT PERF_CLI_CONNECT_TIMEOUT PERF_CLI_HEAP PERF_JFR \
 +        PERF_JFR_SETTINGS PERF_JFR_MAXAGE PERF_JFR_MAXSIZE PERF_NMT PERF_THREADDUMP PERF_TOP_THREADS PERF_TOP_RAW \
 +        PERF_JVM_CONTAINERS PERF_WAIT_TIMEOUT PERF_TOOL_JAVA_OPTS PERF_ENABLE_STATISTICS
 +
@@ -1149,7 +1178,7 @@ new file mode 100755
 +            fi
 +            rm -f "${PM_W}/${_pm_c}.pid" "${PM_W}/${_pm_c}.start" 2>/dev/null
 +        fi
-+        /bin/sh "${PM_SELF}" run "${_pm_c}" < /dev/null > /dev/null &
++        pm_spawn_collector "${_pm_c}"
 +        _pm_cpid=$!
 +        _pm_cst="$(pm_proc_start "${_pm_cpid}" 2>/dev/null || true)"
 +        printf '%s\n' "${_pm_cpid}" > "${PM_W}/${_pm_c}.pid" 2>/dev/null
@@ -1185,7 +1214,7 @@ new file mode 100755
 +    _pm_pm="/core-service=platform-mbean"
 +    for _pm_t in ds xa; do
 +        if [ "${_pm_t}" = ds ]; then _pm_r=data-source; else _pm_r=xa-data-source; fi
-+        pm_cli_q "dsp.${_pm_t}" "/subsystem=datasources/${_pm_r}=*/statistics=pool:read-resource(include-runtime=true)"
++        pm_cli_q "dsp.${_pm_t}" "/subsystem=datasources/${_pm_r}=*/statistics=pool:read-resource(include-runtime=true,resolve-expressions=true)"
 +        # 使用率の計算と、接続検証・アイドル保持の評価に使う設定。パスワード等を読まないよう属性ごとに読む
 +        for _pm_a in jndi-name min-pool-size max-pool-size blocking-timeout-wait-millis validate-on-match background-validation background-validation-millis idle-timeout-minutes use-fast-fail no-tx-separate-pool; do
 +            pm_cli_q "dsa.${_pm_t}.${_pm_a}" "/subsystem=datasources/${_pm_r}=*:read-attribute(name=${_pm_a},resolve-expressions=true)"
@@ -1442,14 +1471,15 @@ new file mode 100755
 +    # ① データソース (プール統計の無い要素は書かない)
 +    for (i = 1; i <= NO["ds"]; i++) {
 +      ent = ORD["ds", i]; split(ent, e, SUBSEP)
-+      if (g("ds", ent SUBSEP "p", "InUseCount") == "") continue
 +      st = g("ds", ent SUBSEP "p", "statistics-enabled")
++      # 統計が無効なプールは InUseCount 等が undefined (空) で返る。CSV には書かないが、実行時の有効化の対象には入れる
++      if (enlist != "" && st == "false") print (e[1] == "xa" ? "xa-data-source" : "data-source") "\t" e[2] > enlist
++      if (g("ds", ent SUBSEP "p", "InUseCount") == "") continue
 +      print pre "," e[1] "," csvq(e[2]) "," gc("ds", ent SUBSEP "a", "jndi-name") "," csvq(st) \
 +        "," gc("ds", ent SUBSEP "a", "min-pool-size") "," gc("ds", ent SUBSEP "a", "max-pool-size") "," gc("ds", ent SUBSEP "a", "blocking-timeout-wait-millis") \
 +        cols("ds", ent SUBSEP "p", POOLC) cols("ds", ent SUBSEP "p", XAC) \
 +        "," gc("ds", ent SUBSEP "a", "validate-on-match") "," gc("ds", ent SUBSEP "a", "background-validation") "," gc("ds", ent SUBSEP "a", "background-validation-millis") \
 +        "," gc("ds", ent SUBSEP "a", "idle-timeout-minutes") "," gc("ds", ent SUBSEP "a", "use-fast-fail") "," gc("ds", ent SUBSEP "a", "no-tx-separate-pool") >> (dir "/cli_datasource.csv")
-+      if (enlist != "" && st == "false") print (e[1] == "xa" ? "xa-data-source" : "data-source") "\t" e[2] > enlist
 +    }
 +    # HTTP リスナー (転送量 bytes-* は Container Insights のネットワーク転送量と重なるため書かない)
 +    for (i = 1; i <= NO["web"]; i++) {
@@ -1742,9 +1772,11 @@ new file mode 100755
 +
 +# jstat の出力 (空白区切り・先頭列が JVM の稼働秒) を、時刻付きの CSV にする。
 +# 最後の列 LGCC (GC の原因) は空白を含むので、見出しの列数より後ろは 1 つの値にまとめる。
++# 末尾の pid は読んでいる JBoss の PID (時計が進んだだけの区間を、レポートが再起動と取り違えないため)。
++# 既存のファイルの見出しに pid が無いとき (旧版で書き始めた収集) は、見出しを変えず pid も書かない。
 +pm_jstat_csv() {  # csv-file
 +    _pm_f="$1"
-+    _pm_nh=0
++    _pm_nh=0; _pm_pc=0
 +    set -f
 +    while IFS= read -r _pm_l; do
 +        # shellcheck disable=SC2086
@@ -1753,7 +1785,13 @@ new file mode 100755
 +            Timestamp)
 +                shift
 +                _pm_nh=$#
-+                [ -s "${_pm_f}" ] || ( IFS=,; printf 'timestamp,epoch,uptime_s,%s\n' "$*" ) >> "${_pm_f}"
++                if [ -s "${_pm_f}" ]; then
++                    IFS= read -r _pm_h0 < "${_pm_f}" 2>/dev/null || _pm_h0=""
++                    case "${_pm_h0}" in *,pid) _pm_pc=1 ;; *) _pm_pc=0 ;; esac
++                else
++                    ( IFS=,; printf 'timestamp,epoch,uptime_s,%s,pid\n' "$*" ) >> "${_pm_f}"
++                    _pm_pc=1
++                fi
 +                ;;
 +            [0-9]*)
 +                [ "${_pm_nh}" -gt 0 ] || continue
@@ -1767,7 +1805,8 @@ new file mode 100755
 +                    _pm_i=$((_pm_i + 1))
 +                done
 +                case "${_pm_tail}" in *[!0-9.-]*) _pm_tail="\"$(printf '%s' "${_pm_tail}" | tr -d '"')\"" ;; esac
-+                printf '%s,%s\n' "${_pm_row}" "${_pm_tail}" >> "${_pm_f}"
++                if [ "${_pm_pc}" = 1 ]; then printf '%s,%s,%s\n' "${_pm_row}" "${_pm_tail}" "${PM_JPID:-}" >> "${_pm_f}"
++                else printf '%s,%s\n' "${_pm_row}" "${_pm_tail}" >> "${_pm_f}"; fi
 +                ;;
 +        esac
 +    done
@@ -2084,15 +2123,20 @@ new file mode 100755
 +    if (ccpu + 0 >= 64) { share = ccpu / 1024; src = "container"; how = "コンテナ定義の cpu " ccpu " ユニット" }
 +    else if (tcpu + 0 > 0) { n = (napp + 0 > 0) ? napp : 1; share = tcpu / n; src = "task-split"; how = "タスクの " tcpu " vCPU を JVM コンテナ " n " 個で分けた値" }
 +    else if (q + 0 > 0) { share = q; src = "cgroup-quota"; how = "cgroup のクォータ" }
-+    rec = ""
++    rec = ""; minnote = ""
 +    # 1 CPU ユニット = 1/1024 vCPU。比率計算に使う CSV には小数点以下 10 桁まで残す。
-+    if (share != "") { rec = int(share + 0.5); if (rec < 1) rec = 1; share = sprintf("%.10f", share); sub(/\.?0+$/, "", share) }
++    # ActiveProcessorCount に 0 は指定できないため、0.5 未満の取り分も 1 にする (四捨五入した値ではない)
++    if (share != "") {
++      rec = int(share + 0.5); low = (rec < 1); if (low) rec = 1
++      share = sprintf("%.10f", share); sub(/\.?0+$/, "", share)
++      if (low) minnote = "。1 は指定できる最小の値で、取り分 " share " vCPU を四捨五入した値ではありません"
++    }
 +    eff_ok = (eff ~ /^[1-9][0-9]*$/)
 +    r = ""; msg = ""
 +    if (apc + 0 > 0) {
 +      r = "設定済み"; msg = "-XX:ActiveProcessorCount=" apc " が指定されています"
 +      if (tcpu + 0 > 0 && apc > ceil(tcpu)) { r = "要確認"; msg = msg "。タスクの vCPU (" tcpu ") を超えています" }
-+      else if (rec != "" && apc != rec) msg = msg "。取り分の目安は " rec " (" how ")"
++      else if (rec != "" && apc != rec) msg = msg "。取り分の目安は " rec " (" how ")" minnote
 +    } else if (!eff_ok) {
 +      r = "判定不可"; msg = "JVM が認識した CPU 数を取得できません"
 +    } else if (rec == "") {
@@ -2100,10 +2144,10 @@ new file mode 100755
 +    } else if (eff + 0 > rec + 0) {
 +      r = "要"; msg = "JVM は CPU を " eff " 個と認識していますが、このコンテナの取り分は約 " share " vCPU (" how ") です"
 +      if (q == "") msg = msg "。cgroup に CPU の上限 (クォータ) が無いため、JVM はタスクの VM の CPU 数をそのまま使います"
-+      msg = msg "。GC・JIT・Undertow (I/O・タスク) などのスレッド数が " eff " CPU 前提で作られるため、-XX:ActiveProcessorCount=" rec " の指定を推奨します"
++      msg = msg "。GC・JIT・Undertow (I/O・タスク) などのスレッド数が " eff " CPU 前提で作られるため、-XX:ActiveProcessorCount=" rec " の指定を推奨します" minnote
 +      if (napp + 0 > 1 && ccpu + 0 < 64) msg = msg "。同じタスク内の他の JVM コンテナも同じ CPU 数を前提にします"
 +    } else if (eff + 0 == rec + 0) {
-+      r = "不要"; msg = "JVM の認識 (" eff " CPU) と取り分 (約 " share " vCPU、" how ") が一致しています"
++      r = "不要"; msg = "JVM の認識 (" eff " CPU) と取り分 (約 " share " vCPU、" how ") が一致しています" minnote
 +    } else {
 +      r = "要検討"; msg = "JVM の認識 (" eff " CPU) が取り分 (約 " share " vCPU) より少ないため、-XX:ActiveProcessorCount=" rec " で増やせます"
 +    }
@@ -2240,18 +2284,21 @@ new file mode 100755
 +    fi
 +    rm -f "${PM_W}/vminfo.txt" 2>/dev/null
 +    # ---- 同じコンテナで、オプション無しの JVM を起動したら何と判定されるか (プローブ) ----
++    # プローブの JVM はヒープだけ小さくする (既定はコンテナメモリの 1/4 が上限)。GC の種類と CPU 数の判断は
++    # ヒープの上限では変わらないため、-XX:+UseSerialGC などは付けない (「オプション無しの JVM が選ぶ GC」を記録する)
++    PM_PROBE_HEAP="-Xms8m -Xmx32m"
 +    _pm_java="$(pm_java_of_jboss)"
 +    if [ -n "${_pm_java}" ]; then
-+        _pm_probe="$( (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; "${_pm_java}" -XX:-UsePerfData -Xshare:auto -XshowSettings:system -version 2>&1) )"
++        _pm_probe="$( (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; "${_pm_java}" -XX:-UsePerfData ${PM_PROBE_HEAP} -Xshare:auto -XshowSettings:system -version 2>&1) )"
 +        printf '%s\n' "${_pm_probe}" | awk -F ': *' '/^ +(Provider|Effective CPU Count|CPU Period|CPU Quota|CPU Shares|List of Processors|Memory Limit|Memory Soft Limit)/ { k = $1; sub(/^ +/, "", k); print k "\t" $2 }' \
 +            > "${PM_W}/probe.sys"
 +        while IFS="${PM_TAB}" read -r _pm_k _pm_v; do
 +            [ -n "${_pm_k}" ] && _pm_cr probe "${_pm_k}" "${_pm_v}" "新しい JVM の -XshowSettings:system"
 +        done < "${PM_W}/probe.sys"
 +        printf '%s\n' "${_pm_probe}" | grep -q 'System not containerized' && _pm_cr probe containerized false "JVM はコンテナと判定していません (cgroup に CPU / メモリの上限が無い)"
-+        _pm_pl="$( (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; "${_pm_java}" -XX:-UsePerfData -Xlog:os+container=debug -version 2>&1) | grep -E 'active_processor_count|CPU Quota|CPU Period|CPU Shares|is_containerized|OSContainer::init' | sed 's/^\[[^]]*\]\[[^]]*\]\[[^]]*\] *//' | head -n 8 | tr '\n' ';')"
++        _pm_pl="$( (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; "${_pm_java}" -XX:-UsePerfData ${PM_PROBE_HEAP} -Xlog:os+container=debug -version 2>&1) | grep -E 'active_processor_count|CPU Quota|CPU Period|CPU Shares|is_containerized|OSContainer::init' | sed 's/^\[[^]]*\]\[[^]]*\]\[[^]]*\] *//' | head -n 8 | tr '\n' ';')"
 +        _pm_cr probe os_container_log "${_pm_pl}" "新しい JVM の -Xlog:os+container=debug (CPU 数を決めた経緯)"
-+        _pm_pf="$( (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; "${_pm_java}" -XX:-UsePerfData -XX:+PrintFlagsFinal -version 2>/dev/null) | awk '$2 ~ /^(ActiveProcessorCount|ParallelGCThreads|ConcGCThreads|CICompilerCount|UseG1GC|UseSerialGC|UseParallelGC)$/ { printf "%s=%s ", $2, $4 }')"
++        _pm_pf="$( (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; "${_pm_java}" -XX:-UsePerfData ${PM_PROBE_HEAP} -XX:+PrintFlagsFinal -version 2>/dev/null) | awk '$2 ~ /^(ActiveProcessorCount|ParallelGCThreads|ConcGCThreads|CICompilerCount|UseG1GC|UseSerialGC|UseParallelGC)$/ { printf "%s=%s ", $2, $4 }')"
 +        _pm_cr probe default_flags "${_pm_pf}" "オプション無しの JVM がこのコンテナで選ぶ値"
 +    fi
 +    # ---- 判定 ----
@@ -2397,6 +2444,12 @@ new file mode 100755
 +    }
 +    o = o substr(s, 1, rs - 1) sep "********"
 +    s = substr(s, rs + rl)
++  }
++  s = o s; o = ""
++  # URL のユーザー情報 (://ユーザー:秘密@) は鍵の名前が無くても伏せる
++  while (match(s, /:\/\/[^\/@: \t,"\047;&]*:[^\/@ \t,"\047;&]+@/)) {
++    o = o substr(s, 1, RSTART - 1) "://********:********@"
++    s = substr(s, RSTART + RLENGTH)
 +  }
 +  return o s
 +}
@@ -2928,6 +2981,7 @@ new file mode 100755
 +    static final Pattern MASK = Pattern.compile(
 +            "(?i)(?:([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|apikey|api_key|api-key|credential)[A-Za-z0-9_.-]*[=:])(\"[^\"]+\"|\\x27[^\\x27]+\\x27|[^ \\t,\"\\x27;&]+)"
 +            + "|(--[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|apikey|api_key|api-key|credential)[A-Za-z0-9_.-]*[ \\t]+)(\"[^\"]+\"|\\x27[^\\x27]+\\x27|[^ \\t,\"\\x27;&]+))");
++    static final Pattern URL_USERINFO = Pattern.compile("://[^/@: \\t,\"\\x27;&]*:[^/@ \\t,\"\\x27;&]+@");
 +    static final Pattern REPO_DIR = Pattern.compile("^\\d{4}_\\d{2}_\\d{2}_\\d{2}_\\d{2}_\\d{2}_(\\d+)$");
 +    static final Pattern DUMP_FILE = Pattern.compile("^perf_(\\d+)_.*\\.jfr$");
 +    static final String[] CSV_NAMES = {
@@ -2958,6 +3012,7 @@ new file mode 100755
 +        final List<Object[]> gcEvents = new ArrayList<>();
 +        final Map<Long, double[]> gcHeap = new HashMap<>();
 +        final JvmData agg = new JvmData();
++        final Map<String, long[]> types = new HashMap<>();             // count, first epoch, last epoch (このファイルの分)
 +        FileData(Path path, int index, String pid) { this.path = path; this.index = index; this.pid = pid; }
 +    }
 +
@@ -2985,7 +3040,8 @@ new file mode 100755
 +            }
 +            List<String[]> bad = new ArrayList<>();
 +            for (String[] f : FILES) {
-+                if (!f[3].startsWith("ok")) bad.add(f);
++                // skipped = 壊れた終了時ダンプを読み飛ばし、同じ PID のリポジトリのチャンクを使ったもの (集計には入れていない)
++                if (!f[3].startsWith("ok") && !f[3].startsWith("skipped")) bad.add(f);
 +            }
 +            if (!bad.isEmpty()) {
 +                System.err.println("JFR conversion aborted: " + bad.size() + " of " + FILES.size() + " file(s) failed; existing CSV files were preserved.");
@@ -3053,15 +3109,24 @@ new file mode 100755
 +        Collections.sort(others);
 +        Set<Long> coveredStarts = new HashSet<>();
 +        Set<String> coveredPidsNoStart = new HashSet<>();
++        Set<String> repoPids = new HashSet<>(repoPid.values());
 +        int count = 0;
 +        for (Path f : dumps) {
 +            Matcher m = DUMP_FILE.matcher(f.getFileName().toString());
 +            String pid = m.matches() ? m.group(1) : "";
-+            FileData fd = read(f, pid);
++            FileData fd = readFile(f, pid, null);
 +            count++;
 +            if ("ok".equals(fd.status)) {
++                accept(fd);
 +                if (fd.jvmStartMs != null) coveredStarts.add(fd.jvmStartMs);
 +                else if (!pid.isEmpty()) coveredPidsNoStart.add(pid);
++            } else if (!pid.isEmpty() && repoPids.contains(pid)) {
++                // A non-empty but broken exit dump (cut off while the JVM was killed during the dump): do not count
++                // its events, and read the repository chunks of the same PID instead of aborting the conversion.
++                FILES.add(new String[] { f.toString(), String.valueOf(fsize(f)), String.valueOf(fd.events),
++                        "skipped (" + fd.status + "; repository chunks used instead)" });
++            } else {
++                accept(fd);
 +            }
 +        }
 +        for (Map.Entry<Path, List<Path>> en : repoDirs.entrySet()) {
@@ -3129,6 +3194,24 @@ new file mode 100755
 +    }
 +
 +    static FileData read(Path f, String pid, Long fallbackStartMs) {
++        FileData fd = readFile(f, pid, fallbackStartMs);
++        accept(fd);
++        return fd;
++    }
++
++    // 集計へ入れる (ファイル単位の集計を JVM ごとの集計へ統合し、ファイル一覧に載せる)
++    static void accept(FileData fd) {
++        mergeGc(fd);
++        mergeAgg(fd);
++        for (Map.Entry<String, long[]> en : fd.types.entrySet()) {
++            long[] t = TYPES.computeIfAbsent(en.getKey(), k -> new long[] { 0, Long.MAX_VALUE, Long.MIN_VALUE });
++            long[] v = en.getValue();
++            t[0] += v[0]; t[1] = Math.min(t[1], v[1]); t[2] = Math.max(t[2], v[2]);
++        }
++        FILES.add(new String[] { fd.path.toString(), String.valueOf(fsize(fd.path)), String.valueOf(fd.events), fd.status });
++    }
++
++    static FileData readFile(Path f, String pid, Long fallbackStartMs) {
 +        FileData fd = new FileData(f, nextFileIdx++, pid);
 +        try (RecordingFile rf = new RecordingFile(f)) {
 +            while (rf.hasMoreEvents()) {
@@ -3152,9 +3235,6 @@ new file mode 100755
 +            fd.status = (fd.events > 0 ? "partial: " : "error: ") + t.getClass().getSimpleName() + " " + String.valueOf(t.getMessage());
 +        }
 +        if (fd.jvmStartMs == null && fallbackStartMs != null) fd.jvmStartMs = fallbackStartMs;
-+        mergeGc(fd);
-+        mergeAgg(fd);
-+        FILES.add(new String[] { f.toString(), String.valueOf(fsize(f)), String.valueOf(fd.events), fd.status });
 +        return fd;
 +    }
 +
@@ -3207,7 +3287,7 @@ new file mode 100755
 +    static void handle(RecordedEvent e, FileData fd) {
 +        String type = e.getEventType().getName();
 +        long ep = e.getStartTime().getEpochSecond();
-+        long[] t = TYPES.computeIfAbsent(type, k -> new long[] { 0, Long.MAX_VALUE, Long.MIN_VALUE });
++        long[] t = fd.types.computeIfAbsent(type, k -> new long[] { 0, Long.MAX_VALUE, Long.MIN_VALUE });
 +        t[0]++; t[1] = Math.min(t[1], ep); t[2] = Math.max(t[2], ep);
 +        switch (type) {
 +            case "jdk.CPULoad":
@@ -3399,7 +3479,8 @@ new file mode 100755
 +            m.appendReplacement(sb, Matcher.quoteReplacement(pre) + "********");
 +        }
 +        m.appendTail(sb);
-+        return sb.toString();
++        // URL のユーザー情報 (://ユーザー:秘密@) は鍵の名前が無くても伏せる
++        return URL_USERINFO.matcher(sb.toString()).replaceAll("://********:********@");
 +    }
 +    static void env(FileData fd, String cat, String key, RecordedEvent e, String f) {
 +        Object v = val(e, f);
@@ -3906,6 +3987,9 @@ new file mode 100755
 +        return 1
 +    fi
 +    printf '%s\n' "${_pm_final}"
++    if [ "${_pm_jfr_rc}" -eq 4 ]; then
++        echo "WARN: 終了コード 4 は JFR の CSV 変換だけの失敗です。標準出力のパスのアーカイブは作成済みで、そのまま使えます: ${_pm_final}" >&2
++    fi
 +    return "${_pm_jfr_rc}"
 +}
 +

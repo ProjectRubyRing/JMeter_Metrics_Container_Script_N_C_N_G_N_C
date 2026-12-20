@@ -138,8 +138,8 @@
     perf/ 配下に配置された性能テスト前後のクラス別ヒストグラム (jcmd GC.class_histogram の .txt) および
     ヒープダンプ (jcmd GC.heap_dump の .hprof / .hprof.gz) を自動検出・分析し、メモリリークの疑いがある
     プログラム・クラスファイルを特定するための「メモリリーク分析」シートとサマリー要約を出力します。
-    ファイル名内の before / after の位置が異なっていても自動認識し、表記が無い場合は日時順で前後を判定します。
-    前後比較には、両ファイルの取得元メタデータ (ファイル名 + .meta.tsv) があり、同じ JVM・同じ試験・同じ採取条件で
+    ファイル名内の before / after の位置が異なっていても自動認識します。表記が無い場合は、取得元メタデータで
+    同じ条件と分かり時刻が信頼できるときだけ、古い方を前・新しい方を後にします。前後比較には、両ファイルの取得元メタデータ (ファイル名 + .meta.tsv) があり、同じ JVM・同じ試験・同じ採取条件で
     あることが確認できる必要があります (perf-metrics.sh の leak 収集で取得したファイルに付きます)。
     メタデータがない手動取得のファイル同士は既定では比較不能 (根拠不一致・不足) になり、
     手動確認済みの場合のみ -TrustLeakSnapshots で比較を許可できます。
@@ -310,24 +310,26 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.9'
+$Version = '3.12.10'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
 $DefaultMaxRows = 200000
 $DefaultInteractiveLatestPerService = 6
 $ExcelMaxDataRows = 1048570
-# perf-metrics.sh 3.0.0 ～ 3.3.5 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
+# perf-metrics.sh 3.0.0 ～ 3.3.6 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
 #   1 件目: 3.0.0 ～ 3.3.0 旧版 (2026-12-06 まで) / 2 件目: 3.3.0 以降 / 3 件目: 3.3.1 (チャンク引き継ぎ・CodeCache 境界補正) / 4 件目: 3.3.2 (集計を JVM ごとに分離し jvm_start_ms 列を追加) / 5 件目: 3.3.4 (既存 CSV の保護)
 #   6 件目: 3.3.5 (0 バイトの終了時ダンプを読み飛ばし、書き込み中の最新チャンクで変換を止めない)
-$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.5'
+#   7 件目: 3.3.6 (壊れた終了時ダンプを同じ PID のチャンクで置き換える・URL のユーザー情報を伏せる)
+$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.6'
 $JfrJavaSha256 = @(
     'FF12E2218FF562D8E4F849FF0C749A757FC7E334F068121A845CC4A8BA5CCA7A',
     '7DDD6FD2E4FB43F4B4C329EB4745E4ECE572999B122A5F8B13D4E212E3556446',
     '7DADE77573BE0167293593660FAB85E8A9F47AA9407968DAF750E1DCBC2CC2A8',
     'C9FAC30C095663C41C285625BD393133A2376C7FB61C8CD1FEFAA6EF4E606676',
     'C7A8931EDE31E30FD87A1BD926BE72DC4B377B944BC86EC3F679A20E866EA3A5',
-    'B4660CEA572F4194E221C9872287C086FD8ACA45297803322A2CF5403CC58523'
+    'B4660CEA572F4194E221C9872287C086FD8ACA45297803322A2CF5403CC58523',
+    'F7B6F7DF1346975B216B568C791B1A8E556EF8277611FD594F7E9FCAEBDE59CF'
 )
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -1180,17 +1182,28 @@ public class PerfRpt {
 
     // Derive the JVM generation from the observed boot time (epoch - uptime).
     // Tolerate up to six seconds of epoch and collection-time jitter.
-    public static bool CounterRestarted(string[] r, string[] p, int ui, int ei) {
+    // jvm_jstat_gc.csv of perf-metrics.sh 3.3.6 has a pid column (pi): while the PID is the same, a clock
+    // that only stepped forward is not a restart (only an uptime that went back is); a new PID is a restart.
+    public static bool CounterRestarted(string[] r, string[] p, int ui, int ei) { return CounterRestarted(r, p, ui, ei, -1); }
+    public static bool CounterRestarted(string[] r, string[] p, int ui, int ei, int pi) {
         object a = V(r, ui), b = V(p, ui);
         if (a == null || b == null || (double)a < 0 || (double)b < 0) return false;
         if ((double)a < (double)b) return true;
+        if (pi >= 0) {
+            string pa = (T(r, pi) as string) ?? "", pb = (T(p, pi) as string) ?? "";
+            if (pa != "" && pb != "") return pa != pb;
+        }
         object e = V(r, ei), f = V(p, ei);
         return e != null && f != null && (double)e > (double)f &&
             ((double)e - (double)f) - ((double)a - (double)b) > 6.0;
     }
 
     static double CounterInterval(string[] r, string[] p, int ei, int ui, out bool restarted) {
-        restarted = CounterRestarted(r, p, ui, ei);
+        return CounterInterval(r, p, ei, ui, -1, out restarted);
+    }
+
+    static double CounterInterval(string[] r, string[] p, int ei, int ui, int pi, out bool restarted) {
+        restarted = CounterRestarted(r, p, ui, ei, pi);
         object ua = V(r, ui), ub = V(p, ui);
         if (restarted) return (double)ua;
         if (ua != null && ub != null && (double)ua > (double)ub) return (double)ua - (double)ub;
@@ -1332,19 +1345,19 @@ public class PerfRpt {
                 if (x != null && y != null && (double)y != 0) v = (double)x / (double)y * f[c];
             } else if (k == 6) {
                 if (p != null) {
-                    object x = CounterDelta(r, p, s0, CounterRestarted(r, p, s1, ei));
+                    object x = CounterDelta(r, p, s0, CounterRestarted(r, p, s1, ei, s.Length > 2 ? s[2] : -1));
                     if (x != null) v = (double)x * f[c];
                 }
             } else if (k == 7) {
                 if (p != null) {
                     bool restarted;
-                    double dt = CounterInterval(r, p, ei, s1, out restarted);
+                    double dt = CounterInterval(r, p, ei, s1, s.Length > 2 ? s[2] : -1, out restarted);
                     object x = CounterDelta(r, p, s0, restarted);
                     if (x != null && dt > 0) v = (double)x / dt * f[c];
                 }
             } else if (k == 8) {
                 if (p != null) {
-                    bool restarted = s.Length > 2 && CounterRestarted(r, p, s[2], ei);
+                    bool restarted = s.Length > 2 && CounterRestarted(r, p, s[2], ei, s.Length > 3 ? s[3] : -1);
                     object x = CounterDelta(r, p, s0, restarted);
                     object y = CounterDelta(r, p, s1, restarted);
                     if (x != null && y != null && (double)y > 0) v = (double)x / (double)y * f[c];
@@ -1919,7 +1932,7 @@ public class PerfRpt {
         if (t == null || t.Rows == null) return null;
         int ci = Col(t, colName);
         if (ci < 0) return null;
-        int ei = Col(t, "epoch"), ui = Col(t, "uptime_s");
+        int ei = Col(t, "epoch"), ui = Col(t, "uptime_s"), pi = ui >= 0 ? Col(t, "pid") : -1;
         string[] prev = null;
         double sum = 0, timedSum = 0, span = 0;
         int valid = 0, deltas = 0;
@@ -1928,7 +1941,7 @@ public class PerfRpt {
             valid++;
             if (prev != null) {
                 bool restarted;
-                double elapsed = CounterInterval(r, prev, ei, ui, out restarted);
+                double elapsed = CounterInterval(r, prev, ei, ui, pi, out restarted);
                 double delta = (double)CounterDelta(r, prev, ci, restarted) * scale;
                 sum += delta;
                 deltas++;
@@ -2089,7 +2102,7 @@ public class PerfRpt {
         double[] kinds = new double[3];
         if (t == null || t.Rows == null) return kinds;
         int fi = Col(t, "FGC"), yi = Col(t, "YGC"), ci = Col(t, "CGC");
-        int li = Col(t, "LGCC"), ui = Col(t, "uptime_s"), ei = Col(t, "epoch");
+        int li = Col(t, "LGCC"), ui = Col(t, "uptime_s"), ei = Col(t, "epoch"), pi = ui >= 0 ? Col(t, "pid") : -1;
         List<double[]> events = new List<double[]>();
         if (jfr != null && jfr.Rows != null) {
             int jm = Col(jfr, "epoch_ms"), je = Col(jfr, "epoch"), jn = Col(jfr, "name"), jc = Col(jfr, "cause");
@@ -2106,7 +2119,7 @@ public class PerfRpt {
         foreach (string[] row in t.Rows) {
             if (V(row, fi) == null) continue;
             if (prev != null) {
-                bool restarted = CounterRestarted(row, prev, ui, ei);
+                bool restarted = CounterRestarted(row, prev, ui, ei, pi);
                 object full = CounterDelta(row, prev, fi, restarted);
                 object young = CounterDelta(row, prev, yi, restarted);
                 object concurrent = CounterDelta(row, prev, ci, restarted);
@@ -2141,13 +2154,14 @@ public class PerfRpt {
     public static object YoungGcMeanMs(PerfRptTable table) {
         if (table == null || table.Rows == null) return null;
         int countCol = Col(table, "YGC"), timeCol = Col(table, "YGCT"), uptimeCol = Col(table, "uptime_s"), epochCol = Col(table, "epoch");
+        int pidCol = uptimeCol >= 0 ? Col(table, "pid") : -1;
         if (countCol < 0 || timeCol < 0) return null;
         string[] prev = null;
         double count = 0, seconds = 0;
         foreach (string[] row in table.Rows) {
             if (V(row, countCol) == null || V(row, timeCol) == null) continue;
             if (prev != null) {
-                bool restarted = CounterRestarted(row, prev, uptimeCol, epochCol);
+                bool restarted = CounterRestarted(row, prev, uptimeCol, epochCol, pidCol);
                 double n = (double)CounterDelta(row, prev, countCol, restarted);
                 if (n > 0) {
                     count += n;
@@ -2618,10 +2632,11 @@ public class PerfRpt {
         if (t == null || t.Rows == null) return null;
         int ui = Col(t, "uptime_s"), ei = Col(t, "epoch");
         if (ui < 0) return null;
+        int pi = Col(t, "pid");
         string[] prev = null; int n = 0; double at = double.NaN;
         foreach (string[] r in t.Rows) {
             if (V(r, ui) == null) continue;
-            if (prev != null && CounterRestarted(r, prev, ui, ei)) {
+            if (prev != null && CounterRestarted(r, prev, ui, ei, pi)) {
                 n++;
                 if (n == 1) { object e = V(r, ei); at = e == null ? double.NaN : (double)e; }
             }
@@ -3186,7 +3201,7 @@ function CT() { return (C 't' '基本' '日時' 'timestamp' 'dt' 19 'time') }
 $CsvOmit = @{
     'cli_datasource'    = @('AverageCreationTime', 'AveragePoolTime', 'MaxPoolTime', 'TotalCreationTime', 'TotalPoolTime', 'XACommitAverageTime', 'XAEndAverageTime', 'XAEndCount', 'XAEndMaxTime', 'XAForgetCount', 'XAPrepareAverageTime', 'XAPrepareMaxTime', 'XARecoverCount', 'XARollbackAverageTime', 'XAStartAverageTime', 'XAStartCount', 'XAStartMaxTime')
     'cli_jvm'           = @('direct_capacity', 'pid', 'total_loaded_classes')
-    'jvm_jstat_gc'      = @('CCSC', 'DTHR', 'PTHR')
+    'jvm_jstat_gc'      = @('CCSC', 'DTHR', 'PTHR', 'pid')
     'jfr_stats'         = @('elapsed_slices', 'nmethod_code_mb', 'jvm_start_ms')
     'os_top_summary'    = @('mem_buffcache_mib', 'mem_free_mib', 'swap_free_mib', 'swap_total_mib', 'tasks_stopped')
     'cpu_sched'         = @('load5', 'load15')
@@ -3270,6 +3285,10 @@ function Build-Sheet($t, [string]$name, [string]$title, [string]$note, [int]$fre
         foreach ($nm in $s.Src) { if ($nm -ne '') { $q = $t.I[$nm]; $ix.Add($(if ($null -eq $q) { -1 } else { [int]$q })) } }
         if ($t.Name -eq 'jvm_jstat_gc.csv' -and $t.I.ContainsKey('uptime_s') -and $s.Op -in @('delta', 'dratio')) {
             $ix.Add([int]$t.I['uptime_s'])
+        }
+        # perf-metrics.sh 3.3.6 の pid 列: PID が同じ間は、時計が進んだだけの区間を再起動にしない (CounterRestarted)
+        if ($t.Name -eq 'jvm_jstat_gc.csv' -and $t.I.ContainsKey('uptime_s') -and $t.I.ContainsKey('pid') -and $s.Op -in @('delta', 'dratio', 'rate')) {
+            $ix.Add([int]$t.I['pid'])
         }
         $src[$i] = $ix.ToArray()
         $f[$i] = $s.F; $dv[$i] = $s.Dv
@@ -4336,11 +4355,29 @@ function Find-Java() {
     if ($c) { return $c.Source }
     return $null
 }
+# jfr_summary.csv の file 行の detail (bytes=<サイズ> <状態>) が、変換結果を採用してよい状態か。
+# PerfJfrCsv.java は「ok」で始まる状態 (最新チャンクを読めたところまで使った ok (last chunk: ...) を含む) を成功とし、
+# 3.3.6 からは壊れた終了時ダンプを読み飛ばした skipped (...) も書く (そのダンプは集計に入れていない)。
+# error・partial・truncated など、ok でも skipped でもない状態は採用しない
+function Test-JfrFileStatusOk([string]$det) {
+    $t = $det.Trim()
+    if ($t -match '(?i)(?:^|\s)ok\s*$') { return $true }
+    if ($t -match '^(?i)bytes=-?\d+\s+(.*)$') { $t = $Matches[1].Trim() }
+    return ($t -match '^(?i)ok(?:\s|$)' -or $t -match '^(?i)skipped(?:\s|\(|$)')
+}
+# 最新チャンクを途中まで集計した (ok (last chunk: ...)) ファイルがあるか
+function Test-JfrPartialChunk($st) {
+    if ($null -eq $st -or -not $st.I.ContainsKey('kind') -or -not $st.I.ContainsKey('detail')) { return $false }
+    foreach ($r in $st.Rows) {
+        if ([PerfRpt]::G($st, $r, 'kind') -eq 'file' -and ([string][PerfRpt]::G($st, $r, 'detail')) -match '(?i)(?:^|\s)ok \(last chunk:') { return $true }
+    }
+    return $false
+}
 function Convert-Jfr([string]$dir, [string]$interval) {
     $jd = Join-Path $dir 'jfr'
     $src = Join-Path $jd 'PerfJfrCsv.java'
     if (-not (Test-Path -LiteralPath $src)) { Write-Warning "JFR の変換プログラムがありません: $src"; return $null }
-    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.3.5 が書いたものと同じか確かめる
+    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.3.6 が書いたものと同じか確かめる
     $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
     if ($JfrJavaSha256 -notcontains $hash) {
         Write-Warning ("$src が $JfrJavaFrom の PerfJfrCsv.java と一致しません (SHA-256 $hash)。安全のため変換しません。コンテナで perf-metrics.sh jfr-csv を実行してください")
@@ -4386,7 +4423,7 @@ function Convert-Jfr([string]$dir, [string]$interval) {
                 if ([PerfRpt]::G($st, $r, 'kind') -ne 'file') { continue }
                 $fileRows++
                 $det = [string][PerfRpt]::G($st, $r, 'detail')
-                if ($det -notmatch '(?i)(?:^|\s)ok\s*$') {
+                if (-not (Test-JfrFileStatusOk $det)) {
                     $fn = [IO.Path]::GetFileName(([string][PerfRpt]::G($st, $r, 'name')).Replace('\', '/'))
                     $badFiles.Add($fn + ' (' + $det.Trim() + ')')
                 }
@@ -4483,9 +4520,9 @@ function Select-JfrJvm([hashtable]$tables, [double]$toEpoch) {
         foreach ($r in $t.Rows) { $v = [PerfRpt]::V($r, $ci); if ($null -ne $v) { [void]$starts.Add([double]$v) } else { $hasBlank = $true } }
     }
     if ($starts.Count -eq 0 -or ($starts.Count + $(if ($hasBlank) { 1 } else { 0 })) -lt 2) { return $null }
-    $pick = $null
+    $pick = $null; $fallback = $false
     foreach ($s in $starts) { if ($s / 1000.0 -le $toEpoch) { $pick = $s } }
-    if ($null -eq $pick) { $pick = $starts.Min }
+    if ($null -eq $pick) { $pick = $starts.Min; $fallback = $true }
     foreach ($n in $JfrJvmTables) {
         $t = $tables[$n]
         if ($null -eq $t -or -not $t.I.ContainsKey('jvm_start_ms')) { continue }
@@ -4495,7 +4532,7 @@ function Select-JfrJvm([hashtable]$tables, [double]$toEpoch) {
         $t.Rows = $keep
         if ($keep.Count -eq 0) { [void]$tables.Remove($n) }
     }
-    return [pscustomobject]@{ Count = $starts.Count + $(if ($hasBlank) { 1 } else { 0 }); StartMs = [double]$pick }
+    return [pscustomobject]@{ Count = $starts.Count + $(if ($hasBlank) { 1 } else { 0 }); StartMs = [double]$pick; Fallback = $fallback; HasBlank = $hasBlank }
 }
 
 function Build-Report([string]$dir, [string]$outPath, $who) {
@@ -4608,7 +4645,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $jfrJvm = Select-JfrJvm $AT $script:ToEpoch
     $jfrJvmNote = ''
     if ($null -ne $jfrJvm) {
-        $jfrJvmNote = 'JFR の記録には JBoss の JVM が ' + $jfrJvm.Count + ' 個 (途中で再起動) 含まれています。上位 (CPU・ロック・I/O・VM の操作) と JVM の情報は、対象期間の終わりに動いていた JVM (起動 ' + (SerialText ($PerfRpt::XT($jfrJvm.StartMs / 1000.0))) + ') の集計です (ほかの JVM の集計は jfr_*.csv の jvm_start_ms 列で区別できます)。'
+        $jfrStartTx = SerialText ($PerfRpt::XT($jfrJvm.StartMs / 1000.0))
+        $jfrJvmNote = 'JFR の記録には JBoss の JVM が ' + $jfrJvm.Count + ' 個 (途中で再起動) 含まれています。上位 (CPU・ロック・I/O・VM の操作) と JVM の情報は、' +
+            $(if ($jfrJvm.Fallback) { '期間の終わり以前に起動した JVM が無いため、最も古い起動時刻の JVM (起動 ' + $jfrStartTx + ') の集計です' } else { '対象期間の終わりに動いていた JVM (起動 ' + $jfrStartTx + ') の集計です' }) +
+            ' (ほかの JVM の集計は jfr_*.csv の jvm_start_ms 列で区別できます)。' +
+            $(if ($jfrJvm.HasBlank) { '起動時刻 (jvm_start_ms) が空の行は、どの JVM か確定できないため載せていません。' } else { '' })
         Write-Info ('JFR の上位の集計: ' + $jfrJvmNote)
     }
     $logLines = @()
@@ -4654,12 +4695,24 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $durSec = $maxEpAll - $minEpAll
     }
 
-    # ---- ④ CPU 環境 (cpu_env.csv。JBoss が再起動していれば最後の JVM) ----
+    # ---- ④ CPU 環境 (cpu_env.csv。JBoss が再起動していれば、対象期間の終わりに動いていた JVM) ----
+    # cpu_env.csv は JVM の起動のたびに追記される (その JVM の起動直後に 1 回)。-To があれば、epoch がその時刻以前の
+    # 最後の行の PID を使う (期間の外の、後から起動した JVM の取り分・ヒープで評価しない)。その PID の行は
+    # 起動時に書いたものなので、-From より前の行も使う。-To 以前の行が無ければ最初の PID、epoch 列の無い旧版は最後の PID
     $CE = [ordered]@{}; $CEN = @{}
     $envTable = $AT['cpu_env']
     $envKeys = $null -ne $envTable -and $envTable.I.ContainsKey('category') -and $envTable.I.ContainsKey('key') -and $envTable.I.ContainsKey('value')
     if ($envKeys) {
         $t = $envTable; $lastPid = $PerfRpt::G($t, $t.Rows[$t.Rows.Count - 1], 'pid')
+        if ($t.I.ContainsKey('epoch') -and $script:ToEpoch -lt [double]::MaxValue) {
+            $envPick = $null
+            foreach ($r in $t.Rows) {
+                $ev = $PerfRpt::D($PerfRpt::G($t, $r, 'epoch'))
+                if ($null -ne $ev -and $ev -le $script:ToEpoch) { $envPick = $PerfRpt::G($t, $r, 'pid') }
+            }
+            if ($null -eq $envPick) { $envPick = $PerfRpt::G($t, $t.Rows[0], 'pid') }
+            $lastPid = $envPick
+        }
         foreach ($r in $t.Rows) {
             if ($PerfRpt::G($t, $r, 'pid') -ne $lastPid) { continue }
             $cat = $PerfRpt::G($t, $r, 'category'); $key = $PerfRpt::G($t, $r, 'key')
@@ -5542,12 +5595,14 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 AddF 2 'HTTP' ('リスナー「' + $nm + '」で HTTP 500 エラー (Undertow error-count) が ' + (N0 $er) + ' 件発生しました。' + $rateNote + '502/503/504 やロードバランサーが返したエラーは含みません。server.log と JMeter、ロードバランサーのログを照合してください。')
             }
             if ($rq -gt 0) {
-                $rqNote = '集計できたリクエストは ' + (N0 $rq) + ' 件。' + $(if ($null -ne $er) { 'HTTP 500 エラーは ' + (N0 $er) + ' 件です。' } else { 'HTTP 500 エラーは集計できません。' })
+                $rqNote = '集計できたリクエストは ' + (N0 $rq) + ' 件。' + $(if ($null -ne $er) { 'HTTP 500 エラーは ' + (N0 $er) + ' 件です。' } else { 'HTTP 500 エラーは集計できません。' }) +
+                    $(if ($null -ne $w.MeanRps) { '期間全体（増分合計 ÷ 観測秒）は ' + (N1 $w.MeanRps) + ' 件/秒。左の平均は区間ごとの毎秒の単純平均です。' } else { '' })
                 KRow 'HTTP' ($nm + ' リクエスト 毎秒') $w.Rps '件/秒' $rqNote 'dec1'
                 if ($null -ne $w.MeanMs) {
-                    $ptNote = 'リクエスト 1 件あたりの平均 ' + (N1 $w.MeanMs) + ' ms'
+                    $ptNote = '1 件あたり（処理時間合計 ÷ 件数）は ' + (N1 $w.MeanMs) + ' ms'
                     if ($null -ne $w.Max) { $ptNote += '・最大 ' + (N1 $w.Max) + ' ms (累計)' }
                     if ($w.TimedReq -lt $rq) { $ptNote += '・集計対象 ' + (N0 $w.TimedReq) + ' / ' + (N0 $rq) + ' 件' }
+                    $ptNote += '。左の平均は区間ごとの平均の単純平均です'
                     KRow 'HTTP' ($nm + ' 平均処理時間') $w.Avg 'ミリ秒' $ptNote 'dec2'
                 }
             }
@@ -5695,7 +5750,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($txTo -gt 0) { AddF 3 'トランザクション' ('トランザクションのタイムアウトが ' + (N0 $txTo) + ' 件ありました。長い処理・ロック待ちを確認してください。') }
         if ($hs -gt 0) { AddF 3 'トランザクション' ('ヒューリスティックな結果 (コミットとロールバックが混在した可能性) が ' + (N0 $hs) + ' 件ありました。XA リソースの状態を確認してください。') }
         if ($ab -gt 0) { AddF 2 'トランザクション' ('中断 (ロールバック) が ' + (N0 $ab) + ' 件ありました (アプリ ' + (N0 (ColSum $sh 'ar')) + '・リソース ' + (N0 (ColSum $sh 'rr')) + '・システム ' + (N0 (ColSum $sh 'sr')) + ')。') }
-        KRow 'トランザクション' 'コミット 毎秒' (ColStat $sh 'tps') '件/秒' ('表示区間のコミット ' + (N0 $cm) + ' 件・中断 ' + (N0 $ab) + ' 件・タイムアウト ' + (N0 $txTo) + ' 件' + $(if ($null -ne $txAvgTps) { '。観測期間全体では平均 ' + (N1 $txAvgTps) + ' 件/秒' })) 'dec1'
+        KRow 'トランザクション' 'コミット 毎秒' (ColStat $sh 'tps') '件/秒' ('表示区間のコミット ' + (N0 $cm) + ' 件・中断 ' + (N0 $ab) + ' 件・タイムアウト ' + (N0 $txTo) + ' 件' + $(if ($null -ne $txAvgTps) { '。期間全体（増分合計 ÷ 観測秒）は ' + (N1 $txAvgTps) + ' 件/秒。左の平均は区間ごとの毎秒の単純平均です' })) 'dec1'
         KRow 'トランザクション' '実行中のトランザクション' (ColStat $sh 'inf') '件' '' 'int'
     }
     $sh = $SM['jvm']
@@ -5841,7 +5896,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $tg) {
             $fc = ColMax $sh 'fc' $tg; $ur = ColMax $sh 'ur' $tg
             if ($null -ne $fc -and $fc -gt 0) { AddF 3 'コードキャッシュ' ('コードキャッシュが満杯になりました (' + (N0 $fc) + ' 回)。JIT コンパイルが止まり、処理が遅くなります。-XX:ReservedCodeCacheSize を増やしてください。') }
-            elseif ($null -ne $ur -and $ur -ge 0.9) { AddF 2 'コードキャッシュ' ('コードキャッシュの使用率が最大 ' + (P0 $ur) + ' です。') }
+            elseif ($null -ne $ur -and $ur -ge 0.9) { AddF 2 'コードキャッシュ' ('コードキャッシュの使用率が最大 ' + (P0 $ur) + ' です（90% 以上で ▲ 注意。満杯が 1 回以上なら ■ 要対応で、JIT が止まります）。') }
             KRow 'コードキャッシュ' '使用量（合計）' (ColStat $sh 'us' $tg) 'MB' ('サイズ ' + (N0 (ColLast $sh 'sz' $tg)) + ' MB・使用率 最大 ' + (P0 $ur)) 'dec1'
         }
     }
@@ -5992,6 +6047,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         AddF 2 'JBoss' ('期間中に JBoss の JVM が再起動した可能性があります (' + $(if ($pidSet.Count -ge 2) { 'PID が ' + ($pidSet.ToArray() -join ' → ') + ' と変わりました' } else { 'JVM の起動時刻の推定値または稼働時間が ' + (EpFmt $upDropAt) + ' ごろに変化しました' }) + ')。再起動の前後で累計・ヒープ・スレッドなどの値が途切れるため、-From / -To で再起動の後だけに絞って評価してください。原因 (OOM による強制終了・ヘルスチェックの失敗・手動の再起動など) は server.log と ECS のタスクの停止理由で確認してください。')
     }
     if ($jfrJvmNote -ne '') { AddF 1 'JFR' $jfrJvmNote }
+    if (Test-JfrPartialChunk $AT['jfr_summary']) { AddF 1 'JFR' 'JFR の最新チャンクは書き込み中か途中で切れていたため、読めたイベントまでを集計しました。件数は実際より少なくなり得ます。' }
     if (-not $AT.ContainsKey('jfr_summary') -and $hasJfrFiles) { AddF 1 'JFR' 'JFR の記録 (perf/jfr/*.jfr) はありますが、CSV に変換されていません。コンテナで perf-metrics.sh jfr-csv (または pack) を実行するか、このスクリプトに -ConvertJfr を付けて PC の JDK 17 以降で変換してください。' }
     if ($filtered -and ($AT.ContainsKey('jfr_hot_methods') -or $AT.ContainsKey('jfr_contention') -or $AT.ContainsKey('jfr_io') -or $AT.ContainsKey('jfr_vm_operations'))) { AddF 0 'JFR' '「②JFR上位」のランキング (CPU メソッド・ロック・I/O・VM 操作) はイベント時刻を持たない JFR 記録全体の集計です (-From / -To の期間指定は反映されません)。' }
 
@@ -6636,9 +6692,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             ARow $AnaHeap 'ライブデータ量' $c3 $t7
         }
         if ($null -ne $aFoot) {
-            $c4 = $(if ($null -ne $aFootR) { '約 ' + (N0 $aFoot) + ' / ' + (N0 $aMemLim) + ' MiB (' + (P0 $aFootR) + ')' } else { '約 ' + (N0 $aFoot) + ' MB (上限は不明)' })
-            $t8 = $aFootHow + '。'
-            if ($null -ne $aFootR) { $t8 += 'コンテナのメモリ上限 ' + (N0 $aMemLim) + ' MiB に対して ' + (P0 $aFootR) + ' (' + $aMemV + ')。上限を超えるとコンテナは OOM で強制終了されます (終了コード 137)。目安は上限の 90% 以内です。' + $(if ($null -ne $aHeapAllowed -and $aHeapAllowed -gt 0) { 'このコンテナのメモリで設定できる最大ヒープの目安は約 ' + (N0 $aHeapAllowed) + ' MB です。' } else { '' }) }
+            $c4 = $(if ($null -ne $aFootR) { '約 ' + (N0 $aFoot) + ' / ' + (N0 $aMemLim) + ' MiB (' + (P0 $aFootR) + ')' } else { '約 ' + (N0 $aFoot) + ' MiB (上限は不明)' })
+            $t8 = $aFootHow + '。単位の MiB は 1024×1024 バイトで、このレポートのヒープの MB と同じ単位です。'
+            if ($null -ne $aFootR) { $t8 += 'コンテナのメモリ上限 ' + (N0 $aMemLim) + ' MiB に対して ' + (P0 $aFootR) + ' (' + $aMemV + ')。上限を超えるとコンテナは OOM で強制終了されます (終了コード 137)。目安は上限の 90% 以内です。' + $(if ($null -ne $aHeapAllowed -and $aHeapAllowed -gt 0) { 'このコンテナのメモリで設定できる最大ヒープの目安は約 ' + (N0 $aHeapAllowed) + ' MiB です。' } else { '' }) }
             ARow $AnaHeap 'メモリ全体' $c4 $t8
         }
         ARow $AnaHeap '評価' @{ V = $vt; F = (SevF $lvH) } ($(if ($hvWhy.Count -gt 0) { ($hvWhy.ToArray() -join '・') + '。' } else { '' }) + '目安: ライブデータ量が最大ヒープの 25〜33% 以下・GC 時間率 2% 未満・Full GC 0 回・JVM 全体のメモリがコンテナの上限の 90% 以内。')
@@ -7474,7 +7530,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $t3 = SD '1 区間の GC 時間' $sh 'gt' $null ' ms'
         if ($t3 -ne '') {
             $t3 += ' でした。'
-            if ($null -ne $gRate) { $t3 += '期間全体の GC 時間率 (アプリが GC で止まっていた割合の目安) は ' + (P1 $gRate) + $(if ($gRate -ge 0.05) { ' で、目安の 5% を超えています (ヒープ不足・オブジェクトの作りすぎ)。' } elseif ($gRate -ge 0.02) { ' で、やや高めです (目安 2% 未満)。' } else { ' で、GC の負担は小さい状態です。' }) }
+            if ($null -ne $gRate) { $t3 += '期間全体の GC 時間率 (アプリが GC で止まっていた割合の目安) は ' + (P1 $gRate) + $(if ($gRate -ge 0.05) { ' で、目安の 5% を超えています (ヒープ不足・オブジェクトの作りすぎ)。' } elseif ($gRate -ge 0.02) { ' で、やや高めです (目安 2% 未満)。' } else { ' で、GC の負担は小さい状態です。' }) + '分子は jstat の GCT です。G1 ではアプリが止まっていた時間だけで、並行マーキングが進んでいた時間は含みません。分母は稼働秒の合計です。5% 以上は ▲ 注意です。' }
             # (平均停止は期間の Young GC の時間の合計 ÷ 回数。サマリーの主要指標・詳細分析と同じ値)
             $yaS = ColStat $sh 'ya'; if ($null -ne $yaAll) { $t3 += 'Young GC 1 回の平均停止は ' + (N1 $yaAll) + ' ms' + $(if ($null -ne $yaS) { ' (区間ごとの平均の最大 ' + (N1 $yaS.Max) + ' ms)' } else { '' }) + ' です。' }
         }
@@ -7750,8 +7806,13 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $t1r = (SD '対取り分 CPU 使用率' $sh 'jcr' $null '%') + '・95% 値 ' + (N1 $jcrS.P95) + '% です (取り分 ' + (N2 $shv) + ' vCPU = 100%、推奨コア数の目安 = 70%)。'
                 $overN = ColCountCmp $sh 'jcr' 1 100.0
                 if ($overN -gt 0) { $t1r += '取り分 (100%) を超えた取得が ' + (N0 $overN) + ' 回ありました (同じタスクの他コンテナが空いている時間のみ超過可能)。' }
-                elseif ($jcrS.P95 -ge 70.0) { $t1r += '95% 値が 70% 以上で、余裕が少なくなっています。' }
-                else { $t1r += '取り分 (100%) 以内に収まっています。' }
+                # グラフの 95% 値はアイドルを含む全取得。推奨コア数 (詳細分析) は負荷中の取得だけの 95% 値を使うため、両方を書き分ける
+                $t1r += 'グラフの 95% 値は、アイドルを含む全取得の ' + (N1 $jcrS.P95) + '% です。'
+                if ($null -ne $aDem -and $null -ne $aRatio) {
+                    $t1r += '推奨コア数に使うのは、負荷中（最大の 25% 以上かつ 0.05 コア以上）の 95% 値 ' + (N2 $aDem) + ' コア（取り分比 ' + (P0 $aRatio) + '）で、詳細分析の評価は「' + $aCpuV + '」です。'
+                } elseif ($overN -eq 0) {
+                    $t1r += '全取得は取り分 (100%) 以内です (負荷中の取得が無いか取り分が不明のため、推奨コア数の判断とは別の値です)。'
+                }
             }
             Add-Chart 'JBoss の CPU 使用率（%、対取り分）' '%' '#,##0.0' @((Sr '使用率（対取り分）' $sh 'jcr')) -desc $t1r
         }
@@ -8391,9 +8452,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $act = @($webSum | Where-Object { $_.Req -gt 0 })
     if ($act.Count -gt 0) {
         $hasPartialRec = (@($act | Where-Object { $_.RecState -eq 'partial' }).Count -gt 0)
-        $httpSecNote = '「毎秒 平均」は、増分を計算できた区間のリクエスト合計を、その区間の合計秒数で割った値です。エラーは Undertow が返した HTTP 500 応答です。'
+        $httpSecNote = '「毎秒（合計÷秒）」は、増分を計算できた区間のリクエスト合計を、その区間の合計秒数で割った値です (主要指標の平均列は区間ごとの毎秒の単純平均で、この値とは違います)。エラーは Undertow が返した HTTP 500 応答です。'
         if ($hasPartialRec) { $httpSecNote += '平均処理時間は、処理時間とリクエスト数をともに計測できた区間だけを対象に、件数で重み付けしています。' }
-        $sec = New-Sec 'HTTP（リスナー別）' $httpSecNote @('リスナー', 'リクエスト（件）', '毎秒 最大', '毎秒 平均', 'エラー（件）', 'エラー率', '平均処理時間（ms）') @('key+1', 'int', 'dec1', 'dec1', 'int', 'pct', 'dec2')
+        $sec = New-Sec 'HTTP（リスナー別）' $httpSecNote @('リスナー', 'リクエスト（件）', '毎秒 最大', '毎秒（合計÷秒）', 'エラー（件）', 'エラー率', '平均処理時間（ms）') @('key+1', 'int', 'dec1', 'dec1', 'int', 'pct', 'dec2')
         foreach ($w in $act) {
             $ptCell = $(if ($null -ne $w.MeanMs) { [Math]::Round($w.MeanMs, 2) } elseif ($w.RecState -eq 'unknown') { '記録状態不明' } else { '記録なし' })
             Sec-Add $sec @($w.Name, $w.Req, $(if ($null -ne $w.Rps) { [Math]::Round($w.Rps.Max, 2) } else { $null }), $($PerfRpt::Rnd($w.MeanRps, 2)), (V2 $w.Err $(if ($w.Err -gt 0) { 'intb' } else { 'int' })), $($PerfRpt::Rnd($w.ErrRate, 4)), $ptCell)
@@ -8666,7 +8727,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             elseif ($httpReset) { $ovLines.Add('HTTP の累計値がリセットされました。件数は前後の有効な区間の合計です。全体の平均スループットと 1 件あたりの CPU 時間は算出していません。') }
             elseif (-not $sameHttpWindow) { $ovLines.Add('リスナーごとに観測期間が異なるか、観測点が不足しています。件数は増分を計算できた分の合計です。全体の平均スループットと 1 件あたりの CPU 時間は算出していません。') }
             $ovLines.Add('HTTP のリクエストは ' + (N0 $reqAll) + ' 件でした。')
-            if ($null -ne $httpAvgRps) { $ovLines.Add('全リスナーの平均は ' + (N1 $httpAvgRps) + ' 件/秒です。') }
+            if ($null -ne $httpAvgRps) { $ovLines.Add('全リスナーのスループット（リクエスト合計 ÷ 観測秒）は ' + (N1 $httpAvgRps) + ' 件/秒です。主要指標の平均は、区間ごとの毎秒の単純平均で、この値とは違います。') }
             if ($null -ne $httpPeakRps) { $ovLines.Add('全リスナーで計測区間がそろったときのピークは ' + (N1 $httpPeakRps) + ' 件/秒です。') }
         } elseif ($null -ne $SM['web']) { $ovLines.Add('HTTP のリクエスト数は、カウンターの増分が得られず集計できません。') }
         if ($null -ne $errAll) { $ovLines.Add('計測できた区間の HTTP 500 エラー (Undertow error-count) は ' + (N0 $errAll) + ' 件でした。') }
@@ -9107,7 +9168,7 @@ B|
 H|所見の判定
 TH|重要度|内容|判定基準
 T|■ 要対応|接続の取得失敗・Full GC・GC の 1 回の停止 1 秒以上・コードキャッシュの満杯・トランザクションのタイムアウト・ヒューリスティック・セッション / タスクの拒否・ファイル記述子 80% 以上・ActiveProcessorCount「要」|期間中に 1 回以上
-T|▲ 注意|接続待ち・プールの上限到達・DB 接続待ちのスレッド・Old 領域が最大ヒープの 85% 以上 (G1 以外で最大ヒープが分からないときは OU÷OC)・GC 直後のヒープが最大ヒープの 85% 以上 (95% 値)・GC 時間率 5% 以上・セーフポイントの停止率 5% 以上・GC の停止 200 ms 以上・System.gc()・スレッドプール / IO ワーカーの上限到達・キュー・ハング・500 エラー・トランザクションの中断・CLOSE_WAIT・jboss-cli の応答なし・サーバーの状態が running 以外 (正規状態: starting / reload-required / restart-required / stopping)・CPU の steal 10% 以上 / 実行待ち・PSI 20% 以上・スロットリング・GC が CPU の 20% 以上・ActiveProcessorCount「要検討」・JBoss の JVM の再起動 (PID の変化・稼働時間の戻り)|期間中に 1 回以上 (steal・実行待ち・PSI は 95% 値)
+T|▲ 注意|接続待ち・プールの上限到達・DB 接続待ちのスレッド・Old 領域が最大ヒープの 85% 以上 (G1 以外で最大ヒープが分からないときは OU÷OC)・GC 直後のヒープが最大ヒープの 85% 以上 (95% 値)・GC 時間率 5% 以上・セーフポイントの停止率 5% 以上・GC の停止 200 ms 以上・System.gc()・スレッドプール / IO ワーカーの上限到達・キュー・ハング・500 エラー・トランザクションの中断・CLOSE_WAIT・jboss-cli の応答なし・サーバーの状態が running 以外 (正規状態: starting / reload-required / restart-required / stopping)・CPU の steal 10% 以上 / 実行待ち・PSI 20% 以上・スロットリング・GC が CPU の 20% 以上・ActiveProcessorCount「要検討」・JBoss の JVM の再起動 (PID の変化・稼働時間の戻り)・コードキャッシュの使用率 90% 以上|期間中に 1 回以上 (steal・実行待ち・PSI は 95% 値)
 T|● 参考|接続プール使用率 80% 以上 (待ちなし)・統計が無効・XA のロールバック・Undertow の処理時間を記録していない・Humongous / メタスペースによる GC・ロック競合・例外が毎秒 100 件以上・新しいセッションの作りすぎ・TIME_WAIT 1000 以上・ディスク I/O 待ち・ネイティブメモリの増加・取り分を超える CPU 使用・収集の負荷・収集ログの WARN・取得の抜け (収集の間隔の 2.5 倍以上)・server_state 列の正規状態以外の値・JFR の記録が CSV に未変換・ActiveProcessorCount「要確認」「判定不可」|－
 T|詳細分析|CPU・ヒープ・DB 接続プールの評価を重要度で示します (不足 = ▲ 注意、余裕が少ない・上限に到達・減らせる・取り分が不明・判断できない = ● 参考、適正 = ○ 良好。JVM 全体のメモリがコンテナの上限以上 = ■ 要対応、90% 以上 = ▲ 注意)|下の「詳細分析の考え方」
 B|
@@ -9233,7 +9294,7 @@ function Write-LegendSheet([int]$sheetIdx, $book, [string]$usedNote) {
 #------------------------------------------------------------------------------
 $LeakPerfMetricsVersion = '3.3.1'
 # 方法 1 の断片を追加できる perf-metrics.sh の版の上限 (場所の目印 (1)〜(9) がこの版にもあり、追加した後も sh -n と test/unit の単体試験が通ることを確かめた版)
-$LeakPerfMetricsApplies = '3.3.5'
+$LeakPerfMetricsApplies = '3.3.6'
 $LeakSampleMethod1 = @'
 # ===== (1) 設定の説明: 先頭の【設定】の一覧の PERF_NMT の行の後に追加 =====
 #   PERF_LEAK_INTERVAL       600              leak (メモリリーク調査) の GC.class_histogram の間隔 (秒)
@@ -13071,10 +13132,11 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     $secs = New-Object System.Collections.Generic.List[object]
 
     # Section 1: 総合判定・分析サマリー
+    $s1When = $(if ($hasClassPair -or $hasHprofPair) { 'テスト前後の ' } else { 'この時点のスナップショット (前後の増減は計算していません) の ' })
     $s1Note = if ($hasHprofAny) {
-        'テスト前後の ' + $sourceFilesText + ' を分析した結果の要約です。アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ClassLoader 重複からリーク疑いのあるプログラム・クラスファイルを特定します。'
+        $s1When + $sourceFilesText + ' を分析した結果の要約です。アプリ固有クラス・Static フィールド保持元・肥大化コレクション・ClassLoader 重複からリーク疑いのあるプログラム・クラスファイルを特定します。'
     } else {
-        'テスト前後の ' + $sourceFilesText + ' を分析した結果の要約です。アプリ固有クラス・パッケージ別の増加や ClassLoader 重複からリーク疑いのあるプログラム・クラスファイルを特定します（保持サイズ・GC ルート参照経路の解析には GC.heap_dump (.hprof) が必要です）。'
+        $s1When + $sourceFilesText + ' を分析した結果の要約です。アプリ固有クラス・パッケージ別の増加や ClassLoader 重複からリーク疑いのあるプログラム・クラスファイルを特定します（保持サイズ・GC ルート参照経路の解析には GC.heap_dump (.hprof) が必要です）。'
     }
     $s1 = New-Sec '総合判定・分析サマリー' $s1Note @('観点', '結果', '詳細・所見') @('key+2', 'bold+1', 'wrap+')
     $topNames = @($suspects | Select-Object -First 3 | ForEach-Object { $_.Name })
@@ -13134,7 +13196,7 @@ function Invoke-LeakAnalysis([string]$dir, $who) {
     $secs.Add($s1)
 
     # Section 2: 検出・分析対象ファイル一覧
-    $s2 = New-Sec '検出・分析対象ファイル一覧' 'perf フォルダから検出したヒストグラム (.txt) とヒープダンプ (.hprof / .hprof.gz) の一覧です。ファイル名の before / after の位置が異なっていても自動認識し、表記がない場合は日時順で前後を判定します。' @('種別', '役割', 'ファイル名', '取得日時', 'サイズ', '合計オブジェクト / ヒープ', '判定方法・備考') @('key+1', 'textc', 'wrap', 'textc+1', 'textc', 'wrap+2', 'wrap+')
+    $s2 = New-Sec '検出・分析対象ファイル一覧' 'perf/ と perf/leak/ から検出したヒストグラム (.txt) とヒープダンプ (.hprof / .hprof.gz) の一覧です。before / after がファイル名に無くても、取得元メタデータ（.meta.tsv）が同じ JVM・同じ試験・同じ採取条件だと分かり、時刻が信頼できるときだけ、古い方をテスト前、新しい方をテスト後にします。メタデータが無いファイルは既定では比べません。同じ条件を手で確認済みのときだけ、-TrustLeakSnapshots で比較できます。' @('種別', '役割', 'ファイル名', '取得日時', 'サイズ', '合計オブジェクト / ヒープ', '判定方法・備考') @('key+1', 'textc', 'wrap', 'textc+1', 'textc', 'wrap+2', 'wrap+')
     $allLeakFiles = New-Object System.Collections.Generic.List[object]
     foreach ($it in $found.Histos) { $allLeakFiles.Add($it) }
     foreach ($it in $found.Hprofs) { $allLeakFiles.Add($it) }
@@ -13428,13 +13490,13 @@ function CmpDef([string]$id, [string]$cat, [string]$label, [string]$unit, [strin
 }
 $CmpDefs = @(
     (CmpDef 'req' '処理量' 'HTTP リクエスト数（期間の合計）' '件' 'int' 0 0 100 '①HTTP の区間のリクエスト数を、全リスナーで合計したもの。期間の長さが違うタスクは「毎秒」で比べます。'),
-    (CmpDef 'rps' '処理量' 'HTTP リクエスト 毎秒（平均）' '件/秒' 'dec2' 0 2 1 'リクエスト数の合計 ÷ 観測秒数。全リスナーで request-count の観測開始・終了が一致する場合に算出します。'),
+    (CmpDef 'rps' '処理量' 'HTTP リクエスト 毎秒（平均）' '件/秒' 'dec2' 0 2 1 'リクエスト数の合計 ÷ 観測秒数。全リスナーで request-count の観測開始・終了が一致する場合に算出します。増分合計 ÷ 観測秒で、主要指標の平均列 (区間の単純平均) とは違います。'),
     (CmpDef 'err' '処理量' 'HTTP エラー（500 / error-count）' '件' 'int' 1 0 1 '①HTTP の区間のエラー (Undertow error-count の増分。リスナーが返した HTTP 500 応答のみで、502/503/504 や LB 応答は含まない) の全リスナー合計。'),
     (CmpDef 'errp' '処理量' 'HTTP エラー率' '' 'pct' 1 0 0.001 '両方の累計値が取れた区間の HTTP エラー数の合計 ÷ 同じ区間の HTTP リクエスト数の合計。'),
     (CmpDef 'ptime' '処理量' 'HTTP 平均処理時間（Undertow）' 'ミリ秒' 'dec2' 1 1 1 '処理時間を記録した区間について、各区間の平均処理時間をリクエスト件数で重み付けした全リスナーの平均。'),
     (CmpDef 'rtest' '処理量' 'HTTP 平均応答時間（推定、リトルの法則）' 'ミリ秒' 'dec1' 1 1 1 '全リスナーで区間が一致し、毎秒のリクエスト数がピークの 10% 以上のときに、区間末の処理中リクエスト数（取得できない場合は IO ワーカーの使用中スレッド数）× 区間秒数を合計し、同じ区間の総リクエスト数で割ってミリ秒に換算します。サーバーの中での平均応答時間の目安です (JMeter の応答時間にはネットワークの時間が加わります)。'),
     (CmpDef 'areq' '処理量' '処理中のリクエスト（最大）' '件' 'int' 1 0 2 '①JVM（CLI）の処理中のリクエスト (request-controller の active-requests) の最大。'),
-    (CmpDef 'tps' '処理量' 'トランザクションのコミット 毎秒（平均）' '件/秒' 'dec2' 0 0 1 '①トランザクションのコミット数の増分合計 ÷ 観測秒数。経過時間が正の区間だけを対象にします。'),
+    (CmpDef 'tps' '処理量' 'トランザクションのコミット 毎秒（平均）' '件/秒' 'dec2' 0 0 1 '①トランザクションのコミット数の増分合計 ÷ 観測秒数。経過時間が正の区間だけを対象にします。主要指標の平均列 (区間の単純平均) とは違います。'),
     (CmpDef 'cpu' 'CPU' 'JBoss の CPU 使用量（平均）' 'コア' 'dec2' 1 2 0.05 '③CPUスケジューリングの JBoss の CPU 使用量 (cpu_sched.csv が無いときは ③top概要の JBoss の %CPU ÷ 100) の平均。1.00 = CPU 1 個を使い切った量。'),
     (CmpDef 'cpu95' 'CPU' 'JBoss の CPU 使用量（95% 値）' 'コア' 'dec2' 1 2 0.05 '同じ値の 95% 値。'),
     (CmpDef 'cpumax' 'CPU' 'JBoss の CPU 使用量（最大）' 'コア' 'dec2' 1 2 0.05 '同じ値の最大。'),
@@ -13442,7 +13504,7 @@ $CmpDefs = @(
     (CmpDef 'cpushr' 'CPU' 'CPU 使用率（負荷中の 95% 値 ÷ 取り分）' '' 'pct' 1 2 0.05 '詳細分析: CPU の評価に使う値。負荷中は JBoss の CPU 使用量が最大値の 25% 以上かつ 0.05 コア以上の時点です。70〜80% が目安です。'),
     (CmpDef 'gccpu' 'CPU' 'うち GC の CPU（平均）' 'コア' 'dec2' 1 2 0.02 '③CPUスケジューリングの GC のスレッドの CPU 使用量の平均。'),
     (CmpDef 'msreq' 'CPU' '1 リクエストあたりの CPU' 'ミリ秒' 'dec2' 1 2 0.5 'HTTP の観測期間に重なる JBoss の CPU 時間 ÷ HTTP リクエスト数 (100 件以上で、CPU が全期間をカバーするとき。両端は秒数で按分)。処理の重さの目安です。'),
-    (CmpDef 'psi' 'CPU' 'CPU の待ち（PSI some avg10、95% 値）' '%' 'dec1' 1 2 1 '③CPUスケジューリングの PSI (CPU を待った時間の割合) の 95% 値。10% 以上は CPU の待ちがあります。'),
+    (CmpDef 'psi' 'CPU' 'CPU の待ち（PSI some avg10、95% 値）' '%' 'dec1' 1 2 1 '③CPUスケジューリングの PSI (CPU を待った時間の割合) の 95% 値です。20% 以上で ▲ 注意です。10% 以上 20% 未満は所見にはせず、推奨コア数だけ 1.2 倍します。steal は ▲ 注意が 10% 以上、推奨コア数への上乗せは 5% 以上です。'),
     (CmpDef 'steal' 'CPU' 'CPU の steal（95% 値）' '%' 'dec1' 1 2 1 '③CPUスケジューリングの steal (ほかの VM に CPU を取られた時間) の 95% 値。'),
     (CmpDef 'reccpu' 'CPU' '推奨コア数' 'vCPU' 'dec2' 0 2 0.25 'サマリーの詳細分析: CPU の推奨コア数。'),
     (CmpDef 'xmx' 'ヒープ・GC' '最大ヒープ' 'MB' 'int' 0 0 1 'JVM の最大ヒープ (cpu_env.csv の MaxHeapSize、無ければ jboss-cli のヒープの上限・JFR・jvm_info.txt。メトリクスに無いときは構成の前提の -Xmx)。'),
@@ -13450,7 +13512,7 @@ $CmpDefs = @(
     (CmpDef 'heapmax' 'ヒープ・GC' 'ヒープ使用量（最大）' 'MB' 'dec1' 1 0 16 '同じ値の最大。'),
     (CmpDef 'oldp' 'ヒープ・GC' 'Old 使用量 ÷ 最大ヒープ（最大）' '' 'pct' 1 1 0.05 '②ヒープ・GC（jstat）の Old ÷ 最大ヒープの最大。85% 以上は注意です。'),
     (CmpDef 'live' 'ヒープ・GC' 'ライブデータ量' 'MB' 'dec1' 1 1 16 'サマリーの詳細分析: ヒープのライブデータ量 (期間の後半の、GC 直後のヒープ・Old 使用量の最小値)。'),
-    (CmpDef 'gcr' 'ヒープ・GC' 'GC 時間率' '' 'pct' 1 2 0.005 '期間の GC の時間の合計 ÷ 経過時間 (jstat)。5% 以上は注意です。'),
+    (CmpDef 'gcr' 'ヒープ・GC' 'GC 時間率' '' 'pct' 1 2 0.005 '期間の GC の時間の合計 ÷ 経過時間 (jstat)。分子は jstat の GCT です。G1 ではアプリが止まっていた時間だけで、並行マーキングが進んでいた時間は含みません。分母は稼働秒の合計です。5% 以上は ▲ 注意です。'),
     (CmpDef 'ygcm' 'ヒープ・GC' 'Young GC の回数（毎分）' '回/分' 'dec1' 1 0 1 '期間の Young GC の回数 ÷ 経過時間 (分)。'),
     (CmpDef 'ygca' 'ヒープ・GC' 'Young GC の平均停止' 'ミリ秒' 'dec1' 1 1 1 '期間の Young GC の時間の合計 ÷ 回数。'),
     (CmpDef 'alloc' 'ヒープ・GC' 'オブジェクトの割り当て速度' 'MB/秒' 'dec1' 1 1 1 'JFR の GC ごとのヒープの「GC 前 − 直前の GC 後」の合計 ÷ 時間 (jfr_gc.csv があるとき。アプリと並行して動いている間に次の GC が始まった GC (G1 の並行マーキングなど) は除く)。多いほど Young GC と GC の CPU が増えます。'),
@@ -14959,7 +15021,7 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
             $pkSum = 0.0; foreach ($v in $peakByDs.Values) { $pkSum += [double]$v }
             $res.Add('【今回の対象 ' + $nDbT + ' タスク (全サービス・フロント / バック)】プールの上限の合計 ' + (N0 $capSum) + ' 本 (' + (@(@($capByDs.Keys) | ForEach-Object { $_ + ' ' + (N0 $capByDs[$_]) }) -join '・') + ')' + $(if ([Math]::Abs($recSum - $capSum) -ge 0.5) { '、推奨値にした場合 ' + (N0 $recSum) + ' 本' } else { '' }) + '、同時使用の最大の合計 ' + (N0 $pkSum) + ' 本 (タスクごとの最大の合計で、同じ時刻とは限りません)')
             $res.Add('【サービス別のプールの上限の合計】' + (@(@($bySvc.Keys) | ForEach-Object { $_ + ' ' + (N0 $bySvc[$_]) + ' 本' }) -join '・') + ' (期間中に使われたデータソース)')
-            if ($shared) { $probs.Add('アプリ DB・インフラ DB とも同じ RDS Proxy のエンドポイントに集まるため、Proxy へのクライアント接続は全サービス・全タスクのプールの合計 (本番では最大タスク数の分) になります') }
+            if ($shared) { $probs.Add('前提では、アプリ DB とインフラ DB は同じ RDS Proxy です。その前提なら、クライアント接続の上限は対象タスクのプール上限の合計です (本番では最大タスク数の分)。接続先が違うときはこの合計を使わないでください') }
             if ($dbFailT.Count -gt 0 -or $dbWaitT.Count -gt 0) {
                 $lv = [Math]::Max($lv, 2); Cmp-AddTag $tags 2 '接続の待ちあり'
                 $probs.Add('DB 接続の' + $(if ($dbFailT.Count -gt 0) { '取得失敗' } else { '待ち' }) + 'があるタスク: ' + (Cmp-TaskJoin ([string[]]@($dbFailT + $dbWaitT | Select-Object -Unique)) 4) + '。JBoss のプールの待ちに加えて、Proxy での DB 接続の貸し出し待ちが接続の保持時間を延ばしていないか確認が必要です')
@@ -14983,7 +15045,7 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
     $res.Add('前提: ' + $(if ($dbTx -ne '') { $dbTx } else { 'DB の構成の前提なし' }) + '。')
     if ($dbWaitT.Count -gt 0 -or $dbFailT.Count -gt 0) {
         $lv = 2; Cmp-AddTag $tags 2 'DB 側の確認'
-        $probs.Add('DB 接続の待ちがあるタスクがあるため、DB 側 (ライター' + $(if ($writer -ne '') { ' ' + $writer } else { '' }) + ') の負荷も確認が必要です。Aurora Serverless v2 は負荷に応じて ACU が増えますが、最大 ACU に達すると処理が遅くなります')
+        $probs.Add('DB 接続の待ちがあるタスクがあるため、DB 側 (' + $(if ($writer -ne '') { '前提のライター (' + $writer + ')。実測の接続先ではありません' } else { 'ライター' }) + ') の負荷も確認が必要です。Aurora Serverless v2 は負荷に応じて ACU が増えますが、最大 ACU に達すると処理が遅くなります')
         if ($readers -ne '') { $imps.Add('読み取りの多い処理は、RDS Proxy の読み取り専用エンドポイントでリーダー (' + $readers + ') に分けることを検討 (Proxy の既定のエンドポイントは読み書き用でライターに接続します)') }
     } else { Cmp-AddTag $tags 1 'DB は未計測'; $probs.Add('DB 側のメトリクスはこのレポートにありません (perf-metrics.sh では取得しません)') }
     $imps.Insert(0, 'ライター' + $(if ($writer -ne '') { ' (' + $writer + ') ' } else { '' }) + 'の ACUUtilization・ServerlessDatabaseCapacity (最大 ACU に張り付いていないか)・CPUUtilization・DatabaseConnections と Performance Insights の待機イベントを、試験の時間帯で確認 (max_connections は最大 ACU で決まり、変更は再起動で反映)')
@@ -15372,7 +15434,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     $leakTasksAll = @($allT | Where-Object { $null -ne $_.D -and $_.D.PSObject.Properties['LeakAna'] -and $null -ne $_.D.LeakAna })
     $leakCmpAlerts = New-Object System.Collections.Generic.List[string]
     if ($leakTasksAll.Count -gt 0) {
-        $sec = New-Sec 'メモリリーク分析結果（対象コンテナ一覧）' 'perf フォルダに GC.class_histogram (.txt) または GC.heap_dump (.hprof / .hprof.gz) が含まれていたコンテナの分析結果です。各コンテナのクラス別前後比較・保持サイズ・GC ルート参照経路の詳細は、それぞれの個別ブックの「メモリリーク分析」シートを参照してください。' @('コンテナ', 'サービス', 'タスク', '判定', 'ヒープ増減', '最有力プログラム / クラス候補', '補足') @('key', 'bold', 'text', 'sevl', 'wrap+1', 'wrap', 'wrap+')
+        $sec = New-Sec 'メモリリーク分析結果（対象コンテナ一覧）' 'perf/ と perf/leak/ に GC.class_histogram (.txt) または GC.heap_dump (.hprof / .hprof.gz) が含まれていたコンテナの分析結果です。各コンテナのクラス別前後比較・保持サイズ・GC ルート参照経路の詳細は、それぞれの個別ブックの「メモリリーク分析」シートを参照してください。' @('コンテナ', 'サービス', 'タスク', '判定', 'ヒープ増減', '最有力プログラム / クラス候補', '補足') @('key', 'bold', 'text', 'sevl', 'wrap+1', 'wrap', 'wrap+')
         foreach ($lt in $leakTasksAll) {
             $la = $lt.D.LeakAna
             $lvL = [int]$la.Level
@@ -15804,7 +15866,7 @@ GC|Young / Full GC の回数・GC 時間率・最長停止。
 リスナー|Undertow のサーバー / リスナーの種類 / リスナー名。
 リクエスト（件）|期間のリクエスト数。
 毎秒 最大|1 秒あたりのリクエスト数の最大。
-毎秒 平均|増分を計算できた区間のリクエスト合計 ÷ その区間の合計秒数。収集間隔が不均一な場合、主要指標の単純平均とは異なります。
+毎秒（合計÷秒）|増分を計算できた区間のリクエスト合計 ÷ その区間の合計秒数。収集間隔が不均一な場合、主要指標の平均列 (区間ごとの毎秒の単純平均) とは異なります。
 エラー（件）|期間の HTTP 500 応答の数 (Undertow error-count。502/503/504 や LB 応答は含まない。1 件以上は太字)。
 エラー率|リクエスト数とエラー数の両方を取得できた区間での HTTP 500 応答の合計 ÷ リクエストの合計。累計値のリセットをまたぐ区間は除きます。
 平均処理時間（ms）|処理時間の合計 ÷ リクエストの合計。処理時間の記録が有効で、両方の増分を計算できた区間だけを使います。
@@ -15905,7 +15967,7 @@ CPU を使ったメソッド上位（サンプル数、記録全体）||棒グ�
 Java スレッドの状態（全体）|||実行可能 (RUNNABLE)・ブロック (synchronized のロック待ち)・待機・時間待機のスレッドの数。実行可能には、ソケットの読み込み (DB の応答待ちなど) で止まっているスレッドも含みます。|ブロックが 1 以上 → ロックの競合 (待った場所は「②JFR上位」のロック・待ちの上位で分かります)。
 処理中のスレッド（用途別）||全体と用途ごと (HTTP 処理・HTTP I/O・EE・EJB・JBoss 内部・その他)|処理中 = 待機中でない (スレッドプールのアイドル待ちを除いた) 処理中のスレッド。同時に処理していた量の目安です。|HTTP 処理が「①IOワーカー」の上限に張り付く → HTTP の処理スレッドが足りません。
 DB 接続待ち・ロック待ちのスレッド|||DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッド、ブロック = ロック (synchronized) の取得待ち。0 のままが正常です。|DB 接続待ちが 1 以上 → ▲ 注意 (最大プールと、接続を長く持つ処理を確認します)。
-コードキャッシュの使用量（MB）||セグメントごと|JIT のコンパイルが進むにつれて増え、ウォームアップが終わると横ばいになるのが正常です。|満杯 (「②コードキャッシュ」の満杯の回数が 1 以上) → ■ 要対応 (-XX:ReservedCodeCacheSize を増やします)。使用率 90% 以上は満杯に近い状態です。
+コードキャッシュの使用量（MB）||セグメントごと|JIT のコンパイルが進むにつれて増え、ウォームアップが終わると横ばいになるのが正常です。|満杯 (「②コードキャッシュ」の満杯の回数が 1 以上) → ■ 要対応 (-XX:ReservedCodeCacheSize を増やします)。使用率 90% 以上は満杯に近い状態で ▲ 注意です (満杯が 1 回以上なら ■ 要対応で、JIT が止まります)。
 ネイティブメモリ（コミット、MB）||合計と、大きい順の分類 (最大 6 つ)|JVM が確保したネイティブメモリ (ヒープを含む) の合計と、分類ごとの量。PERF_NMT=summary のときだけです。|合計が最初から 20% 以上増える → 増えている分類 (Thread = スレッドの増加、Internal・Other = ダイレクトバッファなど) を確認します (● 参考)。
 ロードアベレージ・実行中のタスク|||VM (タスク) 全体の、実行中・実行待ち・I/O 待ちのプロセスの数の平均 (1 分・5 分・15 分) と、取得した瞬間に実行中だったタスク。CPU 数と比べます。|CPU 数を超える → CPU (またはディスク I/O) を待つ処理があります。
 CPU の内訳（%、全 CPU）|||us (アプリ)・sy (カーネル)・wa (I/O 待ち)・st (steal)・id (アイドル) の割合 (VM の全 CPU を 100%)。|us + sy が 90% 以上 (id が 10% 以下) → VM の CPU をほぼ使い切っています。st の 95% 値 10% 以上 → ▲ 注意。wa 10% 以上 → I/O 待ちが多い時間があります。
@@ -16091,12 +16153,12 @@ No.|行の番号。
 向いている場合|方法 1 を選ぶ場面。
 注意|導入するときの注意。
 @AUX|メモリリーク調査|2-2. 方法 1|2-2. 方法 1: 変更する箇所
-（全体）|perf-metrics.sh に追加・置き換えをする 10 か所 (「2-3」のコードの「# ===== (番号)」と同じ番号)。
+（全体）|perf-metrics.sh に追加・置き換えをする場所 (「2-3」のコードの「# ===== (番号)」と同じ番号)。追加・置き換えは 9 か所。(10) pm_pack は編集しない。含めるときは PERF_PACK_HPROF=true（3.3.3 以降）。目印は 3.3.1 ～ 3.3.6 で同じ。
 No.|変更の番号。
 変更する場所|perf-metrics.sh の中の場所。
 変更の内容|何を足すか・置き換えるか。
 @AUX|メモリリーク調査|2-3. 方法 1|2-3. 方法 1: perf-metrics.sh に追加するコード
-（全体）|perf-metrics.sh に追加するコードのすべて (1 行 = 1 セル)。「# ===== (番号)」の行は場所の説明です。|動作は Red Hat build of OpenJDK 21 と perf-metrics.sh 3.3.1 で確かめています。
+（全体）|perf-metrics.sh に追加するコードのすべて (1 行 = 1 セル)。「# ===== (番号)」の行は場所の説明です。|動作は Red Hat build of OpenJDK 21 と perf-metrics.sh 3.3.1 で確かめ、3.3.1 ～ 3.3.6 の同じ場所へ追加できることを確かめています。
 行|コードの行番号。
 コード（B 列をコピー）|コード (等幅のフォント。長い行は折り返して表示しますが、コピーすると 1 行です)。
 説明|主な関数・置き換える行の説明。
@@ -16142,7 +16204,7 @@ No.|行の番号。
 結果|総合判定バッジまたは集計値。
 詳細・所見|判定理由・対象ファイル状況・最有力候補一覧・警告。
 @AUX|メモリリーク分析|検出・分析対象ファイル一覧|検出・分析対象ファイル一覧
-（全体）|perf/ 配下から自動検出したヒストグラム (.txt) とヒープダンプ (.hprof / .hprof.gz) の一覧と、テスト前 (Before)・テスト後 (After) の判定結果。|ファイル名の before / after の位置が異なる場合も自動認識し、表記がない場合は日時順で前後を判定します。
+（全体）|perf/ 配下から自動検出したヒストグラム (.txt) とヒープダンプ (.hprof / .hprof.gz) の一覧と、テスト前 (Before)・テスト後 (After) の判定結果。|perf/ と perf/leak/ から検出したヒストグラム (.txt) とヒープダンプ (.hprof / .hprof.gz) の一覧です。before / after がファイル名に無くても、取得元メタデータ（.meta.tsv）が同じ JVM・同じ試験・同じ採取条件だと分かり、時刻が信頼できるときだけ、古い方をテスト前、新しい方をテスト後にします。メタデータが無いファイルは既定では比べません。同じ条件を手で確認済みのときだけ、-TrustLeakSnapshots で比較できます。
 種別|ヒストグラム または ヒープダンプ。
 役割|比較に採用した役割 (テスト前 (Before) / テスト後 (After) / 参考（比較対象外） / 読込不可)。
 ファイル名|検出したファイル名。
@@ -16194,7 +16256,7 @@ No.|行の番号。
 （全体）|byte[]・String・HashMap$Node 等の JDK 標準クラス・配列を含む全クラスのうち、サイズ増加の大きい上位 50 クラス。
 順位|増加サイズ降順の順位。
 種別|アプリ / 業務候補・ミドルウェア / ライブラリ・JDK / 配列。
-モジュール|JDK モジュール名 (java.base 等)。アプリ・ライブラリクラスは「未名 (アプリ/ライブラリ)」。
+モジュール|JDK はモジュール名（java.base など）。ヒストグラムのアプリ／ライブラリでモジュールが無いときは「無名モジュール（アプリ / ライブラリ）」。モジュールが無い HPROF の行と、モジュールの無い JDK のクラス・配列は「－」。
 クラス名|Java 形式にデコードしたクラス名。
 テスト前 個数|テスト前のインスタンス数。
 テスト後 個数|テスト後のインスタンス数。
@@ -16534,7 +16596,7 @@ mbu|NIO のマップドバッファの使用量。
 ap|JVM が認識した CPU 数 (availableProcessors。GC・JIT・Undertow のスレッド数の元になる)。
 la|OS のロードアベレージ (1 分)。
 @COL|②ヒープ・GC（jstat）
-up|JVM の起動からの経過秒。
+up|JVM の起動からの経過秒。増分 (Δ) の計算では、稼働秒が戻った区間か、取得時刻の進みが稼働秒の進みより 6 秒を超えて大きい区間を JBoss の再起動とみなし、その行の累計を増分にします。pid 列のある記録 (perf-metrics.sh 3.3.6 以降) では、PID が同じ間は時計が進んだだけの区間を再起動にしません (PID が変わったか稼働秒が戻ったときだけ再起動)。
 hu|ヒープの使用量の合計 (Eden + Survivor + Old)。
 hc|ヒープの容量の合計。
 eu|Eden (新しいオブジェクトを置く領域) の使用量。
