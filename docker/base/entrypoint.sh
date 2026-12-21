@@ -480,6 +480,12 @@ mask_args() {
                 esac
             fi
         fi
+        case "${_a}" in
+            *://*:*@*)
+                _tab="$(printf '\t')"
+                _a="$(printf '%s' "${_a}" | sed "s|://[^/@: ${_tab},\"';&]*:[^/@ ${_tab},\"';&][^/@ ${_tab},\"';&]*@|://****:****@|g" 2>/dev/null || printf '%s' '****')"
+                ;;
+        esac
         _m="${_m}${_m:+ }${_a}"
     done
     printf '%s' "${_m}"

@@ -2119,7 +2119,7 @@ pm_cpu_env() {
         # 例: "     int ActiveProcessorCount   = -1   {product} {default}" (由来は {command line} など空白を含む)
         awk -v keys="ActiveProcessorCount UseContainerSupport ParallelGCThreads ConcGCThreads CICompilerCount UseG1GC UseSerialGC UseParallelGC UseZGC UseShenandoahGC MaxHeapSize MaxRAMPercentage InitialRAMPercentage MaxDirectMemorySize" '
             BEGIN { nk = split(keys, K, " "); for (i = 1; i <= nk; i++) want[K[i]] = 1 }
-            ($2 in want) && !($2 in val) {
+            ($2 in want) && $3 == "=" && !($2 in val) {
                 o = ""
                 if (match($0, /\{[^}]*\}[ ]*$/)) o = substr($0, RSTART, RLENGTH)
                 sub(/ +$/, "", o)
@@ -2186,6 +2186,7 @@ pm_cpu_env() {
         while IFS="${PM_TAB}" read -r _pm_k _pm_v; do
             [ -n "${_pm_k}" ] && _pm_cr probe "${_pm_k}" "${_pm_v}" "新しい JVM の -XshowSettings:system"
         done < "${PM_W}/probe.sys"
+        rm -f "${PM_W}/probe.sys" 2>/dev/null
         printf '%s\n' "${_pm_probe}" | grep -q 'System not containerized' && _pm_cr probe containerized false "JVM はコンテナと判定していません (cgroup に CPU / メモリの上限が無い)"
         _pm_pl="$( (unset JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS; "${_pm_java}" -XX:-UsePerfData ${PM_PROBE_HEAP} -Xlog:os+container=debug -version 2>&1) | grep -E 'active_processor_count|CPU Quota|CPU Period|CPU Shares|is_containerized|OSContainer::init' | sed 's/^\[[^]]*\]\[[^]]*\]\[[^]]*\] *//' | head -n 8 | tr '\n' ';')"
         _pm_cr probe os_container_log "${_pm_pl}" "新しい JVM の -Xlog:os+container=debug (CPU 数を決めた経緯)"
