@@ -1,8 +1,10 @@
 """Execute the documented collector example offline against a small jcmd stub."""
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
@@ -41,6 +43,62 @@ exit 0
                 self.assertEqual(r.returncode == 0, valid, (mode, r.stdout, r.stderr))
                 self.assertEqual(len(list(output.glob("*.hprof.gz"))), int(valid))
                 self.assertFalse(list(output.glob(".heap-capture-*")))
+
+    def test_loop_keeps_its_stop_handler_after_a_capture(self):
+        """The capture functions set their own trap. It must not replace the handler of the loop: a stop after the first
+        capture has to end the interval sleep at once and remove the pid file."""
+        ps = (REPO / "report/New-PerfMetricsReport.ps1").read_text(encoding="utf-8-sig")
+        script = ps.split("$LeakSampleScript = @'\n", 1)[1].split("\n'@", 1)[0] + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "sample.sh"
+            sample.write_text(script, encoding="utf-8")
+            stub = root / "jcmd"
+            stub.write_text("""#!/bin/sh
+case "$*" in
+    *GC.class_histogram*)
+        echo " num     #instances         #bytes  class name (module)"
+        echo "-------------------------------------------------------"
+        echo "   1:            10            240  com.example.Order"
+        echo "Total            10            240" ;;
+esac
+exit 0
+""", encoding="utf-8")
+            stub.chmod(0o700)
+            target = subprocess.Popen(["sleep", "60"])
+            state, output = root / "state", root / "out"
+            state.mkdir()
+            pidfile = state / "perf-leak.pid"
+            env = dict(os.environ, JCMD=str(stub), LEAK_PID=str(target.pid), LEAK_STATE=str(state), LEAK_OUT=str(output),
+                       LEAK_TRIAL_ID="", LEAK_INTERVAL="47", LEAK_JFR_EVERY="0", LEAK_HEAPDUMP_AT="")
+
+            def interval_sleep(parent):
+                r = subprocess.run(["ps", "-e", "-o", "ppid=,args="], stdout=subprocess.PIPE, text=True, check=True)
+                return [x for x in r.stdout.splitlines() if x.split(None, 1) == [str(parent), "sleep 47"]]
+
+            loop = subprocess.Popen(["sh", str(sample), "loop"], env=env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                pidfile.write_text("%d\n" % loop.pid, encoding="utf-8")
+                deadline = time.monotonic() + 15
+                while not interval_sleep(loop.pid):
+                    self.assertIsNone(loop.poll(), "the loop ended before the first interval")
+                    self.assertLess(time.monotonic(), deadline, "the first capture did not finish")
+                    time.sleep(0.1)
+                self.assertEqual(1, len(list(output.glob("histo_*.txt"))))
+                loop.terminate()
+                self.assertEqual(0, loop.wait(timeout=10))
+                self.assertFalse(pidfile.exists(), "the pid file must be removed by the handler of the loop")
+                left = subprocess.run(["ps", "-e", "-o", "args="], stdout=subprocess.PIPE, text=True, check=True).stdout
+                self.assertNotIn("sleep 47", left.splitlines(), "the interval sleep must not outlive the loop")
+            finally:
+                try:
+                    os.killpg(loop.pid, signal.SIGKILL)  # the loop leads its own group: a leftover sleep ends as well
+                except ProcessLookupError:
+                    pass
+                target.kill()
+                for p in (loop, target):
+                    p.wait()
 
     def test_method1_markers_still_match_the_collector(self):
         """I2: the method 1 snippets are pasted at markers of perf-metrics.sh; each marker must exist exactly once,

@@ -701,7 +701,7 @@ try {
             Ok ([string]$hd['C'] -eq $COL_EVAL -and [string]$hd['D'] -eq $COL_PROB -and [string]$hd['G'] -eq $COL_IMP) 'cross-cutting table has evaluation, problems, and improvement columns'
             Ok ([string]$sfSec[1]['A'] -eq $ROW_HEAP -and [string]$sfSec[2]['A'] -eq $ROW_DB -and [string]$sfSec[3]['A'] -eq 'CPU') 'cross-cutting table covers JVM heap, DB connection pool, and CPU in order'
             Ok (([string]$sfSec[1]['G']).Contains('-Xms768m -Xmx768m')) 'sf-api JVM heap cross-cutting improvement proposes -Xms768m -Xmx768m'
-            Ok (([string]$sfSec[2]['B']).Contains('ExampleXADS') -and ([string]$sfSec[2]['G']).Contains('max-pool-size,value=10') -and ([string]$sfSec[2]['B']).Contains((U 0x30B5, 0x30FC, 0x30D3, 0x30B9, 0x6700, 0x5927, 0x63A5, 0x7D9A, 0x6570, 0x5408, 0x8A08))) 'sf-api DB pool cross-cutting result summarizes ExampleXADS, service total max connections, and jboss-cli recommendation'
+            Ok (([string]$sfSec[2]['B']).Contains('ExampleXADS') -and ([string]$sfSec[2]['G']).Contains('max-pool-size,value=10') -and ([string]$sfSec[2]['B']).Contains((U 0x6700, 0x5927, 0x63A5, 0x7D9A, 0x6570, 0x306E, 0x5408, 0x8A08))) 'sf-api DB pool cross-cutting result summarizes ExampleXADS, service total max connections, and jboss-cli recommendation'
             Ok (([string]$sfSec[3]['D']).Contains('a55ac9a3') -and ([string]$sfSec[3]['G']).Contains('2.50 vCPU') -and ([string]$sfSec[3]['G']).Contains('5.00 vCPU') -and ([string]$sfSec[3]['G']).Contains('ActiveProcessorCount')) 'sf-api CPU cross-cutting analysis flags outlier a55ac9a3 and gives both median/peak core and ActiveProcessorCount proposals'
         }
     }

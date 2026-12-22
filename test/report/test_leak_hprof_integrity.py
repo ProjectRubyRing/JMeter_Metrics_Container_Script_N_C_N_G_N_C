@@ -121,11 +121,8 @@ $limited = Read-Heap 'unique.hprof' 1
 Check ($limited.Valid -and -not $limited.IsDetailedGraph -and $limited.ReachableObjects -eq 0 -and $limited.StaticRetainers.Count -eq 0) 'Over-limit graph must fall back; streaming is not reachability evidence'
 Check ((Read-Heap 'single.hprof.gz' 20000).Valid) 'Complete single-member gzip should be accepted'
 $multi = Read-Heap 'native-style.hprof.gz' 20000
-if ($PSVersionTable.PSEdition -eq 'Core') {
-    Check ($multi.Valid -and $multi.IsDetailedGraph) 'Complete HotSpot-like gzip should be accepted by PS7'
-} elseif ($multi.Valid) {
-    Check ($multi.IsDetailedGraph -and $multi.TotalObjects -eq $alias.TotalObjects) 'Accepted concatenated gzip must be complete'
-}
+# Every gzip member is read on Windows PowerShell 5.1 as well (its own GZipStream stops after the first member)
+Check ($multi.Valid -and $multi.IsDetailedGraph -and $multi.TotalObjects -eq $alias.TotalObjects) 'Complete HotSpot-like gzip should be accepted'
 foreach ($name in @('short.hprof','wrong-record-size.hprof','short.hprof.gz','short-native.hprof.gz')) {
     $bad = Read-Heap $name 20000
     Check (-not $bad.Valid -and -not $bad.IsDetailedGraph -and $bad.StaticRetainers.Count -eq 0) "Incomplete heap was accepted: $name"

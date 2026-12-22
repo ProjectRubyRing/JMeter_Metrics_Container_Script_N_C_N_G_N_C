@@ -722,7 +722,7 @@ class ReportOverview(unittest.TestCase):
             self.assertEqual(15, pools["Floor"]["RecMax"])
         with self.subTest("common interval"):
             self.assertEqual(15, pools["Demand"]["DMax"])  # (100000 + 200000) / 20000 ms
-            self.assertIn("平均使用 + 平均待ち の最大) は 15.0", "\n".join(
+            self.assertIn("平均使用 + 平均待ち」の最大) は 15.0", "\n".join(
                 value for cells in sheets.values() for value in cells.values()))
         with self.subTest("worker limits"):
             self.assertEqual(18, pools["Demand"]["RecMax"])  # ceil(15 * 1.2), within 8+16
@@ -823,7 +823,7 @@ class ReportOverview(unittest.TestCase):
             (t, "jfr", 2, 1, 0, 0, 1, 2), (t, "http-task", 8, 0, 0, 1, 7, 0)])})["②スレッド状態"]
         self.assertEqual(["2"], self._column(new, "jit.total"))
         self.assertEqual(["2"], self._column(new, "jfr.total"))
-        self.assertIn("分類は ③JBossスレッド と同じ", new["A2"])
+        self.assertIn("分類は「③JBossスレッド」と同じ", new["A2"])
         self.assertIn("GC のスレッド・VM Thread は Java の状態を持たないため含みません", new["A2"])
         self.assertNotIn("「JVM 内部」に含めています", new["A2"])
         old = self._single_task("tsold", {"jvm_thread_states.csv": (header, [
@@ -2039,8 +2039,8 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("②GC（JFR）の GC 直後のヒープ", signs["ヒープ（GC の後に残る量）"][1])
         self.assertEqual("増加（要確認）", signs["ファイル記述子"][2])
         self.assertEqual("増えていない", signs["スレッド数"][2])
-        self.assertIn("ほかに ファイル記述子 も増加", signs["総合"][3])
-        self.assertIn("期間が 10 分と短いため", signs["総合"][3])
+        self.assertIn("（ほかにファイル記述子も増加）", signs["総合"][3])
+        self.assertIn("期間が約 9 分 40 秒と短いため", signs["総合"][3])
         need = self._sec_rows(summary, "原因のプログラムを特定するために必要なメトリクス", ("B", "C", "G"))
         self.assertEqual(("高", "クラス別ヒストグラムの時系列（GC.class_histogram）"), need[0][:2])
         self.assertEqual(["高", "高", "高", "高"], [r[0] for r in need[:4]])
@@ -2758,10 +2758,10 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("com.example.order.SessionLeak.items", sec3_txt)
         self.assertIn("ClassLoader 重複", sec3_txt)
         self.assertIn("コレクション要素数: 650 件", sec3_txt)
-        # Section 5 retains '[保持サイズ: ... MB]' annotation for before-only HPROF
+        # Section 5 retains '[推定保持サイズ: ... MB]' annotation for before-only HPROF
         sec5_start = leak_f_txt.index("■ クラス別ヒストグラム 前後比較（アプリ・業務 / ミドルウェア上位）")
         sec5_end = leak_f_txt.index("■ クラス別ヒストグラム 前後比較（全クラス 増加量上位）", sec5_start)
-        self.assertIn("[保持サイズ:", leak_f_txt[sec5_start:sec5_end])
+        self.assertIn("[推定保持サイズ:", leak_f_txt[sec5_start:sec5_end])
         # Section 7 places before-only Retained Size in Before column (E) with occupancy rate (H) populated and After (F) empty
         rows_f = row_map(leak_f)
         sec7_header_r = next(r for r, cols in rows_f.items() if cols.get("A") == "順位" and cols.get("D") == "保持元オブジェクト / Static フィールド")
@@ -2917,9 +2917,9 @@ class ReportOverview(unittest.TestCase):
         for tid, msg in [
             ("broken", "Total 行が見つかりません"),
             ("total", "Total 行がクラス行の合計と一致しません"),
-            ("restart", "取得元・JVM起動"),
+            ("restart", "取得元・同一 JVM プロセス"),
             ("allmode", "採取条件"),
-            ("trialmix", "試験ID"),
+            ("trialmix", "試験 ID"),
             ("legacy", "より新しいため"),
         ]:
             cells = read_sheets(books[tid])["メモリリーク分析"].values()
