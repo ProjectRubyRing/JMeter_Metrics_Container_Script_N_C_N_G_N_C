@@ -624,6 +624,9 @@ EOF
   # C2: status は見出しだけの CSV の列名 (timestamp) を「最終行の時刻」に出さず "-" にする
   printf 'timestamp,epoch\n' > "$T/i2/out/jvm_nmt.csv"
   printf 'timestamp,epoch\n2026-12-21 10:00:00,1797814800\n' > "$T/i2/out/cpu_sched.csv"
+  # status の JFR の件数は、記録中の JVM の 0 バイトの終了時の書き出し先を別に数える (3.3.8)
+  mkdir -p "$T/i2/out/jfr"
+  printf 'x' > "$T/i2/out/jfr/perf_1_a.jfr"; : > "$T/i2/out/jfr/perf_2_b.jfr"
   st_i2="$(PERF_WORK_DIR="$T/none" PERF_OUTPUT_DIR="$T/i2/out" sh -c '. "$1"; pm_status' sh "$PM" 2>&1 || true)"
   sp_i2="$(PERF_WORK_DIR="$T/none" PERF_OUTPUT_DIR="$T/i2/out" sh -c '. "$1"; pm_stop' sh "$PM" 2>&1)"
   alive_after=0; kill -0 "$SLPID" 2>/dev/null && alive_after=1
@@ -632,6 +635,8 @@ EOF
     '[ "$alive_after" -eq 1 ] && grep -q "再利用" <<<"$st_i2" && grep -q "スキップしました: cli" <<<"$sp_i2" && [ ! -e "$T/i2/work with space/cli.pid" ]'
   check "C2: status の「最終行の時刻」は、見出しだけの CSV では - 、データのある CSV では時刻" \
     'grep -Eq "jvm_nmt\.csv +1  -$" <<<"$st_i2" && grep -Eq "cpu_sched\.csv +2  2026-12-21 10:00:00$" <<<"$st_i2"'
+  check "3.3.8: status の JFR は中身のあるファイルを数え、0 バイトの終了時の書き出し先は別に示す" \
+    'grep -q "JFR: 1 ファイル (ほかに記録中の JVM の終了時の書き出し先 (0 バイト) 1)" <<<"$st_i2"'
   # 重複 PERF_COLLECTORS と再 start 時の稼働中コレクタ維持
   mkdir -p "$T/i2r/w" "$T/i2r/out"
   sleep 30 &

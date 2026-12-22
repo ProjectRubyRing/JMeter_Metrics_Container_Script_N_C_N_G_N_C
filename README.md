@@ -13,7 +13,7 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.7)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.8)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -77,7 +77,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.7 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.8 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)
@@ -369,6 +369,15 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
   - **プログラム（ソースクラス）・パッケージ別 増加集計 / クラス別ヒストグラム前後比較**: 無名クラス・インナークラス (`$1`・`$$Lambda` 等) をソースクラス単位へ集約し、パッケージ別・クラス別のインスタンス数とバイト数の前後差分を表示します (複数 ClassLoader にまたがる同名クラス行も正しく合算)。
   - **ヒープダンプ解析（HPROF 1.0.2 / `.hprof.gz` 対応）**: 強参照グラフから Cooper-Harvey-Kennedy 法の Dominator Tree を構築し、保持サイズ (Retained Size) 上位オブジェクト・Static フィールド保持元・GC ルートからの最短参照経路 (`Path to GC Roots`)・増加クラスの直接参照元 (`クラス.フィールド`)・肥大化コレクション (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等のテスト前後要素数増減)・ClassLoader / 重複ロードクラスを抽出します (`WeakReference` / `SoftReference` の弱参照を除外しつつ `ThreadLocalMap$Entry.value` の強参照リークは維持)。250 万オブジェクト超の巨大ヒープダンプではメモリ上限付きのストリーミング解析モードへ自動切替します。
   - **サマリー・比較サマリー・項目説明書との連携**: 対象コンテナのサマリーに「メモリリーク分析結果（ヒストグラム・ヒープダンプ）」と所見・次の一手を追加し、複数タスクの比較サマリーにも「メモリリーク分析結果（対象コンテナ一覧）」を掲載します (`-SummaryFrom` の再出力でも保持)。項目説明書にも全セクション・全列の説明を収録します。
+
+**収集器 3.3.8・レポート 3.12.12 の修正 (2026-12-23)**
+
+- **項目の計算式の説明 (レポート)**　「②ヒープ・GC（jstat）」の「Old ÷ 最大ヒープ」は分母が列ではなく最大ヒープの固定の値のため、項目説明書の計算方法が「OU ÷  ( が空欄のときは 524288)」と、分母の名前が抜けた文になっていました。「OU ÷ 524,288 (分母は固定の値)」と書きます。
+- **件数の書き方 (レポート)**　GC の原因 (「G1 Evacuation Pause 1095 回」)、取得の回数 (「17280 回の取得のうち」)、jboss-cli の失敗回数など、値をそのままつないでいた件数を、ほかの数値と同じ 3 けた区切りにしました (「1,095 回」)。GC の原因の並びは、回数が同じときは名前の順にします (以前は作るたびに順番が変わることがありました)。
+- **文言 (レポート)**　「期間の待ち」を「期間中の待ち」に、「cgroup の CPU 上限 なし」を「cgroup の CPU 上限なし」に、「最大ヒープに対して 最大 80%」を「最大ヒープに対して最大 80%」にしました。収集開始の時刻は「UTC+0900」ではなく「UTC+09:00」と書きます。グラフの概況は「最大 187.4 件/秒 (14:13:20)（集計対象 …）」の括弧の重なりと、主語の無い「・(送信側 = DB などへの接続) は最大 6 本」を直し、対取り分 CPU 使用率の 95% 値を最大・平均と同じ書き方 (282%) にしました。「他コンテナとのシェア競合」「CPU シェア奪い合いを抑止して」のような言い方は「ほかのコンテナとの CPU の取り合い」にし、GC の種類の説明は「CPU が 1 個またはメモリが 1,792 MB 未満のときは Serial GC、それ以外は G1」と条件が分かる文にしました。
+- **処理時間 (レポート)**　Windows PowerShell 5.1 の Write-Progress は 1 回に十数 ms かかり、同梱のサンプル 1 件で約 0.7 秒 (処理全体の約 1 割) を進捗表示の描き直しに使っていました。ログ行を出さない細かい更新は 0.3 秒に 1 回 (進捗率が 5 以上進んだときは毎回) にしました。進捗のログ行 (`[進捗 n%]`) は今までどおり出ます。
+- **起動ログ (収集器)**　`PERF_OUTPUT_DIR` でタスク専用ディレクトリ以外を指定したときも「最後に起動したタスクは mid/current/perf から辿れます」と出していました。出力先が `mid/<LOG_ID>/perf` のときだけ出します。
+- **status の JFR の件数 (収集器)**　記録中の JVM が起動時に作る 0 バイトの終了時の書き出し先 (`perf_<pid>_<日時>.jfr`) を、JFR のファイルとして数えていました。中身のあるファイルの数と、0 バイトのファイルの数を分けて表示します。変換プログラム (PerfJfrCsv.java) は 3.3.7 と同じです。
 
 **収集器 3.3.7・レポート 3.12.11 の修正 (2026-12-22)**
 
@@ -709,6 +718,7 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 | 2026-12-14 の確認 (Windows 11、レポート 3.12.0) | 「メモリリーク分析 (3.12.0)」(2-5) の追加のあと。`test_report_overview.py` に 2 件 (`-MemoryLeakAnalysis` でのヒストグラム + `.hprof` / `.hprof.gz` 複合解析・`before` / `after` 語順違いファイル名・特定コンテナのみ出力・`-MemoryLeakAnalysis` 無効時は未出力・WeakReference 除外と `ThreadLocalMap$Entry.value` 強参照検出・肥大化コレクション・重複 ClassLoader・比較サマリーおよび `-SummaryFrom` 再出力連携・項目説明書の説明漏れ 0 件・日時順フォールバック・逆転警告・単一時点分析・増加なし・ヒストグラム単独 `perf/`)、`Test-PerfInteractive.ps1` に 13 件 (zip 内ヒストグラム / ヒープダンプ検出・出力条件画面の「11. メモリリーク調査の実行」の既定値・検出件数表示・選択・戻るボタン) を追加。あわせて実機 JDK 17 の `jcmd GC.class_histogram` / `GC.heap_dump` 出力に対して詳細グラフ解析モードと大規模ヒープ向けストリーミング解析モードの両方を実測検証 | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **70 件 OK** (JDK 17 の `test_b1_b2` は `JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF-8` で確認)・`Test-PerfInteractive.ps1` **PASS 151 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` **10 件 OK** (いずれも Windows PowerShell 5.1・PowerShell 7 とも)・`check_report_script.py` OK。収集側 (perf-metrics.sh)・エントリポイントは変更なし。Excel アプリ (`-Excel`) での確認・e2e は未実施 |
 | 2026-12-20 の確認 (Windows 11、レポート 3.12.9) | 「レポート 3.12.9 の修正」(2-5) のあと。`test_report_fixes_3129.py` に 5 件 (再起動をはさむ JFR の上位を期間の終わりの JVM で集計すること・メモリリーク調査のシートの設定名 `PERF_PACK_HPROF`・以前の版の型が残った PowerShell での案内・XML で使えない文字 (U+FFFE・U+FFFF)・Excel のセルの文字数の上限・C# にした行の走査が以前の PowerShell と同じ結果になること) を追加し、`Test-PerfInteractive.ps1` の、3.12.8 の文言変更 (初期選択 → 初期値) に追従していなかった期待値を直した。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付きで、作成したブックをすべて Excel で開いて修復が無いことも確認)。あわせて、変更前と変更後のレポート (試験データと 4 時間分のデータ) を部品ごとに比べ、意図した文言の変更以外は同じ XML になることを確認 | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` **74 OK** (5.1・7.7)、`Test-PerfInteractive.ps1` **PASS 157**、`Test-PerfSummaryRebuild.ps1` **PASS 27**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_fixes_3129.py` **5 OK**、ほかの Python の試験もすべて OK (5.1・7.7。`test/unit/test_leak_capture_guide.py` は Windows の Git Bash では Python の PID が sh から見えないため WSL で実行して OK) |
 | 2026-12-22 の確認 (Linux、収集器 3.3.7・レポート 3.12.11) | 「収集器 3.3.7・レポート 3.12.11 の修正」(2-5) のあと。`test_report_fixes_31211.py` を追加し、`perf_unit_test.sh`・`perf_hook_test.sh`・`test_leak_capture_guide.py`・`test_leak_hprof_integrity.py` に確認を足した。文言の変更に追従していなかった期待値を直した。試験は PowerShell 7.4・gawk・mawk で実行した。**未確認**: Windows PowerShell 5.1、Excel での表示 (`-Excel`)、WinForms の画面 (`Test-PerfInteractive.ps1`・`Test-PerfSummaryRebuild.ps1` は WinForms が無い Linux では途中で止まる。前者はパスの区切りなど Windows 前提の 10 項目も FAIL になるが、3.12.10 でも同じ項目)、実コンテナ (`test/e2e`) | `perf_unit_test.sh` **PASS 257 / FAIL 0**、`perf_hook_test.sh` **PASS 186 / FAIL 0**、`Test-PerfMetricsReport.ps1` **PASS 150 / FAIL 0**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_overview.py` **74 OK**、`test_report_fixes_31211.py` **7 OK**、ほかの Python の試験もすべて OK |
+| 2026-12-23 の確認 (GitHub Actions: Windows PowerShell 5.1・PowerShell 7・Ubuntu、収集器 3.3.8・レポート 3.12.12) | 「収集器 3.3.8・レポート 3.12.12 の修正」(2-5) のあと。`test_report_fixes_31212.py` に 8 件 (固定の分母の比の計算式・GC の原因の件数の 3 けた区切り・「期間中の待ち」・CPU 数の行と収集開始の UTC オフセットの書き方・グラフの概況の文・進捗のログ行)、`perf_unit_test.sh` に 1 件 (status の JFR の件数) を追加。既存の試験もすべて合格。処理時間は Windows PowerShell 5.1 (GitHub Actions) で同梱の `perf_sample` が 8.4 → 7.9 秒、24 回つなげた約 12.5 万行が 11.0〜12.4 → 10.6 秒 (3.12.11 → 3.12.12、項目説明書を含む) | OK |
 | `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致・スレッドの用途の定義 (C# の ThreadGroup) が perf-metrics.sh の tgroup と同じ (3.9.2) | OK |
 
 レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒 (以前の版での計測)。
