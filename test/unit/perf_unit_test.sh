@@ -478,6 +478,15 @@ EOF
 
 
   echo "  [9] B7 / I2 / I3 / P3 / A8 / I5 の回帰試験"
+  # C1: VM.flags -all の 1 回の走査で、必要なフラグの値と由来を決まった順に取り出す (名前の一部が同じフラグ・2 回目の行は使わない)
+  mkdir -p "$T/vf"
+  printf '%s\n' '123:' '[Global flags]' '   size_t MaxHeapSize   = 4294967296   {product} {command line}' \
+    '     bool UseG1GC   = true   {product} {ergonomic}  ' '      int ActiveProcessorCount   = -1   {product} {default}' \
+    '     bool UseG1GCExtra   = true   {diagnostic} {default}' '      int ActiveProcessorCount   = 9   {product} {default}' > "$T/vf/flags.all"
+  vf_prog="$(sed -n '/^ *awk -v keys="ActiveProcessorCount /,/flags\.sel"$/p' "$PM")"
+  ( PM_W="$T/vf"; awk() { $AWK "$@"; }; eval "$vf_prog" )
+  printf 'ActiveProcessorCount\t-1\t{default}\nUseG1GC\ttrue\t{ergonomic}\nMaxHeapSize\t4294967296\t{command line}\n' > "$T/vf/want"
+  check "C1: VM.flags から必要なフラグの値と由来を 1 回の走査で取り出す" '[ -n "$vf_prog" ] && cmp -s "$T/vf/flags.sel" "$T/vf/want"'
   # I3: AWK / sed / pm_mask_args / pm_jcmd_run_masked の 9 語幹・引用符・空白区切り・空値・-p 非マスク
   printf '  2     0 root     S        1  10  20  0.0  0.0     5 00:00:00 java -Dpassword=v1 -Dpasswd=v2 -Dpassphrase=v3 -Dsecret=v4 -Dtoken=v5 -Dapikey=v6 -Dapi_key=v7 -Dapi-key=v8 -Dcredential=v9 --db-password v10 -Dapp.token="q tok" -Dempty.password= -Dempty2.secret="" -p 8080\n' > "$T/ps_i3.txt"
   $AWK -v ts=t -v epoch=1 "${pm_role_awk}${PM_PS_AWK}" "$T/ps_i3.txt" > "$T/ps_i3.csv"
@@ -546,8 +555,12 @@ EOF
   REAL_TR="$(command -v tr)"
   printf '#!/bin/sh\necho 1 >> "%s/tr.cnt"\nexec "%s" "$@"\n' "$T/p3" "$REAL_TR" > "$T/p3/bin/tr"
   chmod +x "$T/p3/bin/tr"
-  sh -c 'sleep 30' sh -Dpassword=cachedsecret &
+  # sh は最後のコマンドを exec で置き換えることがある (引数が消える) ため、sleep を子にして待つ。起動直後は exec 前の
+  # コマンドラインが見えるため、引数が見えるまで待ってから始める (混んだ計算機で確認が落ちないようにする)
+  sh -c 'trap "kill \$s; exit 0" TERM; sleep 30 & s=$!; wait "$s"; :' sh -Dpassword=cachedsecret &
   P3PID=$!
+  p3n=0
+  until tr '\0' ' ' < "/proc/$P3PID/cmdline" 2>/dev/null | grep -qF "cachedsecret" || [ "$p3n" -ge 100 ]; do p3n=$((p3n + 1)); sleep 0.1; done
   printf 'MemTotal: 1000000 kB\n' > "$T/p3/meminfo"
   printf 'cpu 100 0 50 1000 0 0 0 0\n' > "$T/p3/stat1"
   printf 'cpu 150 0 70 1100 0 0 0 0\n' > "$T/p3/stat2"
@@ -608,12 +621,17 @@ EOF
   printf '%s\n' "$T/i2/work with space" > "$T/i2/out/.perf-metrics.work"
   printf '%s\n' "$SLPID" > "$T/i2/work with space/cli.pid"
   printf '999999999\n' > "$T/i2/work with space/cli.start"
+  # C2: status は見出しだけの CSV の列名 (timestamp) を「最終行の時刻」に出さず "-" にする
+  printf 'timestamp,epoch\n' > "$T/i2/out/jvm_nmt.csv"
+  printf 'timestamp,epoch\n2026-12-21 10:00:00,1797814800\n' > "$T/i2/out/cpu_sched.csv"
   st_i2="$(PERF_WORK_DIR="$T/none" PERF_OUTPUT_DIR="$T/i2/out" sh -c '. "$1"; pm_status' sh "$PM" 2>&1 || true)"
   sp_i2="$(PERF_WORK_DIR="$T/none" PERF_OUTPUT_DIR="$T/i2/out" sh -c '. "$1"; pm_stop' sh "$PM" 2>&1)"
   alive_after=0; kill -0 "$SLPID" 2>/dev/null && alive_after=1
   kill "$SLPID" 2>/dev/null; wait "$SLPID" 2>/dev/null || true
   check "I2: 空白入り作業領域を .perf-metrics.work から再発見し、再利用 PID を status 報告・stop で kill しない" \
     '[ "$alive_after" -eq 1 ] && grep -q "再利用" <<<"$st_i2" && grep -q "スキップしました: cli" <<<"$sp_i2" && [ ! -e "$T/i2/work with space/cli.pid" ]'
+  check "C2: status の「最終行の時刻」は、見出しだけの CSV では - 、データのある CSV では時刻" \
+    'grep -Eq "jvm_nmt\.csv +1  -$" <<<"$st_i2" && grep -Eq "cpu_sched\.csv +2  2026-12-21 10:00:00$" <<<"$st_i2"'
   # 重複 PERF_COLLECTORS と再 start 時の稼働中コレクタ維持
   mkdir -p "$T/i2r/w" "$T/i2r/out"
   sleep 30 &
@@ -793,6 +811,12 @@ if command -v java >/dev/null 2>&1 && java -XX:StartFlightRecording:filename="$T
   check "JFR の変換: 壊れた終了時ダンプは skipped にしてリポジトリのチャンクで変換する (rc=0・イベント数はダンプ無しと同じ)" \
     '[ "$b9rc" -eq 0 ] && grep -q "skipped (truncated" "$TJ/b9b.out/jfr_summary.csv" && [ "$(sed -n "s/.* events=\([0-9]*\) .*/\1/p" "$TJ/b9a.log")" = "$(sed -n "s/.* events=\([0-9]*\) .*/\1/p" "$TJ/b9b.log")" ]'
   check "JFR の変換: 同じ PID のチャンクが無い壊れたダンプは、これまでどおり中止 (rc=3)" '[ "$b9crc" -eq 3 ]'
+  # C3: 同じ PID のチャンクがあっても、完全な終了時ダンプに含まれている (= 集計に使わない) チャンクなら置き換えにならない。
+  #     読み飛ばすと壊れたダンプの JVM の分が黙って欠けるため中止する
+  mkdir -p "$TJ/c3/2026_12_19_00_00_00_77"; cp "$TJ/jfr/rec.jfr" "$TJ/c3/2026_12_19_00_00_00_77/c1.jfr"
+  cp "$TJ/jfr/rec.jfr" "$TJ/c3/perf_77_2026_12_19_00_00_01.jfr"; cp "$TJ/b9c/perf_77_2026_12_19_00_00_01.jfr" "$TJ/c3/perf_77_2026_12_19_00_00_02.jfr"
+  java "$TJ/PerfJfrCsv.java" "$TJ/c3.out" 10 "$TJ/c3" > "$TJ/c3.log" 2>&1; c3rc=$?
+  check "JFR の変換: 同じ PID のチャンクが完全なダンプに含まれるときは、壊れたダンプを読み飛ばさずに中止 (rc=3)" '[ "$c3rc" -eq 3 ]'
   # B10: URL のユーザー情報 (://ユーザー:秘密@) を JFR の環境 (JVM 引数) でも伏せる
   mkdir -p "$TJ/b10"
   if java -Djdbc.url=jdbc:mysql://app:S3cret@db:3306/app -XX:StartFlightRecording:filename="$TJ/b10/rec.jfr" -version >/dev/null 2>&1; then

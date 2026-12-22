@@ -43,7 +43,7 @@ class AlignedTaskRps(unittest.TestCase):
                 return "\n".join(v for cells in sheets.values() for v in cells.values())
 
             neg = summary(root / "disjoint-out")
-            self.assertIn("ALB リクエスト分配は比較不能", neg)
+            self.assertIn("ALB のリクエストの分配は比較できません", neg)
             self.assertNotIn("タスク間のリクエスト 毎秒に偏りがあります", neg)
             pos = summary(root / "shared-out")
             self.assertRegex(pos, r"同期区間 20(?:\.0)? 秒・リクエスト 毎秒 中央値 10(?:\.0)? ")
@@ -73,7 +73,7 @@ class AlignedTaskRps(unittest.TestCase):
                             payload = (xml[:match.start(1)] + json.dumps(data) + xml[match.end(1):]).encode("utf-8")
                         new.writestr(name, payload)
             report.run_report("-SummaryFrom", legacy, "-SummaryAll")
-            self.assertIn("ALB リクエスト分配は比較不能", summary(legacy))
+            self.assertIn("ALB のリクエストの分配は比較できません", summary(legacy))
 
 
 if __name__ == "__main__":

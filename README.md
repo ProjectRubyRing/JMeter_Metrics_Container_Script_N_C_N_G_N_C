@@ -13,7 +13,7 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.6)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.7)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -77,7 +77,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.6 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.7 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)
@@ -142,7 +142,7 @@ aws ecs execute-command --cluster <クラスター> --task <タスク ID> --cont
 収集器 3.3.4 以降では、変換先の CSV と同名のディレクトリやシンボリックリンクがある場合、既存の出力を置き換える前に JFR の変換を中止します。
 書き込み中に失敗した場合は旧 CSV を復元します。復元できないときは、エラーに表示する `.jfr-backup-*` に未復元のファイルを残します。再変換する前に退避先と出力先の両方を確認してください。変換中の `.jfr-csv-*` と復元用の `.jfr-backup-*` は `pack` の対象外です。
 
-ヒープダンプ（`.hprof` / `.hprof.gz`）はアプリデータや資格情報を含むことがあるため、通常の `pack` から既定で除外します。意図的に回収するときだけ、承認済みの保管先・転送手段を確保し、`PERF_PACK_HPROF=true perf-metrics.sh pack` を使用してください。取得中のダンプは opt-in 時も除外されます。アーカイブやダンプを共有フォルダ・チケット・チャットへ添付しないでください。
+ヒープダンプ（`.hprof` / `.hprof.gz`）はアプリデータや資格情報を含むことがあるため、通常の `pack` から既定で除外します。意図的に回収するときだけ、承認済みの保管先・転送手段を確保し、`PERF_PACK_HPROF=true perf-metrics.sh pack` を使用してください。取得中のダンプは opt-in 時も除外されます。アーカイブやダンプを共有フォルダー・チケット・チャットへ添付しないでください。
 
 
 JBoss を止めると、JFR の記録は `perf/jfr/perf_<pid>_<日時>.jfr` に書き出されます。
@@ -154,7 +154,7 @@ perf/ ディレクトリ (または pack の tar、perf/ を zip にまとめた
 **既定の対話モード (引数なしで実行 / `New-PerfMetricsReport.bat` をダブルクリック)**:
 
 `report\New-PerfMetricsReport.bat` / `report\New-PerfMetricsReport.ps1` と同階層の `report\input` に zip を配置して引数なしで実行すると、
-レポートとして出力可能な zip のみを自動認識し、フォルダ・コンテナ・サービス (件数)・計測期間入りの選択ダイアログを表示します (複数選択可)。
+レポートとして出力可能な zip のみを自動認識し、フォルダー・コンテナ・サービス (件数)・計測期間入りの選択ダイアログを表示します (複数選択可)。
 選択した zip に対し、続けて出力条件ダイアログで `-LatestPerService` (サービスごとのタスク数が 6 のため既定 6 件)・`-Service` (複数選択可)・
 `-MaxRows` (既定 200000 から増やすか)・項目説明書 (`-NoItemGuide`、既定は作成しない)・
 サマリーの「追加を推奨するメトリクス」欄 (`-NoRecommendedMetrics`、既定は出力しない)・時刻範囲 (`-From` / `-To`)・
@@ -268,7 +268,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
 | `-UseRecordedTime` | 時刻を PC のタイムゾーンに換算せず、コンテナで記録した時刻のまま表示する |
-| `-ConvertJfr` / `-JavaPath` | `perf/jfr/` の `.jfr` を PC の JDK 17 以降で一時フォルダーに変換し、収集済みの CSV より優先して使う。入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.6 のものと一致するときだけ実行する |
+| `-ConvertJfr` / `-JavaPath` | `perf/jfr/` の `.jfr` を PC の JDK 17 以降で一時フォルダーに変換し、収集済みの CSV より優先して使う。入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.7 のものと一致するときだけ実行する |
 | `-MaxRows` | 1 シートの最大行数 (既定 200000) |
 | `-Title` / `-Open` | タイトル / 作成後に Excel で開く |
 | `-ChartTimeUnit` | グラフ横軸 (時間軸) の目盛り間隔 (`auto` = 既定・自動 / `1h` = 1時間単位 / `3h` = 3時間単位 / `6h` = 6時間単位 / `12h` = 12時間単位。長期間で目盛りが過密になる場合は目盛りの間隔だけを広げ、実際の間隔をシート冒頭に記載。データは元の計測間隔のまま描画。グラフは常に 1 列レイアウト (既定 18 列幅) で出力し、`1h` 指定時や対象期間が 24 時間を超える場合は期間に応じて横幅を 22〜36 列へさらに広げ、横軸に縦の目盛り線を追加する) |
@@ -305,7 +305,7 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 | サービス間比較（フロント / バック） | 冒頭にそのコンテナの **概要（要旨）・雑感**。ECS サービス (intra-web / intra-api / inter-api / sf-api) ごとの **タスクの平均・中央値** と **相対値** (= 値 ÷ 基準。基準 = そのコンテナの全サービスの値の平均で、各サービスを同じ重みで扱う)・最大 ÷ 最小。相対値 1.5 倍以上・0.67 倍以下を濃く、1.2 倍以上・0.83 倍以下を薄く表示 |
 | タスク比較（コンテナ・サービス） | 冒頭にそのコンテナ・サービスの **概要（要旨）・雑感**。サービス内のタスクごとの値 (開始の古い順) と平均・中央値・最小・最大・ばらつき (CV)。中央値から 50% 以上離れた値を濃く、20% 以上を薄く表示 |
 | タスク一覧 | 全タスクの値・所見の件数・評価 (オートフィルター付き) と、タスクごとのブックへのリンク |
-| 所見一覧・凡例 | 全タスクの ■ 要対応・▲ 注意 の所見 / 見方・指標の一覧 (求め方・向き・下限)・元のブック |
+| 所見一覧・凡例 | 全タスクの ■ 要対応・▲ 注意の所見 / 見方・指標の一覧 (求め方・向き・下限)・元のブック |
 
 概要の件数は個別レポート単位です。同一 ECS タスクでもフロントとバックはそれぞれ 1 件と数えます。「要対応あり」と「注意のみ」は重複しません。指標別の分母はその指標を取得できたレポートの件数で、値の無いレポートは除きます。推定結果を含まない旧レポートも比較できます。
 
@@ -361,14 +361,30 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 - **前後比較の条件 (3.12.1)**: 既定では取得時の `<ファイル名>.meta.tsv` で同一タスク・コンテナ・JVM起動・試験・取得条件（`live` / `all`）を確認できた場合にだけ比較します。方法2の `perf-leak.sh` をコピーし、`LEAK_OUT=<対象のperf/leak>`、`LEAK_TRIAL_ID=<試験ごとに一意なID>`、`LEAK_PHASE=before` または `after` を付けて `sh perf-leak.sh histo` または `sh perf-leak.sh heapdump` を実行できます。来歴付き取得はコンテナメタデータ v4・curl・jq・対象プロセスの /proc の読み取りを利用します。ダンプの取得結果の検証に gzip を使います。ファイルとメタデータは組で保管してください。
   - 来歴未記録の既存ファイルは既定で単一時点のみです。手元で同一 JVM・試験・取得条件を確かめた旧データに限り、CLI の `-MemoryLeakAnalysis -TrustLeakSnapshots` で同種の比較を許可できます。メタデータ不正・不一致や逆転した時刻を上書きするオプションではありません。異種のスコア統合は来歴の一致と前後それぞれ5分以内の取得を確認した場合だけです。
   - `perf/` と `perf/leak/` はともに調べます。未ラベルの既存ファイルを明示許可で比較する場合、時刻は来歴・HPROFのUTC・ファイル名の日時（記録時オフセット）・mtime の優先順です。信頼できる取得時刻のないファイルを暗黙で前後に当てはめません。
-  - ヒストグラムは末尾 Total と各行の合計を検証します。HPROF もレコード境界・終端・gzipの完全性を検証します。比較できない入力はシートに理由を表示し、定量判断に使用しません。HotSpot 固有の複数メンバー gzip は PowerShell 7 を推奨します。Windows PowerShell 5.1 で処理できない場合は、信頼できる gzip 実装で全メンバーを検証・展開した .hprof を使用してください。
+  - ヒストグラムは末尾 Total と各行の合計を検証します。HPROF もレコード境界・終端・gzipの完全性を検証します。比較できない入力はシートに理由を表示し、定量判断に使用しません。HotSpot が書く複数メンバーの gzip も、Windows PowerShell 5.1・PowerShell 7 のどちらでも全メンバーを読み、メンバーごとに CRC32 と長さを確かめます (3.12.11)。
   - HPROF の浅いサイズ/保持サイズは JVM の配置を仮定した推定。ヒストグラムのバイト数と直接比較しません。ストリーミングモードでは実測していない到達可能量・保持量を空欄/未計測とし、詳細モードとの保持差分は出さないようにしています。Static の共有参照はどちらか一方に保持を帰属させません。
 - **「メモリリーク分析」シートの内容**:
-  - **総合判定・分析サマリー / 検出・分析対象ファイル一覧**: 総合判定 (`■ リーク疑い（高）` / `▲ 要確認（増加傾向）` / `○ 顕著な増加なし` / `単一時点分析（前後比較なし）`) とヒープ全体の前後増減・使用ファイル・警告。
+  - **総合判定・分析サマリー / 検出・分析対象ファイル一覧**: 総合判定 (`■ リーク疑い（高）` / `▲ 要確認（中）` / `● 軽微な増加（参考）` / `○ 顕著な増加なし` / `単一時点分析（前後比較なし）`) とヒープ全体の前後増減・使用ファイル・警告。
   - **メモリリーク疑い候補（プログラム・クラスファイル特定）**: ヒストグラム差分とヒープダンプ解析を統合スコア化し、業務アプリ / ミドルウェア / JDK を分類してソースクラス (`OuterClass`・`.java` 推定) や保持元 Static フィールド・GC ルート参照経路を提示します。
   - **プログラム（ソースクラス）・パッケージ別 増加集計 / クラス別ヒストグラム前後比較**: 無名クラス・インナークラス (`$1`・`$$Lambda` 等) をソースクラス単位へ集約し、パッケージ別・クラス別のインスタンス数とバイト数の前後差分を表示します (複数 ClassLoader にまたがる同名クラス行も正しく合算)。
   - **ヒープダンプ解析（HPROF 1.0.2 / `.hprof.gz` 対応）**: 強参照グラフから Cooper-Harvey-Kennedy 法の Dominator Tree を構築し、保持サイズ (Retained Size) 上位オブジェクト・Static フィールド保持元・GC ルートからの最短参照経路 (`Path to GC Roots`)・増加クラスの直接参照元 (`クラス.フィールド`)・肥大化コレクション (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等のテスト前後要素数増減)・ClassLoader / 重複ロードクラスを抽出します (`WeakReference` / `SoftReference` の弱参照を除外しつつ `ThreadLocalMap$Entry.value` の強参照リークは維持)。250 万オブジェクト超の巨大ヒープダンプではメモリ上限付きのストリーミング解析モードへ自動切替します。
   - **サマリー・比較サマリー・項目説明書との連携**: 対象コンテナのサマリーに「メモリリーク分析結果（ヒストグラム・ヒープダンプ）」と所見・次の一手を追加し、複数タスクの比較サマリーにも「メモリリーク分析結果（対象コンテナ一覧）」を掲載します (`-SummaryFrom` の再出力でも保持)。項目説明書にも全セクション・全列の説明を収録します。
+
+**収集器 3.3.7・レポート 3.12.11 の修正 (2026-12-22)**
+
+- **壊れた終了時ダンプ (収集器)**　3.3.6 は、同じ PID のリポジトリのチャンクがあるだけで、壊れた `perf_<pid>_*.jfr` を読み飛ばしていました。そのチャンクが別の完全な終了時ダンプに含まれている (= 集計に使わない) ときは置き換えにならず、壊れたダンプの JVM の分が黙って欠けます。集計に使うチャンクが残っていて、JVM の起動時刻も矛盾しないときだけ読み飛ばし、それ以外は変換を中止 (終了コード 3) して既存の CSV を残します。変換プログラムが変わったため、`-ConvertJfr` の許可リストに新しい SHA-256 を足しました (3.3.6 までのものも残します)。
+- **起動コマンドの URL のパスワード (エントリポイント)**　起動時のログに出す JBoss の引数でも、`jdbc:mysql://app:S3cret@db:3306/app` のような URL のユーザー情報を伏せます。
+- **負荷と表示 (収集器)**　④ の `VM.flags` は 14 回の awk ではなく 1 回の走査で読み、③ の上位プロセスは伏せ字にした後のコマンドラインを二重に処理しません。`status` は、見出しだけの CSV の「最終行の時刻」を `timestamp` ではなく `-` と表示します。
+- **ヒープダンプの gzip (レポート)**　HotSpot の `jcmd GC.heap_dump -gz=1` は、複数のメンバーをつないだ gzip を書きます。Windows PowerShell 5.1 の GZipStream は最初のメンバーで終わるため、読み取りを自前にし、どちらの PowerShell でも全メンバーを読んで、メンバーごとに CRC32 と長さを確かめます。
+- **大文字と小文字だけが違うクラス (レポート)**　難読化したクラス (`a.b.C` と `a.b.c` など) を、メモリリーク分析が 1 つのクラスとして数え、一方を候補から落としていました。別のクラスとして扱います。疑いの度合いが同じ候補は名前の順に並べます (以前は、同じ入力でも作るたびに順番が変わることがありました)。
+- **メモリリーク調査のサンプル perf-leak.sh (レポート)**　定期取得のループが付けた停止時の処理が、最初の 1 回の取得の後に消えていました。`stop` しても、次の取得を待つ `sleep` と状態のファイル (perf-leak.pid) が残ります。取得の処理をサブシェルにして、ループの処理が残るようにしました。`PERF_LEAK_HEAPDUMP_AT` は指定した順番によらず判定します。
+- **zip の展開 (レポート)**　zip の中に Windows で使えない文字を含む名前があると、その zip の全体が展開できませんでした。その項目だけを飛ばします。展開に失敗したときの一時フォルダーも消します。
+- **ヒープの見積もり (レポート)**　`-Xms` = `-Xmx` でも、使っていないページの分は RSS に含まれません。RSS が最大ヒープを下回るときに、ヒープ以外の量が負になってコンテナの memory の推奨値が小さく出ていました。最大ヒープまで使った場合の量で評価します。GC の種類は、cpu_env.csv・jcmd に無くても JFR・jstat の GC の名前から判定します。
+- **値の無いときの文 (レポート)**　取得できなかった値を 0 として「0 件」「最大は 0%」などと書いていた所を、書かないか「－」にしました。個別レポートと比較サマリーの DB 接続の待ち・保持時間・取得失敗も、取得できた値だけを書きます (以前は「最大待ち時間 － ms」「失敗 － 件」)。「要対応・注意の項目はありません」は、メモリリーク分析の所見を足した後に判定します。
+- **同じ PowerShell で別の 3.12.11 を実行した後 (レポート)**　読み込み済みの C# の型を版の番号だけで見分けていたため、番号が同じで中身が違うスクリプトを同じウィンドウで続けて実行すると、途中で失敗しました。ソースの長さも確かめ、開き直しを案内して止めます。
+- **②JVM統計（JFR）の列の順番 (レポート)**　「メモリ（MB）」の見出しが NIO バッファをはさんで 2 か所に分かれていたため、NMT の予約・コミットを前に移して続けました (値は同じです)。
+- **文言 (レポート)**　「17 本 でした」「期間が 約 9 分」のような余分な空白を、値をつないで作る文でも取り除きます。次の一手は「最大ヒープを 1,024 → 1,536 MB にする (-Xms も同じ値にする。目標: …)」のように、変える項目と値が先に分かる文にしました。シート名は「」で囲みます。メモリリーク分析の「浅い増加 (MB)」「保持増加 (MB)」は「浅いサイズの増加 (MB)」「保持サイズの増加 (MB)」に、本文の Before / After は「テスト前」「テスト後」にしました。比較サマリーの所見で「下の「詳細分析…」」とあるのは、そのブックに無い表のことなので「タスクごとのブックの「詳細分析…」」にしました。
+- **処理時間 (レポート)**　サマリーなどの表・見出し・行の高さ・比較用の情報 (JSON)・散布図の系列を書く処理を埋め込みの C# にし、オブジェクトの作成を速い書き方にしました。6 タスク分のデータで 3.12.10 の 18.5 秒 → 14.1 秒です (Linux・PowerShell 7.4、5 回の中央値。項目説明書と比較サマリーを含む)。文言と列の順番を除き、シートとグラフの内容は変わりません (変更の前後で全部品を比べました)。
 
 **収集器 3.3.6・レポート 3.12.10 の修正 (2026-12-20、別の AI のレビュー指摘への対応)**
 
@@ -692,6 +708,7 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 | 2026-12-13 の確認 (Windows 11、レポート 3.11.0) | 「メモリリーク調査 (3.11.0)」(2-5) の追加のあと。`test_report_overview.py` に 2 件 (`-MemoryLeakGuide` で、サマリーの兆候 (ヒープの増加 = リークの疑い・ファイル記述子の増加 = 要確認) と必要なメトリクスの優先度・次の一手・「メモリリーク調査」シート (このタスクの値を入れたコマンド・方法 1 の断片・方法 2 の全文を `sh -n`・等幅の書式)・項目説明書に説明の無い項目が無いこと。`-MemoryLeakGuide` なしでは何も足さないこと・増えていないデータでは「兆候なし」)、`Test-PerfInteractive.ps1` に 9 件 (出力条件画面の「10. メモリリーク調査の追記」の既定値・選択・戻るボタン) を追加。サンプルのシェルは、UBI 9 の rootfs の Red Hat OpenJDK 21 でメモリリークするテスト用の JVM に対して動かし、生成したシートの B 列から取り出したコードが確かめたファイルとバイト単位で同じことも確かめた。方法 1 を当てた perf-metrics.sh の写しで `perf_unit_test.sh` 300 件、方法 2 の 4 行を足したエントリポイントで `perf_hook_test.sh` 153 件が、元のものと同じく全件 PASS | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **56 件 OK**・`Test-PerfInteractive.ps1` **PASS 138 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` 10 件 OK (いずれも Windows PowerShell 5.1・PowerShell 7.7 とも)・`check_report_script.py` OK。6 つを同時に流した最初の全体実行は PC のメモリ不足で `Test-PerfMetricsReport.ps1`・`test_report_overview.py` が途中で止まったため、この 2 つは 1 本ずつ流し直した。収集側 (perf-metrics.sh)・エントリポイントは変更なし。Excel での確認・e2e は未実施 |
 | 2026-12-14 の確認 (Windows 11、レポート 3.12.0) | 「メモリリーク分析 (3.12.0)」(2-5) の追加のあと。`test_report_overview.py` に 2 件 (`-MemoryLeakAnalysis` でのヒストグラム + `.hprof` / `.hprof.gz` 複合解析・`before` / `after` 語順違いファイル名・特定コンテナのみ出力・`-MemoryLeakAnalysis` 無効時は未出力・WeakReference 除外と `ThreadLocalMap$Entry.value` 強参照検出・肥大化コレクション・重複 ClassLoader・比較サマリーおよび `-SummaryFrom` 再出力連携・項目説明書の説明漏れ 0 件・日時順フォールバック・逆転警告・単一時点分析・増加なし・ヒストグラム単独 `perf/`)、`Test-PerfInteractive.ps1` に 13 件 (zip 内ヒストグラム / ヒープダンプ検出・出力条件画面の「11. メモリリーク調査の実行」の既定値・検出件数表示・選択・戻るボタン) を追加。あわせて実機 JDK 17 の `jcmd GC.class_histogram` / `GC.heap_dump` 出力に対して詳細グラフ解析モードと大規模ヒープ向けストリーミング解析モードの両方を実測検証 | `Test-PerfMetricsReport.ps1` **PASS 149 / FAIL 0**・`test_report_overview.py` **70 件 OK** (JDK 17 の `test_b1_b2` は `JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF-8` で確認)・`Test-PerfInteractive.ps1` **PASS 151 / FAIL 0**・`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**・`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**・`test_csv_headers.py` **10 件 OK** (いずれも Windows PowerShell 5.1・PowerShell 7 とも)・`check_report_script.py` OK。収集側 (perf-metrics.sh)・エントリポイントは変更なし。Excel アプリ (`-Excel`) での確認・e2e は未実施 |
 | 2026-12-20 の確認 (Windows 11、レポート 3.12.9) | 「レポート 3.12.9 の修正」(2-5) のあと。`test_report_fixes_3129.py` に 5 件 (再起動をはさむ JFR の上位を期間の終わりの JVM で集計すること・メモリリーク調査のシートの設定名 `PERF_PACK_HPROF`・以前の版の型が残った PowerShell での案内・XML で使えない文字 (U+FFFE・U+FFFF)・Excel のセルの文字数の上限・C# にした行の走査が以前の PowerShell と同じ結果になること) を追加し、`Test-PerfInteractive.ps1` の、3.12.8 の文言変更 (初期選択 → 初期値) に追従していなかった期待値を直した。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付きで、作成したブックをすべて Excel で開いて修復が無いことも確認)。あわせて、変更前と変更後のレポート (試験データと 4 時間分のデータ) を部品ごとに比べ、意図した文言の変更以外は同じ XML になることを確認 | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` **74 OK** (5.1・7.7)、`Test-PerfInteractive.ps1` **PASS 157**、`Test-PerfSummaryRebuild.ps1` **PASS 27**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_fixes_3129.py` **5 OK**、ほかの Python の試験もすべて OK (5.1・7.7。`test/unit/test_leak_capture_guide.py` は Windows の Git Bash では Python の PID が sh から見えないため WSL で実行して OK) |
+| 2026-12-22 の確認 (Linux、収集器 3.3.7・レポート 3.12.11) | 「収集器 3.3.7・レポート 3.12.11 の修正」(2-5) のあと。`test_report_fixes_31211.py` を追加し、`perf_unit_test.sh`・`perf_hook_test.sh`・`test_leak_capture_guide.py`・`test_leak_hprof_integrity.py` に確認を足した。文言の変更に追従していなかった期待値を直した。試験は PowerShell 7.4・gawk・mawk で実行した。**未確認**: Windows PowerShell 5.1、Excel での表示 (`-Excel`)、WinForms の画面 (`Test-PerfInteractive.ps1`・`Test-PerfSummaryRebuild.ps1` は WinForms が無い Linux では途中で止まる。前者はパスの区切りなど Windows 前提の 10 項目も FAIL になるが、3.12.10 でも同じ項目)、実コンテナ (`test/e2e`) | `perf_unit_test.sh` **PASS 257 / FAIL 0**、`perf_hook_test.sh` **PASS 186 / FAIL 0**、`Test-PerfMetricsReport.ps1` **PASS 150 / FAIL 0**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_overview.py` **74 OK**、`test_report_fixes_31211.py` **7 OK**、ほかの Python の試験もすべて OK |
 | `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致・スレッドの用途の定義 (C# の ThreadGroup) が perf-metrics.sh の tgroup と同じ (3.9.2) | OK |
 
 レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒 (以前の版での計測)。
@@ -730,6 +747,7 @@ python .\test\report\test_report_overview.py powershell.exe
 python .\test\report\test_csv_headers.py powershell.exe
 $env:HPROF_TEST_POWERSHELL = 'powershell.exe'
 python .\test\report\test_report_calculation_regressions.py
+python .\test\report\test_report_fixes_31211.py
 ```
 
 ## 8. 未検証・制約

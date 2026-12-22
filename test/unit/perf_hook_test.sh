@@ -229,11 +229,13 @@ SS
   run_ep PERF_METRICS_ENABLED=false -- "$JH/bin/standalone.sh" \
     -Dpassword=fixture_mask_A01 -Dpasswd=fixture_mask_A02 -Dpassphrase=fixture_mask_A03 -Dsecret=fixture_mask_A04 -Dtoken=fixture_mask_A05 \
     -Dapikey=fixture_mask_A06 -Dapi_key=fixture_mask_A07 -Dapi-key=fixture_mask_A08 -Dcredential=fixture_mask_A09 \
-    --db-token fixture_mask_A10 '-Dapp.secret="fixture quoted value"' -Dempty.password= '-Dempty.dq=""' "-Dempty.sq=''" '-Djdbc.url=jdbc:mysql://db/app?password=fixture_mask_A11' -p 8080
+    --db-token fixture_mask_A10 '-Dapp.secret="fixture quoted value"' -Dempty.password= '-Dempty.dq=""' "-Dempty.sq=''" '-Djdbc.url=jdbc:mysql://db/app?password=fixture_mask_A11' '-Dreport.url=jdbc:mysql://fixture_user:fixture_mask_A12@db:3306/app' -p 8080
   # Use fixture strings that cannot collide with the random mktemp suffix in the executable path.
   EXEC_LINE=$(grep 'preflight OK\. starting:' <<<"$OUT" || true)
   check "9 語幹・--db-token・引用符付き秘匿値・URL 内秘匿値 (NC-01) を **** で伏せ、-p 8080 と空値/空引用符は保持" \
     '[ -n "$EXEC_LINE" ] && ( for v in fixture_mask_A{01..11} "fixture quoted value"; do grep -qF "$v" <<<"$EXEC_LINE" && exit 1; done; true ) && grep -qF -- "-Dpassword=****" <<<"$EXEC_LINE" && grep -qF -- "--db-token ****" <<<"$EXEC_LINE" && grep -qF -- "-Dempty.password=" <<<"$EXEC_LINE" && ! grep -qF -- "-Dempty.password=****" <<<"$EXEC_LINE" && grep -qF -- "-Dempty.dq=\"\"" <<<"$EXEC_LINE" && grep -qF -- "-Dempty.sq=''''''" <<<"$EXEC_LINE" && grep -qF -- "password=****" <<<"$EXEC_LINE" && grep -qF -- "-p 8080" <<<"$EXEC_LINE"'
+  check "鍵の名前が無い URL のユーザー情報 (://ユーザー:秘密@) も伏せ、ホストとパスは残す" \
+    '! grep -qE "fixture_mask_A12|fixture_user" <<<"$EXEC_LINE" && grep -qF -- "-Dreport.url=jdbc:mysql://****:****@db:3306/app" <<<"$EXEC_LINE"'
   rm -rf "$R"
 
   echo "  [15] 回帰: -Djboss.server.log.dir の後勝ち評価 (JAVA_OPTS vs 引数) と PRESERVE_JAVA_OPTS+PERF_JFR=false"
