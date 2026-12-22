@@ -118,7 +118,7 @@ diff --git a/docker/base/perf-metrics.sh b/docker/base/perf-metrics.sh
 new file mode 100755
 --- /dev/null
 +++ b/docker/base/perf-metrics.sh
-@@ -0,0 +1,3981 @@
+@@ -0,0 +1,3990 @@
 +#!/bin/sh
 +# =============================================================================
 +# perf-metrics.sh
@@ -264,7 +264,9 @@ new file mode 100755
 +#        ④ のプローブ JVM にヒープの上限 (-Xmx32m)。pack の終了コード 4 の説明
 +# 3.3.7: JFR 変換で壊れた終了時ダンプを読み飛ばす前に未処理のリポジトリチャンクの存在を確かめる。
 +#        cpu_env の VM.flags 抽出を 1 回の awk に集約し、proctop の重複マスクを削減。status でヘッダのみの CSV を "-" 表示にする
-+PERF_METRICS_VERSION="3.3.7"
++# 3.3.8: 起動ログの「mid/current/perf から辿れます」を、出力先がタスク専用ディレクトリ (mid/<LOG_ID>/perf) のときだけ出す。
++#        status の JFR の件数に、記録中の JVM の 0 バイトの終了時の書き出し先を含めず別に示す
++PERF_METRICS_VERSION="3.3.8"
 +
 +# --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 +: "${PERF_METRICS_ENABLED:=false}"
@@ -1138,7 +1140,11 @@ new file mode 100755
 +    pm_banner_line "======================================================================"
 +    pm_banner_line " 性能試験用メトリクス収集: 有効  (perf-metrics.sh ${PERF_METRICS_VERSION} / PERF_METRICS_ENABLED=true)"
 +    pm_banner_line " 出力先 : ${PM_OUT}"
-+    pm_banner_line "          (${PM_OUT_NOTE}。最後に起動したタスクは mid/current/perf から辿れます)"
++    # mid/current から辿れるのは、出力先がタスク専用ディレクトリ (mid/<LOG_ID>/perf) のときだけ
++    case "${PM_OUT}" in
++        */mid/*/perf) pm_banner_line "          (${PM_OUT_NOTE}。最後に起動したタスクは mid/current/perf から辿れます)" ;;
++        *) pm_banner_line "          (${PM_OUT_NOTE})" ;;
++    esac
 +    pm_banner_line " ① jboss-cli : ${PERF_CLI_INTERVAL} 秒間隔$(_pm_off cli)  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM"
 +    pm_banner_line " ② jstat     : ${PERF_JSTAT_INTERVAL} 秒間隔$(_pm_off jstat)  ヒープ・GC・GC 原因・セーフポイント   jcmd: ${PERF_JCMD_INTERVAL} 秒間隔$(_pm_off jcmd)  (${_pm_jc})"
 +    pm_banner_line "    JFR       : ${PM_JFR_NOTE}"
@@ -3855,7 +3861,10 @@ new file mode 100755
 +        printf '    %-24s %8s  %s\n' "$(basename "${_pm_f}")" "${_pm_lines}" "${_pm_lt}"
 +    done
 +    if [ -d "${PM_JFR_DIR:-${PM_OUT}/jfr}" ]; then
-+        echo "  JFR: $(find "${PM_JFR_DIR:-${PM_OUT}/jfr}" -name '*.jfr' -type f 2>/dev/null | wc -l | tr -d ' ') ファイル ($(du -sh "${PM_JFR_DIR:-${PM_OUT}/jfr}" 2>/dev/null | cut -f1))"
++        # 0 バイトの .jfr は、記録中の JVM が終了時に書き込む予定のファイル (中身はまだ repo/ のチャンク)
++        _pm_jn="$(find "${PM_JFR_DIR:-${PM_OUT}/jfr}" -name '*.jfr' -type f -size +0c 2>/dev/null | wc -l | tr -d ' ')"
++        _pm_j0="$(find "${PM_JFR_DIR:-${PM_OUT}/jfr}" -name '*.jfr' -type f -size 0 2>/dev/null | wc -l | tr -d ' ')"
++        echo "  JFR: ${_pm_jn} ファイル$([ "${_pm_j0:-0}" -gt 0 ] 2>/dev/null && printf ' (ほかに記録中の JVM の終了時の書き出し先 (0 バイト) %s)' "${_pm_j0}") ($(du -sh "${PM_JFR_DIR:-${PM_OUT}/jfr}" 2>/dev/null | cut -f1))"
 +    fi
 +    if [ -s "${PM_OUT}/cpu_env.csv" ]; then
 +        echo "  ④ ActiveProcessorCount: $(awk -F, '$5 == "result" { r = $6 } END { gsub(/"/, "", r); print r }' "${PM_OUT}/cpu_env.csv")  (詳細: perf-metrics.sh cpu-check)"

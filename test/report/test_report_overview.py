@@ -623,7 +623,7 @@ class ReportOverview(unittest.TestCase):
         for path in summaries:
             text = "\n".join(read_sheets(path)["サマリー"].values())
             self.assertIn("待ち件数が不明", text)
-            self.assertNotIn("期間の待ち 0 件", text)
+            self.assertNotIn("期間中の待ち 0 件", text)
 
     def test_comparison_uses_each_tasks_own_limits(self):
         root = self.out.parent / "different-limits"
