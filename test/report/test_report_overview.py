@@ -1108,7 +1108,7 @@ class ReportOverview(unittest.TestCase):
         gc_sh = sheets["②GC（JFR）"]
         self.assertIn("jvm_start_ms", gc_sh.values())
         summary_txt = "\n".join(sheets["サマリー"].values())
-        self.assertIn("1 行で jvm_start_ms が空欄", summary_txt)
+        self.assertIn("1 行で jvm_start_ms (JVM の起動時刻) が空欄です", summary_txt)
         # Two active JVM segments: 6 * 150 MB = 900 MB over 2 * 30 s = 60 s -> 約 15 MB/秒 (NOT diluted by 3600s downtime or +800 MB blank row)
         self.assertIn("約 15 MB/秒", summary_txt)
         self.assertIn("合計 900 MB ÷ 60 秒", summary_txt)
@@ -1839,7 +1839,7 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("最大ヒープ 5,460 MB (構成の前提の -Xmx5460m。メトリクスに最大ヒープがありません)", text)
         self.assertIn("コンテナのメモリ 8,192 MiB (コンテナ定義の memory (構成の前提。", text)
         # overview row and the RDS Proxy / Aurora wording in the DB pool analysis
-        self.assertIn("・ECS: intra-api（イントラAPI） サービスのバックコンテナ。タスク 8 vCPU (8,192 ユニット) / 20,480 MiB (20 GiB)", text)
+        self.assertIn("・ECS: intra-api（イントラAPI）サービスのバックコンテナ。タスク 8 vCPU (8,192 ユニット) / 20,480 MiB (20 GiB)", text)
         self.assertIn("・DB: RDS Proxy (アプリ DB・インフラ DB とも同じエンドポイント) → Aurora Serverless v2 (MySQL 8.4.7 互換)", text)
         self.assertIn("接続先は RDS Proxy のエンドポイント (アプリ DB・インフラ DB 共通) → Aurora Serverless v2 (MySQL 8.4.7 互換) のライター (AZ3) です (構成の前提)。", text)
         self.assertIn("IdleClientTimeout (既定 1,800 秒 = 30 分)", text)
@@ -1885,21 +1885,21 @@ class ReportOverview(unittest.TestCase):
         self.assertFalse(digest["premise"]["Enabled"])
 
     def test_3100_any_ecs_conflict_disables_ecs_premise(self):
-        """3.10.0: when one ECS value in the metrics differs from the premise (here the container memory 4,096 MiB vs 8,192 MiB),
+        """3.10.0: when one ECS value in the metrics differs from the premise (here the container memory 6,144 MiB vs 8,192 MiB),
         the task does not follow the premise, so no ECS premise value is used (not even the task cpu that the metrics lack);
-        the heap premise is checked on its own and still fills the missing max heap."""
+        the heap premise is checked on its own and still fills the missing max heap (it fits in the measured memory)."""
         files = self._premise_minimal_files()
-        files["perf_meta.csv"] = ("category,key,value", [("ecs", "container.Limits.Memory", "4096"), ("perf", "utc_offset", "+0900")])
+        files["perf_meta.csv"] = ("category,key,value", [("ecs", "container.Limits.Memory", "6144"), ("perf", "utc_offset", "+0900")])
         sheets, digest = self._premise_task("premise-conflict", "back", "intra-api", files)
         rows = self._premise_rows(sheets["サマリー"])
         self.assertEqual("メトリクス（前提と異なる）", rows["このコンテナ (バック) の memory"][2])
-        self.assertEqual("4,096 MiB (perf_meta.csv)", rows["このコンテナ (バック) の memory"][1])
+        self.assertEqual("6,144 MiB (perf_meta.csv)", rows["このコンテナ (バック) の memory"][1])
         for item in ("タスクの cpu", "タスクの memory", "このコンテナ (バック) の cpu", "ほかのコンテナ"):
             self.assertEqual("－", rows[item][2], item)
         self.assertNotIn("share", digest["metrics"])
         self.assertEqual("取り分が不明 (実測から算出)", digest["eval"]["cpuv"])
         self.assertNotIn("タスクの cpu", digest["eval"]["preused"])
-        self.assertEqual(4096, digest["ana"]["Heap"]["MemLim"])
+        self.assertEqual(6144, digest["ana"]["Heap"]["MemLim"])
         self.assertEqual(5460, digest["metrics"]["xmx"])
         self.assertIn("このコンテナ (バック) の memory (前提 8,192 MiB)", digest["eval"]["prediff"])
 

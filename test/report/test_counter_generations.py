@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as work:
         overview = "\n".join(" ".join(r) for r in summary)
         assert "再起動した可能性" in overview, overview
         assert any("Young GC 回数" in r and "150" in r and any("33.3 ms" in c for c in r) for r in summary), summary
-        assert "平均処理時間は 「default-server / http / default」40.0 ms" in overview, overview
+        assert "平均処理時間は「default-server / http / default」40.0 ms" in overview, overview
         assert "累計値のリセットを 1 区間検出" in overview, overview
         http = sheet("xl/worksheets/sheet3.xml")
         reset = next(row for row in http if len(row) == 10 and row[7] == "150")
