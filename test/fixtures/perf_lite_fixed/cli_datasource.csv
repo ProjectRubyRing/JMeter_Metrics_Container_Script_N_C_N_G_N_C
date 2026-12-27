@@ -1,0 +1,17 @@
+timestamp,ds_name,ds_type,jndi_name,InUseCount,ActiveCount,IdleCount,AvailableCount,min_pool_size,max_pool_size,WaitCount,BlockingFailureCount,AverageBlockingTime,AverageUsageTime,AverageGetTime,MaxWaitTime,CreatedCount,TimedOut,XARollbackCount
+2026-10-25T03:32:00+0900,"APP_JDS",xa,"java:/jdbc/APP_JDS",3,4,1,12,2,15,0,0,2,82,51,5,4,0,0
+2026-10-25T03:32:01+0900,"INF_JDS",xa,"java:/jdbc/INF_JDS",4,8,4,11,2,15,0,0,1,38,45,1,8,0,0
+2026-10-25T03:32:05+0900,"APP_JDS",xa,"java:/jdbc/APP_JDS",4,4,0,11,2,15,0,0,2,82,46,5,4,0,0
+2026-10-25T03:32:05+0900,"INF_JDS",xa,"java:/jdbc/INF_JDS",3,8,5,12,2,15,0,0,1,36,38,2,8,0,0
+2026-10-25T03:32:10+0900,"APP_JDS",xa,"java:/jdbc/APP_JDS",3,4,1,12,2,15,0,0,1,81,37,5,4,0,0
+2026-10-25T03:32:10+0900,"INF_JDS",xa,"java:/jdbc/INF_JDS",4,8,4,11,2,15,0,0,1,36,34,2,8,0,0
+2026-10-25T03:32:15+0900,"APP_JDS",xa,"java:/jdbc/APP_JDS",3,4,1,12,2,15,0,0,1,81,33,5,4,0,0
+2026-10-25T03:32:15+0900,"INF_JDS",xa,"java:/jdbc/INF_JDS",4,8,4,11,2,15,0,0,1,35,32,2,8,0,0
+2026-10-25T03:32:21+0900,"APP_JDS",xa,"java:/jdbc/APP_JDS",4,4,0,11,2,15,0,0,1,81,29,5,4,0,0
+2026-10-25T03:32:21+0900,"INF_JDS",xa,"java:/jdbc/INF_JDS",3,8,5,12,2,15,0,0,1,35,28,2,8,0,0
+2026-10-25T03:32:26+0900,"APP_JDS",xa,"java:/jdbc/APP_JDS",3,4,1,12,2,15,0,0,1,81,28,5,4,0,0
+2026-10-25T03:32:26+0900,"INF_JDS",xa,"java:/jdbc/INF_JDS",3,8,5,12,2,15,0,0,1,35,24,2,8,0,0
+2026-10-25T03:32:30+0900,"APP_JDS",xa,"java:/jdbc/APP_JDS",4,4,0,11,2,15,0,0,1,81,25,5,4,0,0
+2026-10-25T03:32:30+0900,"INF_JDS",xa,"java:/jdbc/INF_JDS",3,8,5,12,2,15,0,0,1,35,24,2,8,0,0
+2026-10-25T03:32:35+0900,"APP_JDS",xa,"java:/jdbc/APP_JDS",0,4,4,15,2,15,0,0,1,81,25,5,4,0,0
+2026-10-25T03:32:35+0900,"INF_JDS",xa,"java:/jdbc/INF_JDS",0,8,8,15,2,15,0,0,1,35,23,2,8,0,0

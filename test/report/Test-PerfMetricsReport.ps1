@@ -361,7 +361,12 @@ function Test-Excel([string]$path) {
         # print layout of the chart sheet: only the manual page breaks of the report (an automatic break = a chart cut in two)
         try { $hb = $wb.Worksheets.Item(2).HPageBreaks; $auto = 0; for ($i = 1; $i -le $hb.Count; $i++) { if ($hb.Item($i).Type -ne -4135) { $auto++ } } } catch { $auto = -1 }
         $wb.Close($false)
-    } finally { $xl.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl) }
+    } finally {
+        # Excel ends only when every reference is gone (workbook, sheets, page breaks): without the collection one hidden Excel (about 250 MB)
+        # per workbook stays until the end of the test and the PC runs out of memory
+        $xl.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl)
+        $hb = $null; $wb = $null; $xl = $null; [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect()
+    }
     $after = @(Get-ChildItem -Path $env:TEMP -Filter 'error*.xml' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     return [pscustomobject]@{ Sheets = $n; Repaired = (@($after | Where-Object { $before -notcontains $_ }).Count -gt 0); AutoBreaks = $auto }
 }

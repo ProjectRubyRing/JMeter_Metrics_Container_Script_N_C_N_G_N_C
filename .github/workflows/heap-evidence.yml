@@ -61,6 +61,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python test/report/test_report_fixes_31214.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python test/report/test_report_fixes_3130.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   collector:
     runs-on: ubuntu-latest
     steps:
@@ -78,3 +80,4 @@ jobs:
       - run: python3 test/report/test_report_fixes_31212.py
       - run: python3 test/report/test_report_fixes_31213.py
       - run: python3 test/report/test_report_fixes_31214.py
+      - run: python3 test/report/test_report_fixes_3130.py

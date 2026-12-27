@@ -1,0 +1,8 @@
+2026-10-25T03:31:37+0900 INFO,collector starting: interval=5s output=/mnt/logs/front/logs/intra-web/mid/0f1e2d3c4b5a69788796a5b4c3d2e1f0/perf
+2026-10-25T03:31:39+0900 INFO,JBoss process found: pid=192
+2026-10-25T03:31:39+0900 INFO,JBoss CLI controller resolved: controller=remote+http://127.0.0.1:9990 source=default
+2026-10-25T03:31:41+0900 INFO,JVM information written: file=/mnt/logs/front/logs/intra-web/mid/0f1e2d3c4b5a69788796a5b4c3d2e1f0/perf/jvm_info.txt
+2026-10-25T03:31:42+0900 INFO,JBoss CLI started: pid=593
+2026-10-25T03:32:00+0900 INFO,jstat -gc started: pid=4241 formatter_pid=4239
+2026-10-25T03:32:40+0900 ERROR,JBoss process exited: pid=192
+2026-10-25T03:32:40+0900 ERROR,collector stopped abnormally: rc=1

@@ -1837,7 +1837,7 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("取り分 = コンテナ定義の cpu 3,800 ユニット (構成の前提の 3.711 vCPU。", text)
         self.assertIn("ほかのコンテナ (構成の前提: フロント 3.711 vCPU / 8,192 MiB) の cpu 3,800 ユニットと合わせて 7.42 vCPU", text)
         self.assertIn("最大ヒープ 5,460 MB (構成の前提の -Xmx5460m。メトリクスに最大ヒープがありません)", text)
-        self.assertIn("コンテナのメモリ 8,192 MiB (コンテナ定義の memory (構成の前提。", text)
+        self.assertIn("コンテナのメモリ 8,192 MiB (コンテナ定義の memoryReservation = 予約量 (構成の前提。", text)
         # overview row and the RDS Proxy / Aurora wording in the DB pool analysis
         self.assertIn("・ECS: intra-api（イントラAPI）サービスのバックコンテナ。タスク 8 vCPU (8,192 ユニット) / 20,480 MiB (20 GiB)", text)
         self.assertIn("・DB: RDS Proxy (アプリ DB・インフラ DB とも同じエンドポイント) → Aurora Serverless v2 (MySQL 8.4.7 互換)", text)

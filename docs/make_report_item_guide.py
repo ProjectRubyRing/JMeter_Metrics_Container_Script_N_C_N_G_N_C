@@ -181,6 +181,7 @@ DESC = {
         'hu': 'ヒープの使用量。',
         'hc': 'ヒープの確保量 (committed)。',
         'hm': 'ヒープの上限 (-Xmx)。',
+        'hi': 'ヒープの初期の大きさ (-Xms)。軽量版の perf-metrics.sh の heap_init_bytes 列があるときだけ (3.13.0)。',
         'hp': 'ヒープ使用 ÷ 上限。',
         'nu': 'ヒープ以外 (メタスペース・コードキャッシュなど) の使用量。',
         'nc': 'ヒープ以外の確保量。',
@@ -442,6 +443,11 @@ DESC = {
         'cp': '区間の cgroup の CPU の周期 (CFS period) の数。',
         'ct': '区間に CPU の上限で止められた周期の数。',
         'ctm': '区間に CPU の上限で止められた時間。',
+        'pid': 'JBoss の JVM のプロセス ID。途中で変わったときは JBoss が再起動しています。軽量版の perf-metrics.sh の jboss_pid 列があるときだけ (3.13.0)。',
+        'cgv': 'cgroup の版 (1 / 2)。軽量版の perf-metrics.sh の列があるときだけ (下の 3 つも同じ、3.13.0)。',
+        'cgq': 'cgroup の CPU のクォータ (µs)。空欄は CPU の上限なし。クォータ ÷ 周期 = 使える CPU の上限 (コア)。',
+        'cgp': 'cgroup の CPU の周期 (µs)。',
+        'cgs': 'CPU の配分の比率で、上限ではありません。cgroup v1 は cpu.shares (コンテナ定義の cpu と同じ値)、v2 は cpu.weight の値です。',
     },
     '収集ログ': {
         'tm': '行の先頭の日時 (コンテナの時刻のまま)。',
@@ -529,7 +535,7 @@ CMP_RE = re.compile(r"\(CmpDef '([^']*)' '([^']*)' '([^']*)' '([^']*)' '([^']*)'
 def read_report():
     with open(REPORT, encoding='utf-8-sig') as f:
         src = f.read().replace('\r\n', '\n')
-    version = re.search(r"\$Version = '([^']+)'", src).group(1)
+    version = re.search(r"^\$Version = '([\d.]+)'", src, re.M).group(1)
     blocks = []
     for part in re.split(r"(?m)^\s*Write-Info '集計: ", src)[1:]:
         end = part.find("Put '")

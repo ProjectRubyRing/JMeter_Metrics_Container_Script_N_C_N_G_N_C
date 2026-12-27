@@ -327,9 +327,10 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
 | 項目 | 既定の前提 |
 |---|---|
 | 負荷分散 | ECS の AZ タスクバランシング (タスク配置戦略) と併用している ALB のターゲットグループは **ラウンドロビン** (画面で 最小未処理リクエスト・加重ランダム も選べる) |
-| イントラAPI (`intra-api`) / Salesforce API (`sf-api`) | ECS タスク 8,192 ユニット (8 vCPU)・20,480 MiB (20 GiB)。フロント・バックとも 3.711 vCPU (3,800 ユニット)・8 GiB・ヒープ `-Xms5460m -Xmx5460m` |
-| インターネットAPI (`inter-api`) / イントラWEB (`intra-web`) | ECS タスク 4,096 ユニット (4 vCPU)・16,384 MiB (16 GiB)。フロント・バックとも 0.996 vCPU (1,020 ユニット)・6 GiB・ヒープ `-Xms4096m -Xmx4096m` |
+| イントラAPI (`intra-api`) / Salesforce API (`sf-api`) | ECS タスク 8,192 ユニット (8 vCPU)・20,480 MiB (20 GiB)。フロント・バックとも 3.711 vCPU (3,800 ユニット)・メモリの予約量 (`memoryReservation`) 8 GiB・ヒープ `-Xms5460m -Xmx5460m` |
+| インターネットAPI (`inter-api`) / イントラWEB (`intra-web`) | ECS タスク 4,096 ユニット (4 vCPU)・16,384 MiB (16 GiB)。フロント・バックとも 0.996 vCPU (1,020 ユニット)・メモリの予約量 (`memoryReservation`) 6 GiB・ヒープ `-Xms4096m -Xmx4096m` |
 | ヒープの指定 | コンテナ内の OpenJDK 21 (Red Hat build) で `-Xms`・`-Xmx` として指定し、`-XX:MaxRAMPercentage` は使わない |
+| XA データソース (3.13.0) | `no-tx-separate-pool=true`。`cli_datasource.csv` に設定の列が無いとき (軽量版の perf-metrics.sh) だけ使う |
 | RDS Proxy | アプリ DB・インフラ DB とも同じ Proxy エンドポイントを使う |
 | DB | Aurora Serverless v2 (MySQL 8.4.7 互換)・グローバルデータベース。プライマリ (ap-northeast-1): リーダー (AZ1)・ライター (AZ3)・リーダー (AZ4)、セカンダリ (ap-northeast-3): リーダー |
 
@@ -369,6 +370,42 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
   - **プログラム（ソースクラス）・パッケージ別 増加集計 / クラス別ヒストグラム前後比較**: 無名クラス・インナークラス (`$1`・`$$Lambda` 等) をソースクラス単位へ集約し、パッケージ別・クラス別のインスタンス数とバイト数の前後差分を表示します (複数 ClassLoader にまたがる同名クラス行も正しく合算)。
   - **ヒープダンプ解析（HPROF 1.0.2 / `.hprof.gz` 対応）**: 強参照グラフから Cooper-Harvey-Kennedy 法の Dominator Tree を構築し、保持サイズ (Retained Size) 上位オブジェクト・Static フィールド保持元・GC ルートからの最短参照経路 (`Path to GC Roots`)・増加クラスの直接参照元 (`クラス.フィールド`)・肥大化コレクション (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等のテスト前後要素数増減)・ClassLoader / 重複ロードクラスを抽出します (`WeakReference` / `SoftReference` の弱参照を除外しつつ `ThreadLocalMap$Entry.value` の強参照リークは維持)。250 万オブジェクト超の巨大ヒープダンプではメモリ上限付きのストリーミング解析モードへ自動切替します。
   - **サマリー・比較サマリー・項目説明書との連携**: 対象コンテナのサマリーに「メモリリーク分析結果（ヒストグラム・ヒープダンプ）」と所見・次の一手を追加し、複数タスクの比較サマリーにも「メモリリーク分析結果（対象コンテナ一覧）」を掲載します (`-SummaryFrom` の再出力でも保持)。項目説明書にも全セクション・全列の説明を収録します。
+
+**レポート 3.13.1 の修正 (2026-12-28)** (収集器は 3.3.8 のまま)
+
+軽量版の perf-metrics.sh は、2026-12-28 に、データソースの一覧の読み取り・`heap_used_bytes` の値・JVM の CPU 数 (`available-processors`)・`PERF_OUTPUT_DIR` が無いときの出力先が直されました。版の表記は 3.1.0-lite のままです。
+
+- **修正後の版の出力**　WildFly 35 で動かした出力をそのまま読めることを確かめました。DB 接続プールの評価を作り、ヒープの使用量は `heap_used_bytes`、JVM の CPU 数は `available-processors` の値を使います。レポートの読み方の変更は要りませんでした。
+- **`cli_datasource.csv` が見出しだけの理由**　3.13.0 は、修正後の版のデータにも「検索パターンの引用符の不足」と書いていました。`heap_used_bytes` が文字かどうかで修正の前と後を見分け、修正後の版では「データソースが無いか、データソースが 1 つだけの種類 (XA / XA 以外) の名前を読み取れていない」と書きます (jboss-cli は、1 つだけのときは `"result" => ["名前"]` と 1 行で返すため、いまの読み取り方では名前を取り出せません)。比較サマリーの改善提案も、同じように書き分けます。
+- **試験のメモリ**　`Test-PerfMetricsReport.ps1 -Excel` は、ブックを 1 冊確かめるたびに Excel を終わらせます。以前は試験が終わるまで 1 冊ごとに約 250 MB の Excel が残り、PC のメモリ不足の原因になっていました。
+
+**レポート 3.13.0: 軽量版の perf-metrics.sh (3.1.0-lite) への対応 (2026-12-27)** (収集器は 3.3.8 のまま)
+
+版の末尾が `-lite` の `perf-metrics.sh` は、このリポジトリの 3.x とは別の実装です。`cli_datasource.csv`・`cli_jvm.csv`・`jvm_jstat_gc.csv`・`cpu_sched.csv` と、
+`perf_meta.csv`・`jvm_info.txt`・`collector.log` だけを書き、列名や値の意味も違います。レポートは版と列名から自動で見分け、次のように読み替えます (3.x のデータの集計は変わりません)。
+
+| 軽量版の出力 | 3.12.14 まで | 3.13.0 |
+|---|---|---|
+| `heap_used_bytes`・`heap_max_bytes` など | 「CSV 原文」の列に出るだけで、ヒープのグラフ・最大ヒープ・使用率に使われない | ヒープの使用・確保・上限・初期として集計する |
+| `cgroup_nr_throttled` などの累計値 | 累計のまま原文の列に出る | 前回からの増分にして、スロットリングの所見・グラフに使う |
+| `jboss_pid`・`cpu_quota_us`・`cpu_shares` | 原文の列に出る | 再起動の検出 (PID の変化)・CPU の上限の判定に使い、見出しを付けて載せる |
+| CPU 数の列が無い | 「実行可能なスレッドが CPU 数を超えた」の所見が出ない | `perf_meta.csv` の `container.cpus_online` を基準にする |
+| `cpu_env.csv`・RESULT 行が無い | ④ の判定が無い。JVM の CPU 数は「不明」 | `perf_meta.csv` のタスク定義の cpu と、`jvm_info.txt` の `VM.flags -all` から、perf-metrics.sh 3.x と同じ規則で判定し、「④CPU判定」シートを作る |
+| `collector.log` (`日時 レベル,内容`) | 「内容」の列だけ。WARN / ERROR を数えない | 時刻・レベルを分けて WARN / ERROR を数える (JBoss の終了や停止の指示で収集を終えた記録は除く) |
+| データソースごとに 1 秒ほどずれる時刻 | 同じ時刻の合計が分かれる | 1 回の取得ごとに時刻をそろえてから合計する。`undefined` は未設定として扱う |
+
+- **収集側の不具合で欠けたデータ**　2026-12-28 の修正より前の 3.1.0-lite は、データソースがあっても `cli_datasource.csv` に 1 行も書かず、`heap_used_bytes` に値ではなく文字列 `heap_used` を書きます。レポートは、DB 接続プールを評価できない理由を所見・追加を推奨するメトリクス・比較サマリーに載せ、ヒープの使用量は `heap_max_bytes × heap_used_percent` から求めます (誤差は最大ヒープの 0.001% 以内)。
+- **一部だけ失敗した取得**　軽量版は、スレッド・ヒープ・データソースのどれかに失敗した回を `cli_ok=0` にします。スレッドとヒープの値がある回は「データソースの取得に失敗」と書き、値が無い回と区別します。データソースの統計が無効なために行が無いときは、`statistics-enabled=true` を案内します。
+- **案内するコマンドと設定の場所**　軽量版に無いサブコマンド・環境変数 (`cpu-check`・`jfr-csv`・`PERF_COLLECTORS` など) は案内しません。JVM オプションは `JAVA_EXTRA_OPTS`、ヒープは `JVM_HEAP_INIT_SIZE`・`JVM_HEAP_MAX_SIZE` を案内します。「メモリリーク調査」シートは、方法 2 (`perf-leak.sh`) だけを載せます。
+
+軽量版以外のデータにも関わる修正です。
+
+- **メモリの予約量と上限**　構成の前提のコンテナのメモリは `memoryReservation` (予約量) です。以前は上限として扱い、超えると「OOM で強制終了」と書いていました。予約量と比べるときは「予約量」と書き、超える見込みを ▲ 注意にして、強制終了の上限がタスクの memory であることを示します。メトリクスにコンテナの `memory` (上限) があるときの判定は変わりません。
+- **サイドカーの cpu**　構成の前提からタスクのサイズを見積もるときは、フロントとバックに割り当てていない cpu のユニット数と、サイドカー (cwagent・adot など) がそれを使っているときに必要なサイズを添えます。以前は、サイドカーを含めないまま「現在のサイズで足ります」と書くことがありました。
+- **ActiveProcessorCount の副作用**　値を減らすと、Undertow の `task-max-threads` の既定値 (CPU 数 × 16) も減ります (4 → 1 なら 64 → 16)。推奨と一緒に、この変化を「④CPU判定」・改善案・次の一手に書きます。JBoss の版によっては、設定していなくても計算した既定値が `cli_io_worker.csv` に入るため、CPU 数 × 16 と同じ値は未設定とみなします。
+- **XA のサブプール**　合計の上限に対する使用率が低くても、使った接続が片方のサブプールに集まっていれば上限に近いことがあります。1 つのサブプールの上限の 80% 以上を使っていたときは「要確認 (サブプールの上限に近い可能性)」(● 参考) にし、比較サマリーの「DB 接続プール」の評価にも載せます。
+- **処理時間**　起動時に、PowerShell がスクリプトを解析している間に、集計用の C# のコンパイルを別のスレッドで進めます (失敗したときは、これまでと同じ手順でコンパイルします)。同梱の `perf_sample` (タスク 1 個、`-NoItemGuide`) は、Windows PowerShell 5.1 で 6.0 → 5.8 秒になりました (3.12.14 と交互に 9 組実行した中央値。9 組とも短縮)。PowerShell 7 は 4.9 → 4.8 秒で、差はばらつきの範囲です。短くなるのは起動時の固定の時間だけで、データの量による時間は変わりません。
+- **文言**　最大ヒープの目安が「256〜256 MB」のように同じ値の範囲になる・「memoryは」の空白抜け・`cli_datasource.csv` が見出しだけのときに理由が分からない、を直しました。最大・初期ヒープを変えなくてよいときは、設定を変える場所を書きません。比較サマリーの CPU の 95% 値は期間全体の値で、「負荷中の 95% 値」とは対象が違うことも書きました。jstat に稼働秒が無い CSV では、GC 時間率の計算式を `Δ GCT÷経過` と表示します。
 
 **レポート 3.12.14 の修正 (2026-12-27)** (収集器は 3.3.8 のまま)
 
@@ -704,6 +741,10 @@ perf-metrics.sh は JVM の起動後に、ECS タスクメタデータ v4 から
 レポートの「④CPU判定」シートには、判定と一緒に、試験中の実測 (JBoss の CPU 使用量と取り分・GC / JIT の CPU・実行待ちのスレッド・
 非自発的なコンテキストスイッチ) と、CPU 数から自動で決まる値 (ParallelGCThreads・ConcGCThreads・CICompilerCount・IO スレッド数など) を並べます。
 指定する場所は JBoss の JVM オプションです (standalone.conf の `JAVA_OPTS`、またはタスク定義の環境変数 `PREPEND_JAVA_OPTS`)。
+値を減らすと、HTTP の処理スレッドの上限 (`task-max-threads` を設定していなければ CPU 数 × 16) も減ります。DB や別のコンテナの応答を待つ処理が多いときは、`task-max-threads` を明示してください。
+
+軽量版の perf-metrics.sh (3.1.0-lite など) は判定をしないため、レポートが `perf_meta.csv`・`jvm_info.txt`・`cpu_sched.csv` の値から同じ規則で判定します (3.13.0)。
+JVM の CPU 数は、JVM が自動で決めた `ParallelGCThreads` (CPU 8 個までは CPU 数と同じ、9 個以上は 8 + (CPU 数 − 8) × 5/8) から逆算します。
 
 ## 5. 主な環境変数 (タスク定義で上書き可。全項目は perf-metrics.sh の先頭)
 
@@ -769,6 +810,8 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 | 2026-12-22 の確認 (Linux、収集器 3.3.7・レポート 3.12.11) | 「収集器 3.3.7・レポート 3.12.11 の修正」(2-5) のあと。`test_report_fixes_31211.py` を追加し、`perf_unit_test.sh`・`perf_hook_test.sh`・`test_leak_capture_guide.py`・`test_leak_hprof_integrity.py` に確認を足した。文言の変更に追従していなかった期待値を直した。試験は PowerShell 7.4・gawk・mawk で実行した。**未確認**: Windows PowerShell 5.1、Excel での表示 (`-Excel`)、WinForms の画面 (`Test-PerfInteractive.ps1`・`Test-PerfSummaryRebuild.ps1` は WinForms が無い Linux では途中で止まる。前者はパスの区切りなど Windows 前提の 10 項目も FAIL になるが、3.12.10 でも同じ項目)、実コンテナ (`test/e2e`) | `perf_unit_test.sh` **PASS 257 / FAIL 0**、`perf_hook_test.sh` **PASS 186 / FAIL 0**、`Test-PerfMetricsReport.ps1` **PASS 150 / FAIL 0**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_overview.py` **74 OK**、`test_report_fixes_31211.py` **7 OK**、ほかの Python の試験もすべて OK |
 | 2026-12-23 の確認 (GitHub Actions: Windows PowerShell 5.1・PowerShell 7・Ubuntu、収集器 3.3.8・レポート 3.12.12) | 「収集器 3.3.8・レポート 3.12.12 の修正」(2-5) のあと。`test_report_fixes_31212.py` に 8 件 (固定の分母の比の計算式・GC の原因の件数の 3 けた区切り・「期間中の待ち」・CPU 数の行と収集開始の UTC オフセットの書き方・グラフの概況の文・進捗のログ行)、`perf_unit_test.sh` に 1 件 (status の JFR の件数) を追加。既存の試験もすべて合格。処理時間は Windows PowerShell 5.1 (GitHub Actions) で同梱の `perf_sample` が 8.4 → 7.9 秒、24 回つなげた約 12.5 万行が 11.0〜12.4 → 10.6 秒 (3.12.11 → 3.12.12、項目説明書を含む) | OK |
 | 2026-12-25 の確認 (Windows 11、レポート 3.12.13) | 「レポート 3.12.13 の修正」(2-5) のあと。`test_report_fixes_31213.py` に 14 件 (大きすぎる `max_pool_size` があっても比較サマリーを作ること・取得していない値を文に書かないこと・取得した指標だけを「CPU の待ち」に挙げること・実測の memory に収まらない前提の `-Xmx` を使わないこと・次の一手の 1 行化・日本語の間の余分な空白が無いこと・長い項目名が切れないこと・全シートで隠れる文字が無いこと (実際の字幅で調べる)・セルの表示が元の値を四捨五入した数字になること・同じ値の行を名前の順に並べること・項目説明書のメモリリークの項目と収集器の版・書き出したブックの zip の構造・C# の CSV の読み取り / 行の計算 / セルの折り返しと行の分割 / ブックの書き出し) を追加。文言と前提の扱いの変更に合わせて `test_report_overview.py`・`test_counter_generations.py` の期待値を直した。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付きで、作成したブックをすべて Excel で開いて修復が無いことも確認)。サンプルの 16 通りの変形と 4 時間分のデータでは、主要指標 426 個を元の CSV から別のプログラムで計算し直し、レポートの値と一致することも確認 (プールの統計が無効なタスクの 5 個は、レポートが意図して空欄にする値)。列や値を崩したデータを含む 278 冊では、文字の切れ・行の高さの不足・表示される数値の桁を機械的に調べ、残っていないことも確認。行の高さは、折り返しのある約 4,400 通りの文章を Excel に自動調整させた高さとも比べ、不足が無いことを確かめた (列幅を 9% 狭めた条件を含む) | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き。2 つに分けて実行した合計)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` 74 OK、`test_report_fixes_31213.py` 14 OK、`Test-PerfInteractive.ps1` **PASS 157 / FAIL 0**、`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**、`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**、ほか OK (`test_chart_layout.py`・`test_report_fixes_3128.py` の Linux 専用の 1 件ずつはスキップ)。収集器 (変更なし、WSL): `perf_unit_test.sh` **PASS 376 / FAIL 0**、`perf_hook_test.sh` **PASS 186 / FAIL 0** |
+| 2026-12-27 の確認 (Windows 11、レポート 3.13.0) | 「レポート 3.13.0: 軽量版の perf-metrics.sh (3.1.0-lite) への対応」(2-5) のあと。`test_report_fixes_3130.py` に 28 件 (軽量版を WildFly 35・Red Hat OpenJDK 21 で動かした実際の出力 (`test/fixtures/perf_lite`) と、その値を変えたデータで、列の読み替え・④ の判定 (perf-metrics.sh の判定の規則と 1,120 通りの組み合わせで同じ結果)・見出しだけの `cli_datasource.csv`・一部だけ失敗した取得・PID での再起動の検出・予約量とサイドカー・サブプールの注意・軽量版に無いコマンドや設定を案内しないこと・隠れる文字が無いこと、起動の並行化が失敗しても同じ結果になること、`docs/make_report_item_guide.py --strict` が通ること) を追加。前提の memory の文言に合わせて `test_report_overview.py` の期待値を 1 か所直した。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付きで、作成したブックをすべて Excel で開いて修復が無いことも確認)。あわせて、軽量版の 10 タスク分のデータで、CSV から別に計算した 196 個の値がブックの値と一致すること、同梱のサンプル (3.x) では変更前のレポートと比べて意図した文言と行の追加以外は同じ値になることを確認。**未確認**: Fargate で取得した軽量版の出力 | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` **74 OK**、`Test-PerfInteractive.ps1` **PASS 157**、`Test-PerfSummaryRebuild.ps1` **PASS 27**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_fixes_3130.py` **28 OK**、ほかの Python の試験もすべて OK (5.1・7.7。Linux だけで動く 2 件はスキップ)。収集器は変更なし (WSL で `perf_unit_test.sh` **PASS 130** (gawk・mawk・busybox awk のそれぞれ)、`perf_hook_test.sh` **PASS 186**) |
+| 2026-12-28 の確認 (Windows 11、レポート 3.13.1) | 「レポート 3.13.1 の修正」(2-5) のあと。修正後の軽量版 (版の表記は 3.1.0-lite のまま) を WildFly 35・Red Hat OpenJDK 21 で動かし、データソース 2 つの行・`heap_used_bytes`・`available-processors`・`PERF_OUTPUT_DIR` が無いときの出力先・JBoss が先に終わったときと TERM で止めたときの記録を確かめた。その出力 (`test/fixtures/perf_lite_fixed`) をレポートで読み、CSV から別に計算した 20 個の値がブックの値と一致することを確認。`test_report_fixes_3130.py` に 2 件 (修正後の版の実際の出力・見出しだけの `cli_datasource.csv` の理由の書き分け) を追加。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付き) | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` **74 OK**、`Test-PerfInteractive.ps1` **PASS 157**、`Test-PerfSummaryRebuild.ps1` **PASS 27**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_fixes_3130.py` **30 OK**、ほかの Python の試験もすべて OK (5.1・7.7。Linux だけで動く 2 件はスキップ) |
 | `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致・スレッドの用途の定義 (C# の ThreadGroup) が perf-metrics.sh の tgroup と同じ (3.9.2) | OK |
 
 レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒 (以前の版での計測)。
@@ -810,12 +853,14 @@ $env:HPROF_TEST_POWERSHELL = 'powershell.exe'
 python .\test\report\test_report_calculation_regressions.py
 python .\test\report\test_report_fixes_31211.py
 python .\test\report\test_report_fixes_31214.py
+python .\test\report\test_report_fixes_3130.py
 ```
 
 ## 8. 未検証・制約
 
 - **実際の AWS Fargate・JBoss EAP 8.1 の製品版では動かしていません。** 結合試験は WSL 上の UBI 9.8 rootfs (Red Hat OpenJDK 21.0.12.1) と
   WildFly 35.0.1 で行い、ECS タスクメタデータは偽のサーバーで代用しました。Fargate の cgroup・PSI・steal の値の出方は実環境で確認してください。
+- 軽量版の perf-metrics.sh (3.1.0-lite) への対応は、同じ WSL の環境で軽量版を動かした出力 (修正前 `test/fixtures/perf_lite`・2026-12-28 の修正後 `test/fixtures/perf_lite_fixed`) で確かめました。Fargate で取得した出力では確かめていません。
 - 本物の UBI イメージへの procps-ng の導入 (`PERF_PROCPS=auto`) と top / ps の経路は、出力の解析だけを Ubuntu の procps-ng 3.3.17 の出力で試験しました
   (結合試験は top / ps の無い rootfs で /proc の代替経路を使用)。
 - Docker の `--read-only` でのコンテナとしての起動試験 (Docker Desktop) は行っていません。
