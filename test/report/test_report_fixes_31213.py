@@ -232,6 +232,10 @@ class ReportFixes31213(unittest.TestCase):
             for row in csv.DictReader(source):
                 before, name = last.get(row['ds_name']), row['ds_name']
                 if before is not None:
+                    if 'false' in (before['statistics_enabled'], row['statistics_enabled']):
+                        exact.setdefault(name, []).append(None)
+                        last[name] = row
+                        continue
                     ms = (int(row['epoch']) - int(before['epoch'])) * 1000
                     exact.setdefault(name, []).append([(int(row[c]) - int(before[c])) / ms for c in ('TotalBlockingTime', 'TotalUsageTime')])
                 last[name] = row
@@ -242,6 +246,9 @@ class ReportFixes31213(unittest.TestCase):
             cells = [(r['L'], r['M']) for r in rows if r.get('B') == name][1:]
             self.assertEqual(len(values), len(cells), name)
             for pair, cell in zip(values, cells):
+                if pair is None:
+                    self.assertEqual(('', ''), cell, name)
+                    continue
                 self.assertEqual([shown(v, 2) for v in pair], [shown(c, 2) for c in cell], (name, pair, cell))
                 twice += sum(shown(shown(v, 3), 2) != shown(v, 2) for v in pair)
         self.assertGreater(twice, 0)     # the sample has such values

@@ -46,7 +46,8 @@ class ReportFixes31212(unittest.TestCase):
 
     def test_db_pool_waits_are_called_waits_during_the_period(self):
         summary = text_of(self.book['サマリー'])
-        self.assertIn('期間中の待ち 7,310 件', summary)
+        # The first row has statistics disabled. The first valid WaitCount is 132.
+        self.assertIn('期間中の待ち 7,178 件', summary)
         self.assertIn('期間中の待ち（件）', summary)
         self.assertNotIn('期間の待ち', summary)
 

@@ -63,7 +63,7 @@
 
 .PARAMETER OutputPath
     出力先のディレクトリ (無ければ作成し、サービス・コンテナ別のサブフォルダーに perf_report_<コンテナ>_<サービス>_<1行目の日時>-<最終行の日時>_<LOG_ID>.xlsx を作成)。
-    パスが .xlsx で終わるときは、そのファイル名で作成します (perf/ が 1 つのときだけ)。
+    perf/ が 1 つのときは .xlsx で終わるファイル名も指定できます。既存のフォルダーは名前が .xlsx で終わっていてもフォルダーとして扱います。
     省略時はこのスクリプトと同階層の output ディレクトリに作成します。
 
 .PARAMETER Title
@@ -313,7 +313,7 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.12.13'
+$Version = '3.12.14'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
@@ -746,6 +746,7 @@ public class PerfRptTable {
     public bool SyntheticEpoch;
     public Hashtable I;
     public List<string[]> Rows;
+    public HashSet<int> DisabledRows; // statistics_enabled=false の行。通常の欠測とは異なり増分の基準も破棄する。
     // 先読み (PrefetchCsv) のときに求めておいた EpochRange の結果と、その対象にした行。Rows を差し替えたり行を足したりした後は使わない
     internal double[] Range;
     internal List<string[]> RangeRows;
@@ -780,6 +781,54 @@ public class PerfHttpInterval {
         }
         Array.Sort(rows, delegate(PerfHttpInterval a, PerfHttpInterval b) { return a.To.CompareTo(b.To); });
         return rows;
+    }
+
+    // 各タスクの区間は終了時刻順。同じ始点・終点が全タスクで連続する最長の範囲だけを比較する。
+    // 時刻をキーにした全区間のコピーを作らず、各列の位置を前に進める。長さが等しければ先の範囲を採用。
+    public static double[] AlignedRates(PerfHttpInterval[][] series, out double seconds, out bool full) {
+        seconds = 0; full = false;
+        int n = series.Length;
+        if (n < 2) return null;
+        foreach (PerfHttpInterval[] rows in series) {
+            if (rows == null || rows.Length < 1 || rows.Length > 100000) return null;
+            double end = double.NegativeInfinity;
+            foreach (PerfHttpInterval r in rows) {
+                if (r == null || !(r.From >= end && r.To > r.From && r.Requests >= 0) ||
+                    double.IsInfinity(r.From) || double.IsInfinity(r.To) || double.IsInfinity(r.Requests)) return null;
+                end = r.To;
+            }
+        }
+        int[] pos = new int[n];
+        int count = 0, bestCount = 0;
+        double[] totals = new double[n], best = new double[n];
+        double previous = double.NaN, span = 0;
+        foreach (PerfHttpInterval first in series[0]) {
+            bool match = true;
+            for (int j = 1; j < n; j++) {
+                PerfHttpInterval[] rows = series[j];
+                while (pos[j] < rows.Length && rows[pos[j]].To < first.To) pos[j]++;
+                if (pos[j] == rows.Length || rows[pos[j]].To != first.To || rows[pos[j]].From != first.From) {
+                    match = false; break;
+                }
+            }
+            if (!match) continue;
+            if (previous != first.From) { Array.Clear(totals, 0, n); span = 0; count = 0; }
+            totals[0] += first.Requests;
+            for (int j = 1; j < n; j++) totals[j] += series[j][pos[j]].Requests;
+            span += first.To - first.From; count++; previous = first.To;
+            if (span > seconds) {
+                seconds = span; bestCount = count;
+                Array.Copy(totals, best, n);
+            }
+        }
+        if (seconds <= 0 || double.IsInfinity(seconds)) return null;
+        full = true;
+        for (int j = 0; j < n; j++) {
+            if (series[j].Length != bestCount) full = false;
+            best[j] /= seconds;
+            if (double.IsInfinity(best[j])) return null;
+        }
+        return best;
     }
 
     public static string ToJson(PerfHttpInterval[] rows) {
@@ -923,7 +972,8 @@ public sealed class PerfCsvReader {
 public class PerfHttpListener {
     // record-request-start-time が true / false / 不明 の区間のリクエスト数と行数
     public double RecReq, UnrecReq, UnkReq;
-    public int RecRows, UnrecRows, UnkRows;
+    public int RecRows, UnrecRows, UnkRows, DisabledRows;
+    public bool Interrupted;
     // 平均処理時間を求められる区間のリクエスト数と処理時間 (ミリ秒)
     public double TimedReq, TimedMs;
     // リクエスト数を取得できた最初と最後の時刻 (無ければ null)
@@ -1571,6 +1621,29 @@ public class PerfRpt {
         return n;
     }
 
+    static bool StatisticsOff(string[] row, int col) {
+        return col >= 0 && !string.IsNullOrEmpty(row[col]) && string.Equals(row[col].Trim(), "false", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // 統計が無効なときの累計値は、ゼロでも前回と同じ値でも実測として扱えない。
+    // 日時・設定と元の CSV は残し、集計とグラフの共通入力で該当する値だけを空にする。
+    public static void ExcludeDisabledCounters(PerfRptTable t, string[] names) {
+        int enabled = Col(t, "statistics_enabled");
+        if (enabled < 0) return;
+        List<int> cols = new List<int>();
+        foreach (string name in names) {
+            int col = Col(t, name);
+            if (col >= 0) cols.Add(col);
+        }
+        for (int i = 0; i < t.Rows.Count; i++) {
+            string[] row = t.Rows[i];
+            if (!StatisticsOff(row, enabled)) continue;
+            if (t.DisabledRows == null) t.DisabledRows = new HashSet<int>();
+            t.DisabledRows.Add(i);
+            foreach (int col in cols) row[col] = "";
+        }
+    }
+
     static int Col(PerfRptTable t, string name) {
         if (t == null || t.I == null || name == null) return -1;
         object o = t.I[name];
@@ -1924,13 +1997,22 @@ public class PerfRpt {
             Hashtable seconds, Hashtable ends, Hashtable requests, Hashtable listeners, Hashtable rps) {
         PerfHttpListener s = new PerfHttpListener();
         int rq = Col(raw, "request-count"), er = Col(raw, "error-count"), pt = Col(raw, "processing-time"), ep = Col(raw, "epoch");
+        int enabled = Col(raw, "statistics_enabled");
+        bool disabledSinceRequest = false;
         object errBase = null, reqBase = null, prevReq = null, prevNs = null;
         for (int i = start; i <= end; i++) {
             object[] row = AsObjRow(sheet[i]);
             string[] r = AsRow(rawRows[i - start]);
             string recorded = recordCol >= 0 && row[recordCol] != null ? TextOf(row[recordCol]).Trim().ToLowerInvariant() : "";
             object reqNow = V(r, rq), errNow = V(r, er), nsNow = V(r, pt);
-            if (resets.Contains(i - start)) { errBase = null; reqBase = null; prevReq = null; prevNs = null; }
+            if (resets.Contains(i - start)) {
+                errBase = null; reqBase = null; prevReq = null; prevNs = null;
+                if (StatisticsOff(r, enabled)) {
+                    disabledSinceRequest = s.LastEpoch != null;
+                    s.DisabledRows++;
+                    continue;
+                }
+            }
             object cell = requestCol >= 0 ? Unwrap(row[requestCol]) : null;
             bool counted = cell != null && !(cell is string);
             double n = counted ? (double)AsPsDouble(cell) : 0;
@@ -1952,6 +2034,8 @@ public class PerfRpt {
                     listeners[tv] = (listeners[tv] == null ? 0 : (int)listeners[tv]) + 1;
                     Add(rps, tv, n / dt);
                 }
+                // 最初・最後の有効な観測点の間で統計が止まった場合、全期間の分母にできない。
+                if (disabledSinceRequest) s.Interrupted = true;
                 s.LastEpoch = now;
                 if (s.FirstEpoch == null) s.FirstEpoch = now;
                 if (errNow != null) {
@@ -1980,13 +2064,22 @@ public class PerfRpt {
         return s;
     }
 
-    public static HashSet<int> HttpResets(PerfRptTable t, IList rows, int limit) {
+    // 各グループ内の行番号で基準をリセットする。元の CSV とグループでは行の順序が異なる。
+    public static HashSet<int> CounterBreaks(PerfRptTable t, IList rows, int limit) {
+        bool http = t.Name == "cli_undertow.csv";
+        if (!http && t.DisabledRows == null) return null;
         int rq = Col(t, "request-count"), er = Col(t, "error-count"), ns = Col(t, "processing-time");
+        int enabled = Col(t, "statistics_enabled");
         double[] last = { double.NaN, double.NaN, double.NaN };
         HashSet<int> resets = new HashSet<int>();
         for (int i = 0; i < rows.Count && i < limit; i++) {
             string[] r = AsRow(rows[i]);
-            if (ObserveHttpCounters(last, (double)(V(r, rq) ?? double.NaN),
+            if (StatisticsOff(r, enabled)) {
+                resets.Add(i);
+                last[0] = last[1] = last[2] = double.NaN;
+                continue;
+            }
+            if (http && ObserveHttpCounters(last, (double)(V(r, rq) ?? double.NaN),
                     (double)(V(r, er) ?? double.NaN), (double)(V(r, ns) ?? double.NaN))) resets.Add(i);
         }
         return resets;
@@ -2533,11 +2626,13 @@ public class PerfRpt {
         if (t == null || rows == null || count <= 0) return null;
         int ui = Col(t, "TotalUsageTime"), bi = Col(t, "TotalBlockingTime"), ei = Col(t, "epoch");
         if (ui < 0 || bi < 0 || ei < 0) return null;
+        int enabled = Col(t, "statistics_enabled");
         int lim = count < rows.Count ? count : rows.Count;
         var demand = new List<double>();
         string[] prev = null;
         for (int i = 0; i < lim; i++) {
             string[] row = AsRow(rows[i]);
+            if (StatisticsOff(row, enabled)) { prev = null; continue; }
             object ep = V(row, ei);
             if (ep == null || V(row, ui) == null || V(row, bi) == null) continue;
             if (prev != null) {
@@ -2562,7 +2657,9 @@ public class PerfRpt {
         string[] prev = null;
         double sum = 0, timedSum = 0, span = 0;
         int valid = 0, deltas = 0;
-        foreach (string[] r in t.Rows) {
+        for (int i = 0; i < t.Rows.Count; i++) {
+            if (t.DisabledRows != null && t.DisabledRows.Contains(i)) { prev = null; continue; }
+            string[] r = t.Rows[i];
             if (V(r, ci) == null) continue;
             valid++;
             if (prev != null) {
@@ -4326,14 +4423,13 @@ function Build-Sheet($t, [string]$name, [string]$title, [string]$note, [int]$fre
         $grp = Group-By $t $groupBy
         foreach ($key in $grp.Keys) {
             $start = $rows.Count
-            $resets = $null
-            if ($t.Name -eq 'cli_undertow.csv') { $resets = $PerfRpt::HttpResets($t, $grp[$key], ($MaxRows - $start)) }
+            $resets = $PerfRpt::CounterBreaks($t, $grp[$key], ($MaxRows - $start))
             $ok = $PerfRpt::EvalAll($grp[$key], $rows, $MaxRows, $ei, $op, $src, $f, $dv, $tx, $rd, $resets)
             if ($rows.Count -gt $start) { $sh.Groups.Add([pscustomobject]@{ Key = $key; Start = $start; End = $rows.Count - 1; R1 = 0; R2 = 0; Resets = $resets }) }
             if (-not $ok) { $sh.Truncated = $true; break }
         }
     } else {
-        $ok = $PerfRpt::EvalAll($t.Rows, $rows, $MaxRows, $ei, $op, $src, $f, $dv, $tx, $rd, $null)
+        $ok = $PerfRpt::EvalAll($t.Rows, $rows, $MaxRows, $ei, $op, $src, $f, $dv, $tx, $rd, $t.DisabledRows)
         if ($rows.Count -gt 0) { $sh.Groups.Add([pscustomobject]@{ Key = ''; Start = 0; End = $rows.Count - 1; R1 = 0; R2 = 0 }) }
         if (-not $ok) { $sh.Truncated = $true }
     }
@@ -5173,6 +5269,7 @@ function Write-Book([string]$wbPath, $wbBook, [scriptblock]$wbWriter, [string]$w
         } finally {
             try { if ($null -ne $wbZip) { $wbZip.Dispose() } } finally { $wbFs.Dispose() }
         }
+        if ([IO.Directory]::Exists($wbPath)) { throw "出力するブックと同名のフォルダーがあります: $wbPath" }
         Move-Item -LiteralPath $wbTmp -Destination $wbPath -Force -ErrorAction Stop
     } finally {
         if ([IO.File]::Exists($wbTmp)) { [IO.File]::Delete($wbTmp) }
@@ -5653,6 +5750,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     # perf-metrics.sh 3.1.0 までの cpu_sched.csv は、JBoss の起動直後の区間に合計を空欄にしたまま GC・JIT・アプリを 0 と書いていた。
     # 合計が空の行は内訳も計算できていないため空欄にする (0 を実測として平均・95% 値・グラフに入れない)
     if ($TB.ContainsKey('cpu_sched')) { [void]$PerfRpt::BlankUnlessPresent($TB['cpu_sched'], 'jboss_cpu_cores', [string[]]@('gc_cpu_cores', 'jit_cpu_cores', 'app_cpu_cores')) }
+    $PerfRpt::ExcludeDisabledCounters($TB['cli_undertow'], [string[]]@('request-count', 'error-count', 'processing-time', 'max-processing-time'))
+    $PerfRpt::ExcludeDisabledCounters($TB['cli_transactions'], [string[]]@(
+        'number-of-transactions', 'number-of-committed-transactions', 'number-of-aborted-transactions', 'number-of-timed-out-transactions',
+        'number-of-heuristics', 'number-of-application-rollbacks', 'number-of-resource-rollbacks', 'number-of-system-rollbacks',
+        'number-of-nested-transactions', 'average-commit-time'))
     foreach ($n in $AllNames) {
         $src = $(if ($n.StartsWith('jfr_')) { $jfrDir } else { $dir })
         $t = Read-PerfTable (Join-Path $src ($n + '.csv')) $n ([double]::MinValue) ([double]::MaxValue) ($n -eq 'cpu_env')
@@ -5933,6 +6035,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             (C 'jn' '設定' 'JNDI 名' 'jndi_name' 'text' 30 'raw' 'jndi_name'),
             (C 'se' '設定' '統計' 'statistics_enabled' 'textc' 7 'raw' 'statistics_enabled')
         )
+        $PerfRpt::ExcludeDisabledCounters($dsTable, [string[]]@(
+            'InUseCount', 'ActiveCount', 'IdleCount', 'AvailableCount', 'WaitCount', 'BlockingFailureCount', 'MaxWaitCount', 'MaxUsedCount',
+            'TotalBlockingTime', 'TotalUsageTime', 'TotalGetTime', 'AverageGetTime', 'MaxGetTime', 'AverageBlockingTime', 'MaxWaitTime',
+            'AverageUsageTime', 'MaxUsageTime', 'MaxCreationTime', 'CreatedCount', 'DestroyedCount', 'TimedOut',
+            'XACommitCount', 'XARollbackCount', 'XAPrepareCount', 'XACommitMaxTime'))
         $sh = Build-Sheet $dsTable '①DB接続プール' 'DB 接続プール（データソース別の時系列）' $dsNote 2 $T1 $specs @('ds_type', 'ds_name')
         $dsMaxCol = $(if ($split) { 'spmx' } else { 'mx' })
         $dsUseCol = $(if ($split) { 'spus' } else { 'us' })
@@ -6456,13 +6563,14 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 Demand = $PerfRpt::PoolDemand($dsTable, $dsGroups[$g.Key], ($g.End - $g.Start + 1))
                 HasSplit = $hasSplit; CapName = $capName; PoolCount = [Math]::Max(1, (Z (ColLast $sh 'spn' $g)))
                 Wait = $wSum; Fail = $fSum; MaxWait = (ColMax $sh 'mwt' $g); AtMax = $atMax; N = ($g.End - $g.Start + 1)
-                AvgGet = (ColLast $sh 'ag' $g); Bw = (ColStat $sh 'bw' $g); Uc = (ColStat $sh 'uc' $g); StatsOff = ([string](ColLast $sh 'se' $g) -eq 'false'); XaRb = (Z (ColSum $sh 'xr' $g))
+                AvgGet = (ColLast $sh 'ag' $g); Bw = (ColStat $sh 'bw' $g); Uc = (ColStat $sh 'uc' $g); StatsOff = ($g.Resets.Count -eq ($g.End - $g.Start + 1)); XaRb = (Z (ColSum $sh 'xr' $g))
                 Used = ((Z (ColMax $sh 'ac' $g)) -gt 0 -or ($null -ne $inStat -and $inStat.Max -gt 0) -or (Z $wSum) -gt 0 -or (Z $fSum) -gt 0) }
             # 取得の合間に借りて返した接続も、使用時間や累計最大の増加に現れる。
             if (-not $d.Used -and ($d.Uc.Max -gt 0 -or $d.Bw.Max -gt 0)) { $d.Used = $true }
             if (-not $d.Used -and $sh.C.ContainsKey('mu')) {
                 $prevMax = $null
                 for ($i = $g.Start; $i -le $g.End; $i++) {
+                    if ($null -ne $g.Resets -and $g.Resets.Contains($i - $g.Start)) { $prevMax = $null; continue }
                     $currentMax = $sh.Rows[$i][[int]$sh.C['mu'] - 1]
                     if ($null -eq $currentMax) { continue }
                     if ($null -ne $prevMax -and $currentMax -gt $prevMax) { $d.Used = $true; break }
@@ -6477,7 +6585,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 AddF 2 'DB 接続プール' ('「' + $name + '」で空き接続の待ちが ' + (N0 $d.Wait) + ' 件発生しました' + $(if ($wtTx -ne '') { ' (' + $wtTx + ')' } else { '' }) + '。')
             }
             elseif ($null -ne $d.Us -and $d.Us.Max -ge 0.8) { AddF 1 'DB 接続プール' ('「' + $name + '」の使用率が最大 ' + (P0 $d.Us.Max) + ' まで上がりました。' + $(if ($null -ne $d.Wait) { '待ちは発生していません。' })) }
-            if ($d.StatsOff) { AddF 1 'DB 接続プール' ('「' + $name + '」のプール統計 (statistics-enabled) が無効のため、使用中・待ちなどの値は 0 のまま更新されません。PERF_ENABLE_STATISTICS=true (既定) で収集すると有効にできます。') }
+            if ($d.StatsOff) { AddF 1 'DB 接続プール' ('「' + $name + '」のプール統計 (statistics-enabled) が無効です。接続の使用数や待ち件数は不明です。PERF_ENABLE_STATISTICS=true (既定) で収集すると有効にできます。') }
+            elseif ($g.Resets.Count -gt 0) { AddF 1 'DB 接続プール' ('「' + $name + '」は一部の期間で統計が無効です。無効な期間をまたぐ区間は待ち件数や使用時間の集計から除きました。') }
             if ($d.XaRb -gt 0) { AddF 1 'DB 接続プール' ('「' + $name + '」で XA のロールバックが ' + (N0 $d.XaRb) + ' 件ありました。') }
             if ($d.Used) {
                 KRow 'DB 接続プール' ($name + ' 使用中') $d.In '接続' ($d.CapName + ' ' + (N0 $d.Max) + $(if ($null -ne $d.Wait) { '・期間中の待ち ' + (N0 $d.Wait) + ' 件' } else { '・期間中の待ち件数は不明' }) + (Val-Tx '・取得失敗 ' $d.Fail ' 件')) 'int'
@@ -6489,7 +6598,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $webSum = [System.Collections.Generic.List[object]]::new()
     $httpRequests = $null; $httpErrors = $null; $httpAvgRps = $null; $httpPeakRps = $null
     $httpStart = $null; $httpEnd = $null
-    $sameHttpWindow = $true; $httpReset = $false
+    $sameHttpWindow = $true; $httpReset = $false; $httpInterrupted = $false
     $intervalSeconds = @{}; $intervalListeners = @{}
     $intervalEndEpoch = @{}; $intervalRequests = @{}; $httpIntervals = @()
     $pairedErrors = 0.0; $pairedRequests = 0.0
@@ -6499,6 +6608,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $sh = $SM['web']
     if ($null -ne $sh) {
         $httpRaw = $TB['cli_undertow']
+        if ($httpRaw.DisabledRows.Count -gt 0) {
+            AddF 1 'HTTP' 'HTTP の統計が無効な行があります。無効な期間をまたぐ区間は集計から除き、再開後の最初の値を新しい基準にしました。Undertow の statistics-enabled を確認してください。'
+        }
         $httpGroups = Group-By $httpRaw @('server', 'listener_type', 'listener')
         foreach ($g in $sh.Groups) {
             $gParts = @($g.Key -split "`t")
@@ -6511,11 +6623,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $reqCol = $(if ($sh.C.ContainsKey('rq')) { [int]$sh.C['rq'] - 1 } else { -1 })
             $maxCol = $(if ($sh.C.ContainsKey('max')) { [int]$sh.C['max'] - 1 } else { -1 })
             $timeCol = $(if ($sh.C.ContainsKey('t')) { [int]$sh.C['t'] - 1 } else { -1 })
-            $resetCount = $g.Resets.Count
-            if ($resetCount -gt 0) { $sameHttpWindow = $false; $httpReset = $true }
             # 行ごとの集計は C# で行う。平均・最大処理時間の列のうち、処理時間を記録していない行の値は空欄にする
             $scan = $PerfRpt::HttpListenerScan($httpRaw, $httpGroups[$g.Key], $sh.Rows, $g.Start, $g.End, $g.Resets,
                 $rrCol, $avgCol, $reqCol, $maxCol, $timeCol, $ROUND['dec2'], $intervalSeconds, $intervalEndEpoch, $intervalRequests, $intervalListeners, $rpsBy)
+            $resetCount = $g.Resets.Count - $scan.DisabledRows
+            if ($resetCount -gt 0) { $sameHttpWindow = $false; $httpReset = $true }
+            if ($scan.Interrupted) { $sameHttpWindow = $false; $httpInterrupted = $true }
             # record_request_start_time ごとの区間リクエスト増分・行数 (all / none / partial / unknown の分類に使う)
             $recReq = $scan.RecReq; $unrecReq = $scan.UnrecReq; $unkReq = $scan.UnkReq
             $recRows = $scan.RecRows; $unrecRows = $scan.UnrecRows; $unkRows = $scan.UnkRows
@@ -6560,7 +6673,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             }
             if ($rq -gt 0) {
                 $rqNote = '集計できたリクエストは ' + (N0 $rq) + ' 件。' + $(if ($null -ne $er) { 'HTTP 500 エラーは ' + (N0 $er) + ' 件です。' } else { 'HTTP 500 エラーは集計できません。' }) +
-                    $(if ($null -ne $w.MeanRps) { '期間全体（増分合計 ÷ 観測秒）は ' + (N1 $w.MeanRps) + ' 件/秒。左の平均は区間ごとの毎秒の単純平均です。' } else { '' })
+                    $(if ($null -ne $w.MeanRps) { '観測できた区間の合計件数を合計秒数で割ると ' + (N1 $w.MeanRps) + ' 件/秒です。「平均」列は各区間の毎秒値を単純平均しています。' } else { '' })
                 KRow 'HTTP' ($nm + ' リクエスト 毎秒') $w.Rps '件/秒' $rqNote 'dec1'
                 if ($null -ne $w.MeanMs) {
                     $ptNote = '1 件あたり（処理時間合計 ÷ 件数）は ' + (N1 $w.MeanMs) + ' ms'
@@ -6707,6 +6820,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     $sh = $SM['tx']; $txAvgTps = $null
     if ($null -ne $sh) {
+        if ($TB['cli_transactions'].DisabledRows.Count -gt 0) {
+            AddF 1 'トランザクション' 'トランザクションの統計が無効な行があります。無効な期間をまたぐ区間は集計から除き、再開後の最初の値を新しい基準にしました。transactions の statistics-enabled を確認してください。'
+        }
         # 欠測や取得の遅れがあるため、区間ごとの毎秒値の単純平均では期間の処理量にならない。
         $commits = $PerfRpt::SumCounterDeltas($TB['cli_transactions'], 'number-of-committed-transactions', 1.0)
         if ($null -ne $commits -and $commits[1] -gt 0) { $txAvgTps = $commits[4] / $commits[1] }
@@ -6715,7 +6831,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($hs -gt 0) { AddF 3 'トランザクション' ('ヒューリスティックな結果 (コミットとロールバックが混在した可能性) が ' + (N0 $hs) + ' 件ありました。XA リソースの状態を確認してください。') }
         $abTx = Join-Val '・' @((Val-Tx 'アプリ ' (ColSum $sh 'ar') ' 件'), (Val-Tx 'リソース ' (ColSum $sh 'rr') ' 件'), (Val-Tx 'システム ' (ColSum $sh 'sr') ' 件'))
         if ($ab -gt 0) { AddF 2 'トランザクション' ('中断 (ロールバック) が ' + (N0 $ab) + ' 件ありました' + $(if ($abTx -ne '') { ' (' + $abTx + ')' } else { '' }) + '。') }
-        KRow 'トランザクション' 'コミット 毎秒' (ColStat $sh 'tps') '件/秒' ((Join-Val '・' @((Val-Tx '表示した区間のコミット ' $cm ' 件'), (Val-Tx '中断 ' $ab ' 件'), (Val-Tx 'タイムアウト ' $txTo ' 件'))) + $(if ($null -ne $txAvgTps) { '。期間全体（増分合計 ÷ 観測秒）は ' + (N1 $txAvgTps) + ' 件/秒。左の平均は区間ごとの毎秒の単純平均です。' })) 'dec1'
+        KRow 'トランザクション' 'コミット 毎秒' (ColStat $sh 'tps') '件/秒' ((Join-Val '・' @((Val-Tx '表示した区間のコミット ' $cm ' 件'), (Val-Tx '中断 ' $ab ' 件'), (Val-Tx 'タイムアウト ' $txTo ' 件'))) + $(if ($null -ne $txAvgTps) { '。観測できた区間の合計件数を合計秒数で割ると ' + (N1 $txAvgTps) + ' 件/秒です。「平均」列は各区間の毎秒値を単純平均しています。' })) 'dec1'
         KRow 'トランザクション' '実行中のトランザクション' (ColStat $sh 'inf') '件' '' 'int'
     }
     $sh = $SM['jvm']
@@ -7871,10 +7987,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $fastFail = DsAttr $d.Name $dtype 'use_fast_fail'
             $sepPool = DsAttr $d.Name $dtype 'no_tx_separate_pool'
             $bothVal = ($vom -eq 'true' -and $bgv -eq 'true')
-            # プールの統計が無効なデータソースは値が 0 のままで、使われたかどうかが分からない。「未使用」にはせず、
-            # 「判断できません (統計が無効)」として評価する (使用状況の行は 0 を実測として見せないよう載せない)
-            $noStat = ($d.StatsOff -and -not $d.Used)
-            if (-not $d.Used -and -not $noStat) {
+            # 統計が止まっていた期間の使用状況が分からないため、残りの期間だけで未使用・縮小可能とは判断しない。
+            $noStat = $d.StatsOff
+            $partialStats = (-not $noStat -and $g.Resets.Count -gt 0)
+            if (-not $d.Used -and -not $noStat -and -not $partialStats -and $null -ne $d.In) {
                 $unusedDs.Add($d.Name + ' (最大 ' + (N0 $d.Max) + ')')
                 if ($bothVal) { AddF 2 'DB 接続プール' ('「' + $d.Name + '」は期間中の使用はありませんでしたが、validate-on-match と background-validation が両方 true です。JBoss EAP 6.4・7.0 の公式ドキュメントでは、この 2 つを同時に有効にしないよう明記されています。') }
                 continue
@@ -7898,10 +8014,13 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($shD.C.ContainsKey('mu')) {
                 $cMu = [int]$shD.C['mu'] - 1; $prevMu = $null
                 for ($i = $g.Start; $i -le $g.End; $i++) {
+                    if ($null -ne $g.Resets -and $g.Resets.Contains($i - $g.Start)) { $prevMu = $null; continue }
                     $mv = $shD.Rows[$i][$cMu]
                     if ($null -eq $mv -or $mv -is [string]) { continue }
                     $mvd = [double]$mv
-                    if ($null -eq $muFirst) { $muFirst = $mvd }
+                    if ($null -eq $prevMu) {
+                        if ($null -eq $muFirst -or $mvd -gt $muFirst) { $muFirst = $mvd }
+                    }
                     elseif ($mvd -gt $prevMu -or $mvd -lt $prevMu) {
                         if ($null -eq $muInPeriodPeak -or $mvd -gt $muInPeriodPeak) { $muInPeriodPeak = $mvd }
                         $rowCap = $(if ($cMx -ge 0) { Z $shD.Rows[$i][$cMx] } else { $poolCap })
@@ -7911,8 +8030,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 }
             }
             $muPriorFlat = ($null -ne $muFirst -and $muFirst -gt 0 -and ($null -eq $muInPeriodPeak -or $muFirst -gt $muInPeriodPeak))
-            $peakUse = 0.0; if ($null -ne $inS) { $peakUse = $inS.Max }; if ($null -ne $muInPeriodPeak -and $muInPeriodPeak -gt $peakUse) { $peakUse = [double]$muInPeriodPeak }
-            $useR = [Math]::Max($muUseR, $(if ($null -ne $d.Us) { $d.Us.Max } else { $peakUse / $poolCap }))
+            # 待ち件数や ActiveCount だけでは同時使用数は分からない。未取得と実測 0 を比較用の情報でも区別する。
+            $peakUse = $(if ($null -ne $inS) { $inS.Max })
+            if ($null -ne $muInPeriodPeak -and $muInPeriodPeak -gt $peakUse) { $peakUse = [double]$muInPeriodPeak }
+            $useR = $(if ($null -ne $peakUse) { [Math]::Max($muUseR, $(if ($null -ne $d.Us) { $d.Us.Max } else { $peakUse / $poolCap })) })
             # 区間ごとの需要 = 平均使用接続数 + 平均待ちスレッド数 (リトルの法則。待っていたスレッドも、接続があれば使っていた)
             $ucL = NewList
             if ($shD.C.ContainsKey('uc')) {
@@ -7929,7 +8050,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             # 評価と推奨の最大プール
             $dv = ''; $dlv = 0; $recMax = $curMax; $why = ''
             $step = [Math]::Max(2.0, [Math]::Ceiling($curMax * 0.25))
-            if ($d.StatsOff) { $dv = '判断できません (統計が無効)'; $dlv = 1; $why = 'プールの統計が無効なため、使用数・待ちが 0 のままです' }
+            if ($d.StatsOff) { $dv = '判断できません (統計が無効)'; $dlv = 1; $why = 'プールの統計が無効なため、使用数や待ち件数が分かりません' }
             elseif ($d.Fail -gt 0 -or $d.Wait -gt 0) {
                 $dv = '不足'; $dlv = 2
                 $recMax = $curMax + $step; if ($null -ne $dMax) { $recMax = [Math]::Max($recMax, [Math]::Ceiling($dMax * 1.2)) }
@@ -7940,9 +8061,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             } elseif ($useR -ge 0.8) {
                 $dv = '余裕が少ない'; $dlv = 1; $recMax = [Math]::Max($curMax + 1, [Math]::Ceiling($peakUse * 1.25 / $d.PoolCount))
                 $why = $d.CapName + 'に対するピーク使用率は ' + (P0 $useR) + ' です'
-            } elseif ($null -eq $d.Wait -or $null -eq $inS) {
+            } elseif ($partialStats -or $null -eq $d.Wait -or $null -eq $inS) {
                 $dv = '判断できません (データ不足)'; $dlv = 1
-                $why = $(if ($null -eq $d.Wait) { 'WaitCount の増分が得られず、待ちの件数を確認できません' } else { '使用中の接続数を確認できません' })
+                $why = $(if ($partialStats) { '一部の期間で統計が無効だったため、期間全体の使用数と待ち件数を確認できません' }
+                    elseif ($null -eq $d.Wait) { 'WaitCount の増分が得られず、待ちの件数を確認できません' } else { '使用中の接続数を確認できません' })
             } else {
                 $dv = '適正'; $why = '同時使用のピークは上限の ' + (P0 $useR) + ' で、空き接続の待ちはありませんでした'
                 if ($d.HasSplit) {
@@ -7970,9 +8092,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($preDbShort -ne '') { $t1 += ' 接続先は ' + $preDbShort + ' です (構成の前提)。' }
             ARow $dsRows '現在の設定' ('最大 ' + (N0 $curMax) + $(if ($maxDef) { ' (既定値)' } else { '' }) + '・最小 ' + (N0 $curMin)) $t1
             $t2 = ''
-            if ($null -ne $inS) { $t2 += '取得した瞬間の使用中: 最大 ' + (N0 $inS.Max) + '・95% 値 ' + (N0 $inS.P95) + '・平均 ' + (N1 $inS.Avg) + '。' }
+            if ($null -ne $inS) { $t2 += '各計測時点で使用中の接続数は、最大 ' + (N0 $inS.Max) + ' 本、95% 値 ' + (N0 $inS.P95) + ' 本、平均 ' + (N1 $inS.Avg) + ' 本です。' }
             if ($null -ne $muInPeriodPeak) { $t2 += '期間内に更新された累計最大 (MaxUsedCount) ' + (N0 $muInPeriodPeak) + '。' }
-            if ($muPriorFlat) { $t2 += '期間の開始時点での累計最大 (MaxUsedCount) ' + (N0 $muFirst) + ' (期間中は更新されていないため、期間内に同じ数まで使ったかどうかは分かりません)。' }
+            if ($muPriorFlat) { $t2 += '計測開始時または統計再開時の累計最大 (MaxUsedCount) は ' + (N0 $muFirst) + ' 本です。この値を計測期間内に記録したかどうかは分かりません。' }
             elseif ($null -ne $maxUsed -and $null -eq $muInPeriodPeak) { $t2 += '取得の合間を含む最大 (MaxUsedCount、統計の有効化から) ' + (N0 $maxUsed) + '。' }
             if ($vom -ne '' -or $d.HasSplit) {
                 $acM = ColMax $shD 'ac' $g; $avS = ColStat $shD $(if ($d.HasSplit) { 'spav' } else { 'av' }) $g
@@ -7980,7 +8102,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 if ($null -ne $avS) { $t2 += $(if ($d.HasSplit) { 'サブプール考慮後の取得可能枠（推定）' } else { '取得可能' }) + 'の最小は ' + (N0 $avS.Min) + '。' }
             }
             if ($null -ne $d.Uc) { $t2 += '区間の平均使用接続数 (接続を使っていた時間 ÷ 経過時間): 最大 ' + (N2 $d.Uc.Max) + $(if ($null -ne $ucBusy) { '・使っていた区間の平均 ' + (N2 $ucBusy.Avg) } else { '' }) + '。' }
-            if ($noStat) { ARow $dsRows '同時使用' '不明 (統計が無効)' ('プールの統計 (statistics-enabled) が期間を通して無効で、使用中・待ち・取得時間はどれも 0 のまま記録されています。実際に使われたかどうかも分からないため、使用状況の値は載せていません。') }
+            if ($noStat) { ARow $dsRows '同時使用' '不明 (統計が無効)' '期間中はプールの統計が無効でした。接続を使ったかどうかを確認できないため、使用状況は載せていません。' }
+            elseif ($null -eq $peakUse) { ARow $dsRows '同時使用' '不明 (データ不足)' ('使用中の接続数（InUseCount）を取得できず、期間内の最大使用数も確認できません。' + $t2) }
             else { ARow $dsRows '同時使用' ('最大 ' + (N0 $peakUse) + ' 本・ピーク使用率 ' + (P0 $useR)) $t2 }
             if ($vom -ne '' -or $bgv -ne '' -or $idleMin -ne '') {
                 $cfg = @()
@@ -8033,7 +8156,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $cmdPath = '/subsystem=datasources/' + $(if ($dtype -eq 'xa') { 'xa-data-source' } else { 'data-source' }) + '=' + (Cli-Name $d.Name)
                 $c6 = 'max-pool-size=' + (N0 $recMax) + $(if ($null -ne $minRec) { '・min-pool-size=' + (N0 $minRec) } else { '' }) + $(if ($recMax -eq $curMax -and $null -eq $minRec) { ' (現状維持)' } else { '' })
                 $t6 = 'jboss-cli: ' + $cmdPath + ':write-attribute(name=max-pool-size,value=' + (To-Int $recMax) + ')' + $(if ($null -ne $minRec) { '、' + $cmdPath + ':write-attribute(name=min-pool-size,value=' + (To-Int $minRec) + ')、' + $cmdPath + ':write-attribute(name=pool-prefill,value=true)' } else { '' }) + ' (結果に reload-required と出たら reload)。'
-                if ($d.PoolCount -gt 1) { $t6 += ' max-pool-size はサブプールごとの設定値です。変更後の合計保管上限は ' + (N0 ($recMax * $d.PoolCount)) + ' 本です。' }
+                if ($d.PoolCount -gt 1) { $t6 += ' max-pool-size はサブプールごとの設定値です。変更後の接続数の合計上限は ' + (N0 ($recMax * $d.PoolCount)) + ' 本です。' }
                 ARow $dsRows '推奨設定' $c6 $t6
             }
             $impD = 0
@@ -8073,7 +8196,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $dgDsList.Add([pscustomobject]@{
                 Name = [string]$d.Name; Type = [string]$dtype
                 CurMax = [double]$curMax; CurMin = [double]$curMin; MaxDef = [bool]$maxDef; MinDef = [bool]$minDef
-                PeakUse = [double]$peakUse; UseR = [double]$useR; HitMax = [bool]$hitMax; AtMax = [int]$d.AtMax; N = [int]$d.N
+                PeakUse = $peakUse; UseR = $useR; HitMax = [bool]$hitMax; AtMax = [int]$d.AtMax; N = [int]$d.N
                 Wait = $d.Wait; Fail = $d.Fail; MaxWait = $d.MaxWait
                 BwMax = $(if ($null -ne $d.Bw) { [double]$d.Bw.Max } else { $null })
                 Au = $au; Mut = $mut; DMax = $dMax; Bt = [double]$qBt
@@ -8085,12 +8208,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             })
             if ($dv -eq '判断できません (データ不足)') { AddF $dlv '詳細分析: DB 接続プール' ('「' + $d.Name + '」: ' + $why + '。上限の変更は保留します。') }
             elseif ($noStat) { AddF $dlv '詳細分析: DB 接続プール' ('「' + $d.Name + '」: ' + $dv + '。使用数・待ちが分からず、接続数を評価できません (現在の max-pool-size ' + (N0 $curMax) + ')。根拠と改善案は下の「詳細分析: DB 接続プール」。') }
-            else { AddF $dlv '詳細分析: DB 接続プール' ('「' + $d.Name + '」: ' + $dv + '。推奨 max-pool-size=' + (N0 $recMax) + ' (現在 ' + (N0 $curMax) + '・同時使用 最大 ' + (N0 $peakUse) + $(if ($null -ne $d.Wait) { '・待ち ' + (N0 $d.Wait) + ' 件' } else { '・待ちの件数は不明' }) + $(if ($null -ne $dMax) { '・必要な接続数 約 ' + (N0 ([Math]::Ceiling($dMax))) } else { '' }) + ')。根拠と改善案は下の「詳細分析: DB 接続プール」。') }
+            else { AddF $dlv '詳細分析: DB 接続プール' ('「' + $d.Name + '」: ' + $dv + '。推奨 max-pool-size=' + (N0 $recMax) + ' (現在 ' + (N0 $curMax) + (Val-Tx '・同時使用 最大 ' $peakUse ' 本') + $(if ($null -ne $d.Wait) { '・待ち ' + (N0 $d.Wait) + ' 件' } else { '・待ちの件数は不明' }) + $(if ($null -ne $dMax) { '・必要な接続数 約 ' + (N0 ([Math]::Ceiling($dMax))) } else { '' }) + ')。根拠と改善案は下の「詳細分析: DB 接続プール」。') }
             if ($d.StatsOff) {
                 $statPath = '/subsystem=datasources/' + $(if ($dtype -eq 'xa') { 'xa-data-source' } else { 'data-source' }) + '=' + (Cli-Name $d.Name) + '/statistics=pool'
                 # (名前を " で囲んだときは、シェルに渡す --command= の外側を ' で囲む)
                 $cmdQ = $(if ($statPath.Contains('"')) { "'" } else { '"' })
-                ANeed 'DB 接続プール' 3 ('プールの統計（「' + $d.Name + '」の statistics-enabled=true）') 'プールの統計が無効なため、使用数・待ちが 0 のままです。perf-metrics.sh の PERF_ENABLE_STATISTICS=true (既定) で起動するか、jboss-cli で statistics-enabled=true にしてください。' @(
+                ANeed 'DB 接続プール' 3 ('プールの統計（「' + $d.Name + '」の statistics-enabled=true）') 'プールの統計が無効なため、使用数や待ち件数は不明です。perf-metrics.sh の PERF_ENABLE_STATISTICS=true (既定) で起動するか、jboss-cli で statistics-enabled=true にしてください。' @(
                     ('コンテナ内 (実行時に有効化。設定ファイルは変えません): ' + $cliCmd + $cmdQ + $statPath + ':write-attribute(name=statistics-enabled,value=true)' + $cmdQ),
                     'タスク定義: PERF_ENABLE_STATISTICS=true・PERF_CLI_ENABLE_DS_STATS=true (既定。perf-metrics.sh が起動時に有効化します)')
             }
@@ -8137,7 +8260,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $cap = 0.0; $totalCap = 0.0
             foreach ($p in $dgDsList) { $cap += $p.CurMax; $totalCap += $p.PoolCapacity }
             $dsCapText = 'このコンテナで評価したデータソースの max-pool-size の合計は ' + (N0 $cap) + ' 本です（未設定は既定値 20）。'
-            if ($totalCap -ne $cap) { $dsCapText += ' no-tx-separate-pool=true の XA を含めたサブプール考慮後の合計保管上限は ' + (N0 $totalCap) + ' 本です。' }
+            if ($totalCap -ne $cap) { $dsCapText += ' no-tx-separate-pool=true の XA ではプールが 2 つに分かれます。サブプールを含む接続数の合計上限は ' + (N0 $totalCap) + ' 本です。' }
             if ($preProxy) { $dsCapText += '構成の前提では、アプリ DB・インフラ DB のデータソースは' + $(if ($preShared) { 'どちらも同じ' } else { '' }) + ' RDS Proxy のエンドポイントに接続するため、これがこのコンテナから Proxy へのクライアント接続の上限です。全サービス・全タスクの合計は、比較サマリーの「構成の前提に基づく横断確認」で確認できます。' }
             else { $dsCapText += ' タスクやコンテナをまたいだ合計は、このブックだけでは出ません。' }
             $bothPs = @($dgDsList | Where-Object { $_.BothVal })
@@ -9494,7 +9617,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $act = @($webSum | Where-Object { $_.Req -gt 0 })
     if ($act.Count -gt 0) {
         $hasPartialRec = (@($act | Where-Object { $_.RecState -eq 'partial' }).Count -gt 0)
-        $httpSecNote = '「毎秒（合計÷秒）」は、増分を計算できた区間のリクエスト合計を、その区間の合計秒数で割った値です (主要指標の平均列は区間ごとの毎秒の単純平均で、この値とは違います)。エラーは Undertow が返した HTTP 500 応答です。'
+        $httpSecNote = '「毎秒（合計÷秒）」は、増分を計測できた区間の合計件数を合計秒数で割った値です。「主要指標」の平均は各区間の毎秒値を単純平均するため、区間の長さが不ぞろいだと両者が異なることがあります。エラーは Undertow が返した HTTP 500 応答です。'
         if ($hasPartialRec) { $httpSecNote += '平均処理時間は、処理時間とリクエスト数をともに計測できた区間だけを対象に、リクエスト数で加重平均した値です。' }
         $sec = New-Sec 'HTTP（リスナー別）' $httpSecNote @('リスナー', 'リクエスト（件）', '毎秒 最大', '毎秒（合計÷秒）', 'エラー（件）', 'エラー率', '平均処理時間（ms）') @('key+1', 'int', 'dec1', 'dec1', 'int', 'pct', 'dec2')
         foreach ($w in $act) {
@@ -9549,7 +9672,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
 
         # HTTP の増分を優先する。代替の top は 1 コア = 100% なのでコアに換算する。
         $isHttp = $rpsBy.Count -gt 0
-        $loadSeries = $rpsBy; $lpSrc = 'HTTP のリクエスト数'; $intervalKey = 'perf.cli_interval'
+        $loadSeries = $rpsBy; $lpSrc = 'HTTP の毎秒リクエスト数'; $intervalKey = 'perf.cli_interval'
         if (-not $isHttp) {
             $loadSeries = @{}; $lpSrc = 'JBoss の CPU 使用量'
             foreach ($source in @(@($SM['cpu'], 'jc', 1.0, 'perf.proc_interval'), @($SM['tops'], 'pj', 0.01, 'perf.top_interval'))) {
@@ -9780,9 +9903,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $reqAll) {
             if ($SM['web'].Truncated) { $ovLines.Add('明細の行数制限により、HTTP の件数は表示範囲のみの集計です。') }
             elseif ($httpReset) { $ovLines.Add('HTTP の累計値がリセットされました。件数は前後の有効な区間の合計です。全体の平均スループットと 1 件あたりの CPU 時間は算出していません。') }
+            elseif ($httpInterrupted) { $ovLines.Add('HTTP の統計が途中で無効になったため、件数は計測できた区間の合計です。全体の平均スループットと 1 件あたりの CPU 時間は算出していません。') }
             elseif (-not $sameHttpWindow) { $ovLines.Add('リスナーごとに観測期間が異なるか、観測点が不足しています。件数は増分を計算できた分の合計です。全体の平均スループットと 1 件あたりの CPU 時間は算出していません。') }
             $ovLines.Add('HTTP のリクエストは ' + (N0 $reqAll) + ' 件でした。')
-            if ($null -ne $httpAvgRps) { $ovLines.Add('全リスナーのスループット（リクエスト合計 ÷ 観測秒）は ' + (N1 $httpAvgRps) + ' 件/秒です。主要指標の平均は、区間ごとの毎秒の単純平均で、この値とは違います。') }
+            if ($null -ne $httpAvgRps) {
+                $ovLines.Add('全リスナーのスループット（リクエスト合計 ÷ 観測秒）は ' + (N1 $httpAvgRps) + ' 件/秒です。HTTP の観測時間は ' + ($httpEnd - $httpStart).ToString('#,0.###', $Inv) + ' 秒です。「主要指標」の平均はリスナーごとに各区間の毎秒値を単純平均しています。')
+            }
             if ($null -ne $httpPeakRps) { $ovLines.Add('全リスナーで計測区間がそろったときのピークは ' + (N1 $httpPeakRps) + ' 件/秒です。') }
         } elseif ($null -ne $SM['web']) { $ovLines.Add('HTTP のリクエスト数は、カウンターの増分が得られず集計できません。') }
         if ($null -ne $errAll) { $ovLines.Add('計測できた区間の HTTP 500 エラー (Undertow error-count) は ' + (N0 $errAll) + ' 件でした。') }
@@ -9790,7 +9916,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $recW = @($webSum | Where-Object { $null -ne $_.MeanMs })
         if ($recW.Count -gt 0) { $ovLines.Add('Undertow が記録した平均処理時間は' + (@($recW | ForEach-Object { '「' + $_.Name + '」' + (N1 $_.MeanMs) + ' ms' }) -join '・') + ' です。') }
         if ($null -ne $lp) {
-            $ovLines.Add('負荷中とみなした取得（' + $lpSrc + 'が' + $(if ($isHttp) { '最大の 10% 以上' } else { '最大の 25% 以上かつ 0.05 コア以上' }) + '）は ' + (N0 $lp.N) + ' 回で、最初は ' + (TFmt $lp.From) + '、最後は ' + (TFmt $lp.To) + ' です。')
+            $ovLines.Add($lpSrc + 'が' + $(if ($isHttp) { 'ピークの 10% 以上' } else { 'ピークの 25% 以上かつ 0.05 コア以上' }) + 'の時点を負荷中としました。該当する計測は ' + (N0 $lp.N) + ' 回で、最初は ' + (TFmt $lp.From) + '、最後は ' + (TFmt $lp.To) + ' です。')
             if ($null -ne $lp.SFrom) {
                 $mean = $(if ($isHttp) { (N1 $lp.SAvg) + ' 件/秒' } else { (N2 $lp.SAvg) + ' コア' })
                 $ovLines.Add('最も長く安定していた時間帯は ' + (TFmt $lp.SFrom) + '～' + (TFmt $lp.STo) + '（' + (Dur-Jp $lp.SSec) + '、平均 ' + $mean + '）でした。')
@@ -14904,7 +15030,7 @@ function CmpDef([string]$id, [string]$cat, [string]$label, [string]$unit, [strin
 }
 $CmpDefs = @(
     (CmpDef 'req' '処理量' 'HTTP リクエスト数（期間の合計）' '件' 'int' 0 0 100 '①HTTP の区間のリクエスト数を、全リスナーで合計したもの。期間の長さが違うタスクは「毎秒」で比べます。'),
-    (CmpDef 'rps' '処理量' 'HTTP リクエスト 毎秒（平均）' '件/秒' 'dec2' 0 2 1 'リクエスト数の合計 ÷ 観測秒数。全リスナーで request-count の観測開始・終了が一致する場合に算出します。増分合計 ÷ 観測秒で、主要指標の平均列 (区間の単純平均) とは違います。'),
+    (CmpDef 'rps' '処理量' 'HTTP リクエスト 毎秒（平均）' '件/秒' 'dec2' 0 2 1 '全リスナーのリクエスト合計 ÷ 観測秒数。観測の開始・終了がそろい、期間中に統計の中断や累計値のリセットがない場合に算出します。「主要指標」の平均はリスナーごとの区間平均です。'),
     (CmpDef 'err' '処理量' 'HTTP エラー（500 / error-count）' '件' 'int' 1 0 1 '①HTTP の区間のエラー (Undertow error-count の増分。リスナーが返した HTTP 500 応答のみで、502/503/504 や LB 応答は含まない) の全リスナー合計。'),
     (CmpDef 'errp' '処理量' 'HTTP エラー率' '' 'pct' 1 0 0.001 '両方の累計値が取れた区間の HTTP エラー数の合計 ÷ 同じ区間の HTTP リクエスト数の合計。'),
     (CmpDef 'ptime' '処理量' 'HTTP 平均処理時間（Undertow）' 'ミリ秒' 'dec2' 1 1 1 '処理時間を記録した区間について、各区間の平均処理時間をリクエスト件数で重み付けした全リスナーの平均。'),
@@ -15752,6 +15878,13 @@ function Eval-SvcHeap($sg, [hashtable]$defById, [double]$fmin) {
     return @('JVM ヒープ', ($resLines.ToArray() -join "`n"), (Cmp-SevBadge $lv (Cmp-TagText $tags $lv)), $probTxt, $impTxt)
 }
 
+# サービス別の提案と RDS Proxy の接続見積もりには、同じ上限を使う。
+# 変更を判断できないタスクがあるときは、ほかのタスクの推奨値を一律に当てはめない。
+function Get-CommonPoolMax($values, [int]$count, [int]$minFloor) {
+    if ($count -eq 0 -or $values.Count -ne $count) { return $null }
+    return [Math]::Max((To-Int (Cmp-Stat $values).Max), $minFloor)
+}
+
 function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
     $resLines = [System.Collections.Generic.List[string]]::new()
     $probH = [System.Collections.Generic.List[string]]::new()
@@ -15794,7 +15927,7 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
             $curMaxL = NewList; $peakL = NewList; $useRL = NewList; $recMaxL = NewList; $minRecL = NewList; $auL = NewList; $dMaxL = NewList
             $waitSum = 0.0; $waitTasks = @(); $failSum = 0.0; $failTasks = @(); $hitTasks = @(); $hiUseTasks = @(); $redTasks = @()
             $offTasks = @(); $leakTasks = @(); $slowHoldTasks = @(); $longHoldTasks = @(); $curMaxUniq = @()
-            $maxWaitMs = $null; $bwMax = $null; $mutMax = 0.0; $noStatN = 0; $unknownWait = 0; $needMoreEvalCount = 0
+            $maxWaitMs = $null; $bwMax = $null; $mutMax = 0.0; $noStatN = 0; $unknownWait = 0
             $sumCur = 0.0; $poolCount = 0; $capacityL = NewList; $minFloor = 0
             foreach ($it in $dsg.Items) {
                 $p = $it.P
@@ -15806,9 +15939,9 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
                 # プールの統計が期間を通して無効なタスクは、使用中・待ち・保持時間が 0 のまま (実測ではない) のため、
                 # 設定 (max-pool-size) だけを数え、使用状況の統計・推奨値には入れない
                 if ($p.NoStat) { $offTasks += $it.Short; $noStatN++; continue }
-                $peakL.Add($p.PeakUse); $useRL.Add($p.UseR)
-                $evalKnown = ($p.Eval -notlike '判断できません*')
-                if ($evalKnown) { $recMaxL.Add($p.RecMax) }
+                if ($null -ne $p.PeakUse) { $peakL.Add($p.PeakUse) }
+                if ($null -ne $p.UseR) { $useRL.Add($p.UseR) }
+                if ($null -ne $p.RecMax -and $p.Eval -notlike '判断できません*') { $recMaxL.Add($p.RecMax) }
                 if ($null -ne $p.MinRec) { $minRecL.Add([double]$p.MinRec) }
                 if ($null -ne $p.Au) { $auL.Add([double]$p.Au) }
                 if ($null -ne $p.DMax) { $dMaxL.Add([double]$p.DMax) }
@@ -15817,7 +15950,6 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
                 if ($p.Fail -gt 0) { $failSum += $p.Fail; $failTasks += $it.Short }
                 if ($p.HitMax) { $hitTasks += $it.Short }
                 if ($p.UseR -ge 0.8) { $hiUseTasks += $it.Short }
-                if ($evalKnown -and ($p.Wait -gt 0 -or $p.Fail -gt 0 -or $p.HitMax -or $p.UseR -ge 0.8)) { $needMoreEvalCount++ }
                 if ($p.Eval -like '余裕が大きい*') { $redTasks += $it.Short }
                 if ($p.StatsOff) { $offTasks += $it.Short }
                 if ($p.Leak) { $leakTasks += $it.Short }
@@ -15826,25 +15958,27 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
                 if ($null -ne $p.MaxWait -and ($null -eq $maxWaitMs -or [double]$p.MaxWait -gt $maxWaitMs)) { $maxWaitMs = [double]$p.MaxWait }
                 if ($null -ne $p.BwMax -and ($null -eq $bwMax -or [double]$p.BwMax -gt $bwMax)) { $bwMax = [double]$p.BwMax }
             }
-            $curSt = Cmp-Stat $curMaxL; $pkSt = Cmp-Stat $peakL; $urSt = Cmp-Stat $useRL; $rcSt = Cmp-Stat $recMaxL
+            $curSt = Cmp-Stat $curMaxL; $pkSt = Cmp-Stat $peakL; $urSt = Cmp-Stat $useRL
             $curMaxTop = To-Int $curSt.Max
-            # (全タスクでプールの統計が無効なときは推奨値が無い。現在の設定のままとして合計を出す)
-            $recMax = $(if ($null -ne $rcSt) { To-Int $rcSt.Max } else { $curMaxTop })
-            # 旧ブックの推奨値も現在の最小設定を下回らないようにする。全タスクの統計が無効なら現在値をそのまま使う。
-            $recMax = [Math]::Max($recMax, $minFloor)
-            $sumRec = $(if ($null -eq $rcSt) { $sumCur } else { [double]$poolCount * $recMax })
+            $recMax = Get-CommonPoolMax $recMaxL $nDs $minFloor
+            $sumRec = $(if ($null -eq $recMax) { $sumCur } else { [double]$poolCount * $recMax })
             if (-not $svcCurConnByDs.Contains($dsName)) { $svcCurConnByDs[$dsName] = 0.0; $svcRecConnByDs[$dsName] = 0.0; $svcDetailByDs[$dsName] = @() }
             $svcCurConnByDs[$dsName] = [double]$svcCurConnByDs[$dsName] + $sumCur
             $svcRecConnByDs[$dsName] = [double]$svcRecConnByDs[$dsName] + $sumRec
-            $svcDetailByDs[$dsName] = @($svcDetailByDs[$dsName]) + $(if ($null -eq $rcSt) { $cLbl + ' 現在の上限合計 ' + (N0 $sumCur) + '（統計無効）' } elseif ($poolCount -gt $nDs) { $cLbl + ' ' + $poolCount + ' プール × ' + (N0 $recMax) + ' 本（サブプール考慮）' } else { $cLbl + ' ' + $nDs + ' タスク × ' + (N0 $recMax) + ' 本' })
+            $svcDetailByDs[$dsName] = @($svcDetailByDs[$dsName]) + $(if ($null -eq $recMax) {
+                $cLbl + ' 現在の上限合計 ' + (N0 $sumCur) + $(if ($noStatN -eq $nDs) { '（統計無効）' } else { '（データ不足のため変更保留）' })
+            } elseif ($poolCount -gt $nDs) { $cLbl + ' ' + $poolCount + ' プール × ' + (N0 $recMax) + ' 本（サブプール考慮）' } else { $cLbl + ' ' + $nDs + ' タスク × ' + (N0 $recMax) + ' 本' })
 
-            if ($null -eq $pkSt) { $dsSummaries += $dsName + ': プールの統計が無効 (' + $noStatN + '/' + $nDs + ' タスク。使用状況は不明、max-pool-size ' + (N0 $curMaxTop) + ')' }
+            if ($noStatN -eq $nDs) { $dsSummaries += $dsName + ': プールの統計が無効 (' + $noStatN + '/' + $nDs + ' タスク。使用状況は不明、max-pool-size ' + (N0 $curMaxTop) + ')' }
             else {
                 $poolRange = Cmp-RangeTxt $capacityL 'n0' '本'
                 $waitText = $(if ($unknownWait -eq $nDs - $noStatN) { '待ち件数が不明' }
                     elseif ($unknownWait -gt 0) { '確認できた待ち ' + (N0 $waitSum) + ' 件（' + $unknownWait + ' タスクは待ち件数が不明）' }
                     else { '期間中の待ち ' + (N0 $waitSum) + ' 件' })
-                $dsSummaries += $dsName + ': 使用中 最大 ' + (N0 $pkSt.Max) + ' 本・上限 ' + $poolRange + $(if ($poolCount -gt $nDs) { '（サブプール考慮）' } else { '' }) + '・使用率 最大 ' + (P0 $urSt.Max) + '・' + $waitText + $(if ($failSum -gt 0) { '・失敗 ' + (N0 $failSum) + ' 件' } else { '' }) + $(if ($auL.Count -gt 0) { '・平均保持 ' + (N0 (Cmp-Stat $auL).Med) + ' ms' } else { '' }) + $(if ($noStatN -gt 0) { ' (統計無効の ' + $noStatN + '/' + $nDs + ' タスクを除く)' } else { '' })
+                $usage = $(if ($null -ne $pkSt) { '使用中 最大 ' + (N0 $pkSt.Max) + ' 本' } else { '同時使用数は不明' })
+                $dsSummaries += $dsName + ': ' + $usage + '・上限 ' + $poolRange + $(if ($poolCount -gt $nDs) { '（サブプール考慮）' } else { '' }) +
+                    (Val-Tx '・使用率 最大 ' $urSt.Max '' 'P0') + '・' + $waitText + $(if ($failSum -gt 0) { '・失敗 ' + (N0 $failSum) + ' 件' } else { '' }) +
+                    $(if ($auL.Count -gt 0) { '・平均保持 ' + (N0 (Cmp-Stat $auL).Med) + ' ms' } else { '' }) + $(if ($noStatN -gt 0) { ' (統計無効の ' + $noStatN + '/' + $nDs + ' タスクを除く)' } else { '' })
             }
 
             # 問題点
@@ -15893,7 +16027,12 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
                 $lv = [Math]::Max($lv, 1); Cmp-AddTag $tags 1 '統計無効'; $anyStatsOff = $true
                 $probL.Add($cLbl + '「' + $dsName + '」' + $offTasks.Count + '/' + $nDs + ' タスクでプール統計が無効 (statistics-enabled=false)')
             }
-            if ($redTasks.Count -gt 0 -and $waitTasks.Count -eq 0 -and $hitTasks.Count -eq 0 -and $hiUseTasks.Count -eq 0) {
+            $missingPeak = $nDs - $noStatN - $peakL.Count
+            if ($missingPeak -gt 0) {
+                $lv = [Math]::Max($lv, 1); Cmp-AddTag $tags 1 'データ不足'
+                $probL.Add($cLbl + '「' + $dsName + '」は ' + $nDs + ' タスク中 ' + $missingPeak + ' タスクで同時使用数の最大値を確認できませんでした。')
+            }
+            if ($null -ne $recMax -and $redTasks.Count -gt 0 -and $waitTasks.Count -eq 0 -and $hitTasks.Count -eq 0 -and $hiUseTasks.Count -eq 0) {
                 $lv = [Math]::Max($lv, 1); Cmp-AddTag $tags 1 '削減余地'
                 $probL.Add($cLbl + '「' + $dsName + '」' + $redTasks.Count + '/' + $nDs + ' タスクで最大プールに大きな余裕があります (使用率 最大 ' + (P0 $urSt.Max) + ')')
             }
@@ -15901,7 +16040,13 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
             # 改善提案 (データソース別)
             $cmdPath = '/subsystem=datasources/' + $(if ($dsType -eq 'xa') { 'xa-data-source' } else { 'data-source' }) + '=' + (Cli-Name $dsName)
             $minRecVal = $(if ($minRecL.Count -gt 0) { To-Int (Cmp-Stat $minRecL).Max } else { $null })
-            if ($offTasks.Count -lt $nDs -and $null -ne $rcSt) {
+            if ($null -eq $recMax -and $noStatN -lt $nDs) {
+                if ($unknownWait -eq 0 -and $missingPeak -eq 0 -and $noStatN -eq 0) {
+                    $lv = [Math]::Max($lv, 1); Cmp-AddTag $tags 1 'データ不足'
+                    $probL.Add($cLbl + '「' + $dsName + '」は期間全体の使用状況を確認できないタスクがあります。')
+                }
+                $imps.Add('【' + $cLbl + ' / ' + $dsName + '】一部またはすべてのタスクで判断に必要な値が不足しています。全タスク共通の上限変更は保留し、使用数と待ち件数を再計測してください。')
+            } elseif ($null -ne $recMax) {
                 $needMore = ($waitTasks.Count + $failTasks.Count + $hitTasks.Count + $hiUseTasks.Count -gt 0)
                 $cmdTxt = 'jboss-cli: ' + $cmdPath + ':write-attribute(name=max-pool-size,value=' + $recMax + ')' + $(if ($null -ne $minRecVal) { '、合わせて min-pool-size=' + $minRecVal + '・pool-prefill=true' } else { '' })
                 if ($recMax -gt $curMaxTop) {
@@ -15913,12 +16058,7 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
                     $anyIncrease = $true
                     $imps.Add('【' + $cLbl + ' / ' + $dsName + '】max-pool-size を全タスクで ' + (N0 $recMax) + ' に統一 (現在 ' + (Cmp-FmtUniqNums $curMaxUniq 'n0') + '。待ち・上限到達のあったタスクは増やす。' + $cmdTxt + ')')
                 } elseif ($needMore) {
-                    if ($needMoreEvalCount -eq 0 -and $offTasks.Count -gt 0) {
-                        $imps.Add('【' + $cLbl + ' / ' + $dsName + '】一部タスクで統計が無効のため max-pool-size の引き上げ判断を保留 (統計を有効化して再計測するとともに、接続の保持時間と DB の応答時間を確認)')
-                    } else {
-                        # 推奨値が現在の値と同じ = 接続を使うスレッド (HTTP の処理・EE・EJB) の上限で頭打ち (タスクのブックの詳細分析と同じ判断)
-                        $imps.Add('【' + $cLbl + ' / ' + $dsName + '】max-pool-size は現在の ' + (N0 $curMaxTop) + ' のまま (待ち・上限到達はありますが、接続を使う HTTP の処理スレッド・EE・EJB のスレッドの上限に達しているため、増やしても効果は限られます)。接続の保持時間の短縮と DB の応答時間の改善を優先')
-                    }
+                    $imps.Add('【' + $cLbl + ' / ' + $dsName + '】max-pool-size は現在の ' + (N0 $curMaxTop) + ' のままとし、接続の保持時間と DB の応答時間を確認してください。プールを広げる前に、接続を使う HTTP・EE・EJB のスレッド数の上限も確認してください。')
                 } elseif ($redTasks.Count -eq $nDs -and $recMax -lt $curMaxTop) {
                     $impsOpt.Add('【' + $cLbl + ' / ' + $dsName + '】max-pool-size を ' + (N0 $curMaxTop) + ' → ' + (N0 $recMax) + ' に減らすことを検討 (タスク数 × 最大プールで決まる DB の接続枠の節約。本番の想定ピークを見込んで決定)')
                 } elseif ($null -ne $minRecVal) {
@@ -15942,8 +16082,8 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
     if ($svcCurConnByDs.Count -gt 0) {
         $totParts = @()
         foreach ($dsName in $svcCurConnByDs.Keys) {
-            $cSum = To-Int $svcCurConnByDs[$dsName]
-            $rSum = To-Int $svcRecConnByDs[$dsName]
+            $cSum = $svcCurConnByDs[$dsName]
+            $rSum = $svcRecConnByDs[$dsName]
             $totParts += $dsName + ': 現在 ' + (N0 $cSum) + $(if ($rSum -ne $cSum) { ' → 推奨 ' + (N0 $rSum) } else { '' }) + ' 接続 (' + ($svcDetailByDs[$dsName] -join ' + ') + ')'
         }
         $resLines.Add('【サービス全体の最大接続数の合計】' + ($totParts -join ' / '))
@@ -15981,7 +16121,7 @@ function Eval-SvcDb($sg, [hashtable]$defById, [double]$fmin) {
     }
 
     $allProbs = @($probH.ToArray()) + @($probM.ToArray()) + @($probL.ToArray())
-    $probTxt = $(if ($allProbs.Count -gt 0) { '・' + ($allProbs -join "`n・") } elseif (-not $anyPool) { '期間中に使われたデータソースが無いため、評価の対象がありません。' } else { '重大な問題はありません（全タスク・コンテナ・データソースで、待ち・取得失敗が無く、使用率も目安の範囲内です）。' })
+    $probTxt = $(if ($allProbs.Count -gt 0) { '・' + ($allProbs -join "`n・") } elseif (-not $anyPool) { '期間中に使われたデータソースが無いため、評価の対象がありません。' } else { '計測できた範囲では重大な問題はありません。接続待ちや取得失敗は確認されず、使用率は目安の範囲内です。' })
     $impTxt = '・' + ($imps.ToArray() -join "`n・")
     return @('DB 接続プール', ($resLines.ToArray() -join "`n"), (Cmp-SevBadge $lv (Cmp-TagText $tags $lv)), $probTxt, $impTxt)
 }
@@ -16247,57 +16387,21 @@ function Eval-SvcCpu($sg, [hashtable]$defById, [double]$fmin) {
 # aggregate cannot be rescaled to a shorter window or used for older digests.
 function Get-AlignedRequestRates($tasks) {
     if ($tasks.Count -lt 2) { return $null }
-    $firstRows = $null
-    $series = [System.Collections.Generic.List[hashtable]]::new()
-    foreach ($t in $tasks) {
-        $prop = $t.D.PSObject.Properties['HttpIntervals']
-        if ($null -eq $prop -or $null -eq $prop.Value) { return $null }
-        $rows = @($prop.Value)
-        if ($rows.Count -lt 1 -or $rows.Count -gt 100000) { return $null }
-        if ($null -eq $firstRows) { $firstRows = $rows }
-        $map = @{}
-        $prevEnd = $null
-        foreach ($r in $rows) {
-            if ($null -eq $r -or $null -eq $r.PSObject.Properties['From'] -or
-                $null -eq $r.PSObject.Properties['To'] -or $null -eq $r.PSObject.Properties['Requests']) { return $null }
-            $a = $PerfRpt::D($r.From); $b = $PerfRpt::D($r.To); $n = $PerfRpt::D($r.Requests)
-            if ($null -eq $a -or $null -eq $b -or $null -eq $n -or $a -ge $b -or $n -lt 0 -or
-                ($null -ne $prevEnd -and $a -lt $prevEnd)) { return $null }
-            $map[$b] = $r
-            $prevEnd = $b
-        }
-        $series.Add($map)
+    $series = [PerfHttpInterval[][]]::new($tasks.Count)
+    for ($i = 0; $i -lt $tasks.Count; $i++) {
+        $rows = $tasks[$i].D.HttpIntervals
+        if ($rows -isnot [PerfHttpInterval[]]) { return $null }
+        $series[$i] = $rows
     }
-    $bestSeconds = 0.0; $curSeconds = 0.0; $prev = $null
-    $totals = [double[]]::new($tasks.Count)
-    $bestTotals = $null; $nIntervals = 0; $bestN = 0
-    foreach ($r in $firstRows) {
-        $a = [double]$r.From; $b = [double]$r.To
-        $all = $true
-        foreach ($map in $series) {
-            $p = $map[$b]
-            if ($null -eq $p -or $a -ne [double]$p.From) { $all = $false; break }
-        }
-        if (-not $all -or $prev -ne $a) {
-            [Array]::Clear($totals, 0, $totals.Length)
-            $curSeconds = 0.0; $nIntervals = 0
-        }
-        if (-not $all) { $prev = $null; continue }
-        for ($j = 0; $j -lt $series.Count; $j++) { $totals[$j] += [double]$series[$j][$b].Requests }
-        $curSeconds += $b - $a; $nIntervals++; $prev = $b
-        if ($curSeconds -gt $bestSeconds) {
-            $bestSeconds = $curSeconds; $bestTotals = [double[]]($totals.Clone()); $bestN = $nIntervals
-        }
-    }
-    if ($bestSeconds -le 0) { return $null }
-    $full = $true
-    foreach ($m in $series) { if ($m.Count -ne $bestN) { $full = $false; break } }
+    $bestSeconds = 0.0; $full = $false
+    $rates = [PerfHttpInterval]::AlignedRates($series, [ref]$bestSeconds, [ref]$full)
+    if ($null -eq $rates) { return $null }
     if ($full) {
         foreach ($t in $tasks) {
             if ($t.Start -ne $tasks[0].Start -or $t.End -ne $tasks[0].End) { $full = $false; break }
         }
     }
-    return [pscustomobject]@{ Rates = @(foreach ($n in $bestTotals) { $n / $bestSeconds }); Seconds = $bestSeconds; Full = $full }
+    return [pscustomobject]@{ Rates = $rates; Seconds = $bestSeconds; Full = $full }
 }
 
 # 構成の前提 (ALB・RDS Proxy・Aurora) に基づく、全サービス・全タスクの横断確認 (比較サマリーのサマリー。3.10.0)
@@ -16415,7 +16519,7 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
         $shared = [bool](Premise-Prop $p 'ProxyShared')
         $res = [System.Collections.Generic.List[string]]::new(); $probs = [System.Collections.Generic.List[string]]::new(); $imps = [System.Collections.Generic.List[string]]::new()
         $lv = 0; $tags = [System.Collections.Generic.List[object]]::new()
-        $capByDs = [ordered]@{}; $recByDs = [ordered]@{}; $peakByDs = [ordered]@{}; $bySvc = [ordered]@{}; $recGroups = [ordered]@{}; $nDbT = 0
+        $capByDs = [ordered]@{}; $recByDs = [ordered]@{}; $pkSum = 0.0; $unknownPeaks = 0; $bySvc = [ordered]@{}; $recGroups = [ordered]@{}; $nDbT = 0
         foreach ($t in $allT) {
             $db = $(if ($null -ne $t.D.Ana) { $t.D.Ana.Db } else { $null })
             if ($null -eq $db -or -not $db.HasFile -or @($db.Pools).Count -eq 0) { continue }
@@ -16423,18 +16527,19 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
             foreach ($pl in $db.Pools) {
                 $cap = $(if ($null -ne $pl.PoolCapacity) { [double]$pl.PoolCapacity } else { [double]$pl.CurMax })
                 $pc = [Math]::Max(1, (To-Int $pl.PoolCount)); $nm = [string]$pl.Name; $tp = [string]$pl.Type
-                if (-not $capByDs.Contains($nm)) { $capByDs[$nm] = 0.0; $recByDs[$nm] = 0.0; $peakByDs[$nm] = 0.0 }
+                if (-not $capByDs.Contains($nm)) { $capByDs[$nm] = 0.0; $recByDs[$nm] = 0.0 }
                 $capByDs[$nm] = [double]$capByDs[$nm] + $cap
-                if (-not [bool]$pl.NoStat) { $peakByDs[$nm] = [double]$peakByDs[$nm] + [double]$pl.PeakUse }
+                if ([bool]$pl.NoStat -or $null -eq $pl.PeakUse) { $unknownPeaks++ }
+                else { $pkSum += [double]$pl.PeakUse }
                 # Eval-SvcDb と同じ単位 (コンテナ × サービス × データソース × 種類) で統一推奨上限を算出する
                 $gk = ([string]$t.Comp) + '|' + ([string]$t.Svc) + '|' + $nm + '|' + $tp
                 if (-not $recGroups.Contains($gk)) {
-                    $recGroups[$gk] = [pscustomobject]@{ Name = $nm; SumCur = 0.0; PoolCount = 0; MinFloor = 0; RecMaxVals = (NewList) }
+                    $recGroups[$gk] = [pscustomobject]@{ Name = $nm; SumCur = 0.0; PoolCount = 0; TaskCount = 0; MinFloor = 0; RecMaxVals = (NewList) }
                 }
                 $rg = $recGroups[$gk]
-                $rg.SumCur += $cap; $rg.PoolCount += $pc
+                $rg.SumCur += $cap; $rg.PoolCount += $pc; $rg.TaskCount++
                 $rg.MinFloor = [Math]::Max($rg.MinFloor, (To-Int $pl.CurMin))
-                if (-not [bool]$pl.NoStat -and [string]$pl.Eval -notlike '判断できません*') { $rg.RecMaxVals.Add([double]$pl.RecMax) }
+                if (-not [bool]$pl.NoStat -and $null -ne $pl.RecMax -and [string]$pl.Eval -notlike '判断できません*') { $rg.RecMaxVals.Add([double]$pl.RecMax) }
                 $tCap += $cap
             }
             $sk = Svc-Name $t.Svc
@@ -16442,11 +16547,8 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
             $bySvc[$sk] = [double]$bySvc[$sk] + $tCap
         }
         foreach ($rg in $recGroups.Values) {
-            $gRec = $rg.SumCur
-            if ($rg.RecMaxVals.Count -gt 0) {
-                $gRecMax = [Math]::Max((To-Int (Cmp-Stat $rg.RecMaxVals).Max), $rg.MinFloor)
-                $gRec = [double]$rg.PoolCount * $gRecMax
-            }
+            $gRecMax = Get-CommonPoolMax $rg.RecMaxVals $rg.TaskCount $rg.MinFloor
+            $gRec = $(if ($null -eq $gRecMax) { $rg.SumCur } else { [double]$rg.PoolCount * $gRecMax })
             $recByDs[$rg.Name] = [double]$recByDs[$rg.Name] + $gRec
         }
         $res.Add('前提: ' + 'RDS Proxy' + $(if ($shared) { ' (アプリ DB・インフラ DB とも同じエンドポイント)' } else { '' }) + '。')
@@ -16456,9 +16558,10 @@ function Eval-PremiseCross($p, $groups, $allT, [hashtable]$defById) {
         } else {
             $capSum = 0.0; foreach ($v in $capByDs.Values) { $capSum += [double]$v }
             $recSum = 0.0; foreach ($v in $recByDs.Values) { $recSum += [double]$v }
-            $pkSum = 0.0; foreach ($v in $peakByDs.Values) { $pkSum += [double]$v }
-            $res.Add('【今回の対象 ' + $nDbT + ' タスク (全サービス・フロント / バック)】プールの上限の合計 ' + (N0 $capSum) + ' 本 (' + (@(@($capByDs.Keys) | ForEach-Object { $_ + ' ' + (N0 $capByDs[$_]) }) -join '・') + ')' + $(if ([Math]::Abs($recSum - $capSum) -ge 0.5) { '、推奨値にした場合 ' + (N0 $recSum) + ' 本' } else { '' }) + '、同時使用の最大の合計 ' + (N0 $pkSum) + ' 本 (タスクごとの最大の合計で、同じ時刻とは限りません)')
-            $res.Add('【サービス別のプールの上限の合計】' + (@(@($bySvc.Keys) | ForEach-Object { $_ + ' ' + (N0 $bySvc[$_]) + ' 本' }) -join '・') + ' (期間中に使われたデータソース)')
+            $peakText = $(if ($unknownPeaks -gt 0) { '一部のプールで同時使用数が不明なため、最大使用数の合計は算出していません。' }
+                else { '各プールの最大使用数の合計は ' + (N0 $pkSum) + ' 本です。ピークの時刻はプールごとに異なる場合があります。' })
+            $res.Add('【今回の対象 ' + $nDbT + ' タスク (全サービス・フロント / バック)】プールの上限の合計 ' + (N0 $capSum) + ' 本 (' + (@(@($capByDs.Keys) | ForEach-Object { $_ + ' ' + (N0 $capByDs[$_]) }) -join '・') + ')' + $(if ([Math]::Abs($recSum - $capSum) -ge 0.5) { '、推奨値にした場合 ' + (N0 $recSum) + ' 本' } else { '' }) + '。' + $peakText)
+            $res.Add('【サービス別のプールの上限の合計】' + (@(@($bySvc.Keys) | ForEach-Object { $_ + ' ' + (N0 $bySvc[$_]) + ' 本' }) -join '・') + ' (統計が無効なものを含む評価対象のデータソース)')
             if ($shared) { $probs.Add('前提では、アプリ DB とインフラ DB は同じ RDS Proxy です。その前提なら、クライアント接続の上限は対象タスクのプール上限の合計です (本番では最大タスク数の分)。接続先が違うときはこの合計を使わないでください') }
             if ($dbFailT.Count -gt 0 -or $dbWaitT.Count -gt 0) {
                 $lv = [Math]::Max($lv, 2); Cmp-AddTag $tags 2 '接続の待ちあり'
@@ -17963,7 +18066,7 @@ idle|使われない物理接続をプールに残す時間 (idle-timeout-minute
 uff|検証に失敗した接続を、待たずに捨てるか (use-fast-fail)。false のときは取得タイムアウトまで待つことがあります。
 nsp|CSV に記録された no-tx-separate-pool。true の XA では、トランザクションに参加する接続と参加しない接続を分けて保管します。出力条件で true / false を選ぶと、XA の計算にはその指定を使います。
 jn|JNDI 名 (アプリが接続を探す名前)。
-se|プールの統計の有効 / 無効 (statistics-enabled)。false のときは使用数・待ちが 0 のままです。
+se|プールの統計の有効 / 無効 (statistics-enabled)。無効な期間の使用数や待ち件数は不明です。再開後は最初に取得できた値を基準に増分を計算します。
 @COL|①HTTP
 l|Undertow のサーバー / リスナーの種類 (http・https・ajp) / リスナー名。
 rq|区間に処理したリクエストの数。
@@ -17974,7 +18077,7 @@ avg|区間の 1 リクエストあたりの平均処理時間。リスナーの 
 max|最大の処理時間 (統計の有効化から)。record-request-start-time=true のときだけ値が入ります。
 tot|リクエスト数の累計。
 etot|エラー数の累計。
-st|Undertow の統計の有効 / 無効 (statistics-enabled)。
+st|Undertow の統計の有効 / 無効 (statistics-enabled)。無効な期間は件数と処理時間を集計しません。再開後は最初に取得できた値を基準に増分を計算します。
 rr|処理時間の記録 (record-request-start-time) の有効 / 無効。
 @COL|①セッション
 dep|デプロイメント (war・ear) の名前。
@@ -18027,7 +18130,7 @@ ns|区間のネストしたトランザクションの数。
 inf|実行中のトランザクションの数。
 act|平均コミット時間 (統計の有効化からの平均。ナノ秒の値をミリ秒に換算)。
 tot|開始したトランザクションの累計。
-se|トランザクションの統計の有効 / 無効。
+se|トランザクションの統計の有効 / 無効。無効な期間をまたぐ増分は集計せず、再開後の最初の値を基準に計算します。
 @COL|①JVM（CLI）
 ok|jboss-cli で値を取得できたか (1 = 成功、0 = 応答なし: 高負荷・長い GC 停止・停止中)。
 ms|jboss-cli の 1 回の取得にかかった時間。
@@ -21237,18 +21340,19 @@ function ConvertTo-PsNote($v) {
     return $v
 }
 # 比較サマリーの区間データ (From / To / Requests) を、行ごとの再帰変換をせずに PerfHttpInterval[] にする
-# (2,000 区間で約 1 秒かかっていたものが数十ミリ秒になる)。想定外の形は従来どおり ConvertTo-PsNote で変換する。
+# 旧版のデータや壊れた区間は負荷分散の判定から外し、ほかの指標は再出力に使う。
 function ConvertTo-HttpIntervalList($v) {
-    if ($null -eq $v -or $v -is [string] -or $v -isnot [System.Collections.IList]) { return (ConvertTo-PsNote $v) }
+    if ($v -isnot [System.Collections.IList] -or $v.Count -gt 100000) { return $null }
     $out = [PerfHttpInterval[]]::new($v.Count)
     for ($i = 0; $i -lt $v.Count; $i++) {
         $r = $v[$i]
-        if ($null -eq $r) { return (ConvertTo-PsNote $v) }
+        if ($null -eq $r) { return $null }
         if ($r -is [System.Collections.IDictionary]) { $a = $r['From']; $b = $r['To']; $n = $r['Requests'] }
         else { $a = $r.From; $b = $r.To; $n = $r.Requests }
-        if ($null -eq $a -or $null -eq $b -or $null -eq $n) { return (ConvertTo-PsNote $v) }
-        $x = New-Object PerfHttpInterval
-        $x.From = [double]$a; $x.To = [double]$b; $x.Requests = [double]$n
+        $a = $PerfRpt::D($a); $b = $PerfRpt::D($b); $n = $PerfRpt::D($n)
+        if ($null -eq $a -or $null -eq $b -or $null -eq $n) { return $null }
+        $x = [PerfHttpInterval]::new()
+        $x.From = $a; $x.To = $b; $x.Requests = $n
         $out[$i] = $x
     }
     return , $out
@@ -21319,13 +21423,18 @@ function ConvertFrom-TaskDigestJson([string]$json) {
     $kind = [string](Get-NodeProp $root 'kind')
     if ($kind -ne 'task' -or [int]$ver -ne 1) { return $null }
     $tMin = Get-NodeProp $root 'tMin'; $tMax = Get-NodeProp $root 'tMax'
+    # 一覧や比較表の書き出しまで異常な日付を持ち越すと、正常なブックも再出力できなくなる。
+    # Read-TaskDigest がファイルごとに読み取りエラーを扱える段階で検査する。
+    if ($null -ne $tMin) { $tMin = [double]$tMin; [void][DateTime]::FromOADate($tMin) }
+    if ($null -ne $tMax) { $tMax = [double]$tMax; [void][DateTime]::FromOADate($tMax) }
+    if ($null -ne $tMin -and $null -ne $tMax -and $tMin -gt $tMax) { throw '比較用の情報で計測終了時刻が開始時刻より前になっています。' }
     $ana = ConvertTo-PsNote (Get-NodeProp $root 'ana')
     return [pscustomobject]@{
         Who = (ConvertTo-WhoNote (Get-NodeProp $root 'who'))
         File = ''
         Path = ''
-        TMin = $(if ($null -eq $tMin) { $null } else { [double]$tMin })
-        TMax = $(if ($null -eq $tMax) { $null } else { [double]$tMax })
+        TMin = $tMin
+        TMax = $tMax
         HttpIntervals = (ConvertTo-HttpIntervalList (Get-NodeProp $root 'httpIntervals'))
         V = (ConvertTo-MetricHash (Get-NodeProp $root 'metrics'))
         T = (ConvertTo-TextHash (Get-NodeProp $root 'eval'))
@@ -21401,13 +21510,14 @@ function Find-SummarySourceReports([string]$root) {
         $item = { param($kind, $reason) [pscustomobject]@{ Path = $fi.FullName; RelPath = $rel; FileName = $name; Kind = $kind; Reason = $reason } }
         if ($name.StartsWith('~$', [StringComparison]::OrdinalIgnoreCase)) { $skipped.Add((& $item 'lock' '一時ファイル')); continue }
         $isXlsx = $name.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase)
-        if ($isXlsx -and $name.StartsWith('perf_summary_', [StringComparison]::OrdinalIgnoreCase)) { $skipped.Add((& $item 'summary' '比較サマリー')); continue }
-        if ($isXlsx -and $name.StartsWith('perf_item_guide_', [StringComparison]::OrdinalIgnoreCase)) { $skipped.Add((& $item 'guide' '項目説明書')); continue }
         if (-not $isXlsx) { $skipped.Add((& $item 'other' 'レポート以外のファイル')); continue }
         $dg = Read-TaskDigest $fi.FullName
         $isReportName = $name.StartsWith('perf_report_', [StringComparison]::OrdinalIgnoreCase)
-        if ($null -ne $dg -and $dg.PSObject.Properties['ReadError']) { $skipped.Add((& $item 'unreadable' ('読めないファイル (' + $dg.ReadError + ')'))); continue }
+        # -OutputPath で任意の名前を付けたタスクもある。比較用の情報がある場合は名前より内容を優先する。
         if ($null -eq $dg -or $null -eq $dg.Who) {
+            if ($name.StartsWith('perf_summary_', [StringComparison]::OrdinalIgnoreCase)) { $skipped.Add((& $item 'summary' '比較サマリー')); continue }
+            if ($name.StartsWith('perf_item_guide_', [StringComparison]::OrdinalIgnoreCase)) { $skipped.Add((& $item 'guide' '項目説明書')); continue }
+            if ($null -ne $dg -and $dg.PSObject.Properties['ReadError']) { $skipped.Add((& $item 'unreadable' ('読めないファイル (' + $dg.ReadError + ')'))); continue }
             if ($isReportName) { $skipped.Add((& $item 'nodigest' '比較用の情報がありません (この機能より前のレポート、または別のブック)')) }
             else { $skipped.Add((& $item 'otherxlsx' 'タスクのレポートではありません')) }
             continue
@@ -21978,19 +22088,20 @@ try {
     if ($multi) { Write-Info ("{0} 個のブックを 1 つずつ作成します" -f $todo.Count) }
     $progPlan = Get-ReportProgressPlan $todo.Count ($todo.Count -ge 2) (-not [bool]$NoItemGuide)
     Update-ReportProgress ([Math]::Max(1.0, $progPlan.PrepEnd - 1.0)) '対象タスクを確定しました' ("出力対象: {0} 件" -f $todo.Count) $true
-    $explicitFile = -not $multi -and $OutputPath.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase)
+    # 複数タスクの出力先として作った .xlsx で終わるフォルダーは、次回もフォルダーとして使う。
+    $outputFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+    $explicitFile = -not $multi -and $OutputPath.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase) -and -not [IO.Directory]::Exists($outputFull)
     if ($multi -and $OutputPath.EndsWith('.xlsx', [StringComparison]::OrdinalIgnoreCase)) {
         # .xlsx のファイル名は perf/ が 1 つのときだけ使える。複数のときは、そのパスを出力先のフォルダーとして使う (その旨を警告で知らせる)
         Write-Warning ("-OutputPath に .xlsx のファイル名を指定しましたが、作成するブックが {0} 個あるため、このパスを出力先のフォルダーとして使います: {1}" -f $todo.Count, $OutputPath)
     }
-    $outputFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $outputRoot = $(if ($explicitFile) { Split-Path -Parent $outputFull } else { $outputFull })
     $usedNames = @{}
     for ($ti = 0; $ti -lt $todo.Count; $ti++) {
         $item = $todo[$ti]
         $d = $item.Dir; $who = $item.Who
         # 同じファイル名になるとき (通常は LOG_ID で分かれる) は _2、_3 … を付ける
-        $fname = $who.FileName; $no = 2
+        $fname = $(if ($explicitFile) { [IO.Path]::GetFileName($outputFull) } else { $who.FileName }); $no = 2
         while ($usedNames.ContainsKey($fname)) { $fname = [IO.Path]::GetFileNameWithoutExtension($who.FileName) + '_' + $no + '.xlsx'; $no++ }
         $usedNames[$fname] = 1
         $taskDir = $outputRoot

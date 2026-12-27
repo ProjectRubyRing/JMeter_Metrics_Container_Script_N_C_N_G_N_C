@@ -545,7 +545,7 @@ try {
     Ok ($chk.Summary.Contains($ANA_CPU) -and $chk.Summary.Contains($ANA_HEAP) -and $chk.Summary.Contains($ANA_DB)) 'summary has the detailed analysis of CPU, heap and DB pool'
     Ok ($chk.Summary.Contains('2.50 vCPU') -and $chk.Summary.Contains('-XX:ActiveProcessorCount=3')) 'CPU: 2.50 vCPU and ActiveProcessorCount=3 (p95 1.41 cores / share 0.5, run queue > CPUs)'
     Ok ($chk.Summary.Contains('-Xms768m -Xmx768m')) 'heap: -Xms768m -Xmx768m (Xmx 512, GC time 4.3%, live data about 178 MB)'
-    Ok ($chk.Summary.Contains('xa-data-source=ExampleXADS:write-attribute(name=max-pool-size,value=10)')) 'DB pool: ExampleXADS (max 5, 7310 waits) -> max-pool-size=10 with the jboss-cli command'
+    Ok ($chk.Summary.Contains('xa-data-source=ExampleXADS:write-attribute(name=max-pool-size,value=10)')) 'DB pool: ExampleXADS (max 5, 7178 waits) -> max-pool-size=10 with the jboss-cli command'
     # ($six would be the same variable as $SIX, the file list: PowerShell ignores the case of variable names)
     $sixChk = Test-Xlsx $sixBook
     Ok ($sixChk.Sheets -contains $SCHED3 -and $sixChk.Summary.Contains($NEED) -and $sixChk.Summary.Contains('cpu_env.csv') -and $sixChk.Summary.Contains('jfr_gc.csv')) '6-file perf/: the summary proposes the missing metrics (cpu_env.csv, jfr_gc.csv, ...)'

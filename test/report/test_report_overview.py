@@ -897,7 +897,7 @@ class ReportOverview(unittest.TestCase):
         with locked.open("rb"), self.assertRaises(AssertionError):
             run_report("-InputPath", self.input_back, "-OutputPath", locked, "-NoItemGuide")
         self.assertEqual(previous, locked.read_bytes())
-        self.assertEqual([], list(locked.parent.glob(".locked.xlsx.*.tmp")))
+        self.assertEqual([], list(locked.parent.glob(".perfrpt_*.tmp")))
         run_report("-InputPath", self.input_back, "-OutputPath", locked, "-NoItemGuide")
         with ZipFile(locked) as book:
             digest = json.loads(ET.fromstring(book.read("customXml/item1.xml")).text)
@@ -929,7 +929,7 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("断定しません", text)
         self.assertIn("JTL", text)
         self.assertIn("max-pool-size の合計は 15 本", text)
-        self.assertIn("サブプール考慮後の合計保管上限は 30 本", text)
+        self.assertIn("サブプールを含む接続数の合計上限は 30 本", text)
         self.assertNotIn("IdleClientTimeout は 30", text)
         self.assertIn("validate-on-match と background-validation の一方だけを true", text)
 
