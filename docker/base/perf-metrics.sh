@@ -2607,20 +2607,39 @@ pm_hz_page() {
 
 pm_top_threads_loop() {
     PM_NAME=top-threads
+    _pm_th_pipe=""
+    trap '[ -n "${_pm_th_pipe:-}" ] && pm_kill_tree "${_pm_th_pipe}"; exit 0' TERM INT
     pm_wait_jboss || return 0
     while :; do
-        pm_jboss_alive || PM_JPID="$(pm_find_jboss_pid)" || { sleep 5; continue; }
+        if ! pm_jboss_alive; then
+            PM_JPID="$(pm_find_jboss_pid)" || {
+                sleep 5 &
+                _pm_th_pipe=$!
+                wait "${_pm_th_pipe}"
+                _pm_th_pipe=""
+                continue
+            }
+        fi
         pm_log INFO "③ top -H (JBoss pid=${PM_JPID} のスレッド別 CPU 上位 ${PERF_TOP_THREADS} 件) を開始します"
-        # shellcheck disable=SC2086
-        ( LC_ALL=C TERM=dumb exec top -b -H -p "${PM_JPID}" -d "${PERF_TOP_INTERVAL}" ${PM_TOP_W} ) 2>> "${PM_W}/top.err" \
-            | awk -v top="${PERF_TOP_THREADS}" -v outf="${PM_OUT}/os_top_threads.csv" "${PM_TOPTH_AWK}"
-        sleep 5
+        (
+            # shellcheck disable=SC2086
+            ( LC_ALL=C TERM=dumb exec top -b -H -p "${PM_JPID}" -d "${PERF_TOP_INTERVAL}" ${PM_TOP_W} ) 2>> "${PM_W}/top.err" \
+                | awk -v top="${PERF_TOP_THREADS}" -v outf="${PM_OUT}/os_top_threads.csv" "${PM_TOPTH_AWK}"
+        ) &
+        _pm_th_pipe=$!
+        wait "${_pm_th_pipe}"
+        _pm_th_pipe=""
+        sleep 5 &
+        _pm_th_pipe=$!
+        wait "${_pm_th_pipe}"
+        _pm_th_pipe=""
     done
 }
 
 pm_run_top() {
     PM_NAME=top
-    trap 'exit 0' TERM INT
+    _pm_th_pid=""; _pm_top_pipe=""
+    trap '[ -n "${_pm_top_pipe:-}" ] && pm_kill_tree "${_pm_top_pipe}"; [ -n "${_pm_th_pid:-}" ] && pm_kill_tree "${_pm_th_pid}"; exit 0' TERM INT
     pm_csv_init "${PM_OUT}/os_top_summary.csv" "${PM_TOP_SUM_H}"
     pm_csv_init "${PM_OUT}/os_top_process.csv" "${PM_TOP_PROC_H}"
     [ "${PERF_TOP_THREADS}" -gt 0 ] && pm_csv_init "${PM_OUT}/os_top_threads.csv" "${PM_TOP_TH_H}"
@@ -2640,14 +2659,23 @@ pm_run_top() {
     [ "${PERF_TOP_RAW}" = true ] && _pm_raw="${PM_OUT}/os_top.log"
     if [ "${PERF_TOP_THREADS}" -gt 0 ]; then
         ( pm_top_threads_loop ) &
+        _pm_th_pid=$!
     fi
     pm_log INFO "③ top: ${PERF_TOP_INTERVAL} 秒間隔"
     while :; do
-        # shellcheck disable=SC2086
-        ( LC_ALL=C TERM=dumb exec top -b -c -d "${PERF_TOP_INTERVAL}" ${PM_TOP_W} ) 2>> "${PM_W}/top.err" \
-            | awk -v rawf="${_pm_raw}" -v sumf="${PM_OUT}/os_top_summary.csv" -v procf="${PM_OUT}/os_top_process.csv" "${pm_role_awk}${PM_TOP_AWK}"
+        (
+            # shellcheck disable=SC2086
+            ( LC_ALL=C TERM=dumb exec top -b -c -d "${PERF_TOP_INTERVAL}" ${PM_TOP_W} ) 2>> "${PM_W}/top.err" \
+                | awk -v rawf="${_pm_raw}" -v sumf="${PM_OUT}/os_top_summary.csv" -v procf="${PM_OUT}/os_top_process.csv" "${pm_role_awk}${PM_TOP_AWK}"
+        ) &
+        _pm_top_pipe=$!
+        wait "${_pm_top_pipe}"
+        _pm_top_pipe=""
         pm_log WARN "③ top が終了しました。5 秒後に再開します (詳細: ${PM_W}/top.err)"
-        sleep 5
+        sleep 5 &
+        _pm_top_pipe=$!
+        wait "${_pm_top_pipe}"
+        _pm_top_pipe=""
     done
 }
 

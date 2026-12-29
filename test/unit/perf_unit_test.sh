@@ -873,6 +873,61 @@ sleep 0.2
 check "pm_kill_tree: starttime が一致するプロセスは SIGTERM で止める" '! kt_alive "$kt_match"'
 kill "$kt_match" 2>/dev/null; wait "$kt_match" 2>/dev/null
 
+echo "################ pm_run_top: 親 PID への単体 SIGTERM で top と top-threads の両子孫も孤児化せず停止する"
+TTOP="$(mktemp -d)"
+mkdir -p "$TTOP/bin" "$TTOP/out" "$TTOP/work"
+cat > "$TTOP/bin/top" << 'EOF'
+#!/bin/sh
+case "$*" in
+  *-n\ 1*)
+    echo "top - 00:00:00 up 1 day,  0 users,  load average: 0.00, 0.00, 0.00"
+    exit 0
+    ;;
+  *-v*)
+    echo "procps-ng 4.0.0"
+    exit 0
+    ;;
+  *-H*)
+    echo "$$" > "$TTOP_DIR/top_h.pid"
+    exec sleep 300
+    ;;
+  *)
+    echo "$$" > "$TTOP_DIR/top_c.pid"
+    exec sleep 300
+    ;;
+esac
+EOF
+chmod +x "$TTOP/bin/top"
+sleep 300 & ttop_jboss=$!
+PATH="$TTOP/bin:$PATH" TTOP_DIR="$TTOP" FakeJboss="$ttop_jboss" sh -c '
+  . "$1"
+  PM_OUT="$2/out"; PM_W="$2/work"; PM_LOG_FILE="$2/out/collector.log"
+  PERF_TOP_INTERVAL=10; PERF_TOP_THREADS=5; PERF_TOP_RAW=false
+  pm_wait_jboss() { PM_JPID="$FakeJboss"; return 0; }
+  pm_jboss_alive() { kill -0 "$FakeJboss" 2>/dev/null; }
+  pm_find_jboss_pid() { echo "$FakeJboss"; }
+  pm_run_top
+' sh "$PM" "$TTOP" >/dev/null 2>&1 &
+ttop_runner=$!
+ttop_wait=0
+while [ "$ttop_wait" -lt 40 ]; do
+  [ -s "$TTOP/top_c.pid" ] && [ -s "$TTOP/top_h.pid" ] && break
+  sleep 0.1
+  ttop_wait=$((ttop_wait + 1))
+done
+ttop_cpid="$(cat "$TTOP/top_c.pid" 2>/dev/null || true)"
+ttop_hpid="$(cat "$TTOP/top_h.pid" 2>/dev/null || true)"
+check "pm_run_top: top と top -H の両サブプロセスが起動している" '[ -n "$ttop_cpid" ] && [ -n "$ttop_hpid" ] && kt_alive "$ttop_cpid" && kt_alive "$ttop_hpid"'
+kill -TERM "$ttop_runner" 2>/dev/null
+wait "$ttop_runner" 2>/dev/null
+ttop_rc=$?
+sleep 0.3
+check "pm_run_top: SIGTERM で exit 0 し、top と top -H のどちらも孤児として残らない" '[ "$ttop_rc" -eq 0 ] && ! kt_alive "$ttop_cpid" && ! kt_alive "$ttop_hpid"'
+check "pm_run_top: 正常停止時に異常終了の再開 WARN ログを出さない" '! grep -q "top が終了しました" "$TTOP/out/collector.log" 2>/dev/null'
+kill "$ttop_jboss" "$ttop_cpid" "$ttop_hpid" 2>/dev/null || true
+wait "$ttop_jboss" 2>/dev/null || true
+rm -rf "$TTOP"
+
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

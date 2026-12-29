@@ -567,5 +567,107 @@ class LiteFunctions(unittest.TestCase):
         self.assertEqual(want, lines)
 
 
+class ReportImprovementsRegression(unittest.TestCase):
+    """Regression coverage for tar path fallback, C# layout/grid helpers, and unified Japanese wording."""
+
+    def test_resolve_tar_exe_handles_empty_system_root(self):
+        source = report.SCRIPT.read_text(encoding='utf-8-sig')
+        main = re.search(r'(?s)<#PERFRPT-MAIN\r?\n(.*?)\r?\nPERFRPT-MAIN#>', source).group(1)
+        fn_tar = re.search(r'(?ms)^function Resolve-TarExe\b.*?^}\r?$', main).group(0)
+        fn_pack = re.search(r'(?ms)^function Test-PackTarName\b.*?^}\r?$', main).group(0)
+        fn_zip = re.search(r'(?ms)^function Test-ZipSiblingPackTar\b.*?^}\r?$', main).group(0)
+        code = '\n'.join([
+            '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
+            fn_tar, fn_pack, fn_zip,
+            "$env:SystemRoot = ''",
+            '$resolved = Resolve-TarExe',
+            'Write-Output ("RESOLVED_TYPE=" + $resolved.GetType().Name)',
+            '$ok = Test-ZipSiblingPackTar "nonexistent.tar" "perf_task_20261020_120000.tar" "perf" @("perf") @{}',
+            'Write-Output ("ZIP_TAR_NO_THROW=" + $ok)',
+        ])
+        with tempfile.TemporaryDirectory() as work:
+            p = Path(work) / 'tar_test.ps1'
+            p.write_text(code, encoding='utf-8-sig')
+            r = subprocess.run([os.environ.get('HPROF_TEST_POWERSHELL', report.SHELL), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(p)],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = r.stdout.decode('utf-8', 'replace')
+        self.assertEqual(0, r.returncode, out)
+        self.assertIn('RESOLVED_TYPE=String', out)
+        self.assertIn('ZIP_TAR_NO_THROW=False', out)
+
+    def test_sec_row_span_matches_sec_rows_including_long_split(self):
+        source = report.SCRIPT.read_text(encoding='utf-8-sig')
+        cs = re.search(r"(?s)\$PerfRptSource = @'\r?\n(.*?)\r?\n'@", source).group(1).replace('@@PERFRPT_VERSION@@', 'test')
+        code = """
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $cs = [IO.File]::ReadAllText($args[0], [Text.Encoding]::UTF8)
+        Add-Type -TypeDefinition $cs -ErrorAction Stop
+        $coln = [PerfRpt]::ExcelColumnNames()
+        $styles = @{ key = 12; wrap = 16; text = 5; code = 33 }
+        $longText = ('長い説明文の折り返しテストです。' * 120)
+        $rows = @(
+            ,@('短い項目', '1行の説明'),
+            ,@('分割項目', $longText),
+            ,@('コード行', @{ V = ('line ' * 80); F = 'code' })
+        )
+        $fms = [string[]]@('key', 'wrap')
+        $pos = [int[]]@(1, 2)
+        $spans = [int[]]@(0, 1)
+        $widths = [double[]]@(18.0, 24.0, 24.0)
+        $sb = [Text.StringBuilder]::new()
+        $merges = [Collections.Generic.List[string]]::new()
+        $endRow = [PerfRpt]::SecRows($rows, $fms, $pos, $spans, $styles, 5, $widths, $coln, 10, $sb, $merges)
+        $span = [PerfRpt]::SecRowSpan($rows, $fms, $pos, $spans, $styles, $widths)
+        Write-Output ("ACTUAL=" + ($endRow - 10) + " SPAN=" + $span)
+        """
+        with tempfile.TemporaryDirectory() as work:
+            cs_path = Path(work) / 'PerfRpt.cs'
+            ps_path = Path(work) / 'span_test.ps1'
+            cs_path.write_text(cs, encoding='utf-8')
+            ps_path.write_text(code, encoding='utf-8-sig')
+            r = subprocess.run([os.environ.get('HPROF_TEST_POWERSHELL', report.SHELL), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ps_path), str(cs_path)],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = r.stdout.decode('utf-8', 'replace').strip()
+        self.assertEqual(0, r.returncode, out)
+        m = re.search(r'ACTUAL=(\d+) SPAN=(\d+)', out)
+        self.assertIsNotNone(m, out)
+        self.assertGreater(int(m.group(1)), 3, 'long row should split across >1 Excel rows')
+        self.assertEqual(m.group(1), m.group(2), out)
+
+    def test_wording_unification_and_guide_completeness_across_multi_task(self):
+        with tempfile.TemporaryDirectory() as work:
+            inp = Path(work) / 'in'
+            for idx, tid in enumerate(('task_alpha_001', 'task_beta_002')):
+                dst = inp / 'front' / 'logs' / 'intra-api' / 'mid' / tid / 'perf'
+                shutil.copytree(FIXTURE.parent / 'perf_sample', dst)
+                meta = dst / 'perf_meta.csv'
+                mtxt = meta.read_text(encoding='utf-8')
+                mtxt = re.sub(r'(?m)^container,log_id,.*$', f'container,log_id,"{tid}"', mtxt)
+                if idx == 1:
+                    mtxt = mtxt.replace('/mid/', f'/mid/{tid}_x/')
+                meta.write_text(mtxt, encoding='utf-8', newline='\n')
+            out = Path(work) / 'out'
+            report.run_report('-InputPath', inp, '-OutputPath', out, '-MemoryLeakGuide')
+            task_books = sorted(out.rglob('perf_report_*.xlsx'))
+            cmp_books = sorted(out.rglob('perf_summary_*.xlsx'))
+            guide_books = sorted(out.rglob('perf_item_guide_*.xlsx'))
+            self.assertEqual(2, len(task_books))
+            self.assertEqual(1, len(cmp_books))
+            self.assertEqual(1, len(guide_books))
+            guide = report.read_sheets(guide_books[0])
+            guide_blob = '\n'.join(text_of(sh) for sh in guide.values())
+            self.assertNotIn('この項目の説明はまだありません', guide_blob)
+            self.assertIn('実行中に CPU の実行権を奪われた回数', guide_blob)
+            self.assertIn('スレッドの生成と破棄が繰り返されています', guide_blob)
+            self.assertIn('停止時間が GC 時間より大幅に長い', guide_blob)
+            self.assertIn('出力先のフォルダー構成ごと移動してください', guide_blob)
+            for stale in ('CPU を取り上げられた回数', 'スレッドを作っては捨てています', '停止が GC 時間より大きく多い', '仕事を待っていない'):
+                self.assertNotIn(stale, guide_blob)
+            tbook = report.read_sheets(task_books[0])
+            tblob = '\n'.join(text_of(sh) for sh in tbook.values())
+            for stale in ('CPU を取り上げられた回数', '仕事を待っていない'):
+                self.assertNotIn(stale, tblob)
+
+
 if __name__ == '__main__':
     unittest.main()
