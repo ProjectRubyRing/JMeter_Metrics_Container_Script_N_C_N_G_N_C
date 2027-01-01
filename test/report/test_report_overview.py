@@ -1543,9 +1543,9 @@ class ReportOverview(unittest.TestCase):
         write_csv(edge_perf / "os_top_summary.csv", "epoch,cpu_us,cpu_sy,cpu_id", [
             (t0, 30.0, 5.0, 65.0), (t0 + 10, 40.0, 6.0, 54.0),
         ])
-        # Non-overlapping epoch in os_top_threads -> must not inject all-blank t1/tsum columns.
+        # os_top_threads far from every summary (more than half the interval) -> must not inject all-blank t1/tsum columns.
         write_csv(edge_perf / "os_top_threads.csv", "epoch,rank,tid,thread,cpu_pct", [
-            (t0 + 5, 1, 101, "worker-1", 55.0),
+            (t0 + 45, 1, 101, "worker-1", 55.0),
         ])
         edge_out = self.out.parent / "cpu_charts_edge_out"
         edge_stdout = run_report("-InputPath", edge_root, "-OutputPath", edge_out, "-UseRecordedTime",
@@ -1564,6 +1564,7 @@ class ReportOverview(unittest.TestCase):
         self.assertNotIn("os_top_threads max(cpu_pct)", edge_sheets["③top概要"].values())
         chart_sheet_txt = "\n".join(edge_sheets["グラフ"].values())
         self.assertIn("-From / -To の期間指定は反映されません", chart_sheet_txt)
+        self.assertIn("・期間合計 330 ms でした。", chart_sheet_txt)
 
         # 3. Comparison summary: all populated CPU metrics graphed for both service and task + composite CPU charts.
         cmp_root = self.out.parent / "cpu_charts_cmp"
@@ -1871,6 +1872,9 @@ class ReportOverview(unittest.TestCase):
         self.assertEqual("", digest["eval"]["preused"])
         text = "\n".join(summary.values())
         self.assertIn("・前提と違う値: タスクの cpu (前提 4 / メトリクス 1 vCPU)", text)
+        for item in ("このコンテナ (フロント) の cpu (前提 0.996 / メトリクス 0.5 vCPU)", "このコンテナ (フロント) の memory (前提 6,144 / メトリクス 2,048 MiB)",
+                     "最大ヒープ (-Xmx) (前提 4,096 / メトリクス 512 MB)", "初期ヒープ (-Xms) (前提 4,096 / メトリクス 64 MB)"):
+            self.assertIn(item, digest["eval"]["prediff"])
         self.assertIn("構成の前提 (タスク 4 vCPU・このコンテナ 0.996 vCPU) とタスク定義の値が違うため、タスク定義 (メトリクス) の値で評価しています", text)
 
     def test_3100_no_premise_keeps_metric_only_behaviour(self):
@@ -1901,7 +1905,7 @@ class ReportOverview(unittest.TestCase):
         self.assertNotIn("タスクの cpu", digest["eval"]["preused"])
         self.assertEqual(6144, digest["ana"]["Heap"]["MemLim"])
         self.assertEqual(5460, digest["metrics"]["xmx"])
-        self.assertIn("このコンテナ (バック) の memory (前提 8,192 MiB)", digest["eval"]["prediff"])
+        self.assertIn("このコンテナ (バック) の memory (前提 8,192 / メトリクス 6,144 MiB)", digest["eval"]["prediff"])
 
     def test_3100_premise_heap_checked_against_observed_heap(self):
         """3.10.0: a premise -Xmx that the observed heap exceeds is not used; a committed heap below the premise -Xms
@@ -1962,7 +1966,7 @@ class ReportOverview(unittest.TestCase):
         self.assertIn("MaxDatabaseConnectionsAllowed", rows["RDS Proxy（接続の合計）"][3])
         self.assertIn("ライター (AZ3) の ACUUtilization", rows["Aurora（DB 側の確認）"][3])
         self.assertIn("メトリクスと前提が違うタスク 1 / 4", rows["構成の前提との差"][0])
-        self.assertIn("フロント intra-web dddd4444: 最大ヒープ (-Xmx) (前提 -Xmx4096m)", rows["構成の前提との差"][2])
+        self.assertIn("フロント intra-web dddd4444: 最大ヒープ (-Xmx) (前提 4,096 / メトリクス 1,024 MB)", rows["構成の前提との差"][2])
         self.assertIn("構成の前提 (ALB・RDS Proxy・Aurora) に基づく確認では、", "\n".join(s.values()))
         run_report("-SummaryFrom", out, "-SummaryAll")
         rebuilt = next(p for p in summary_path.parent.glob("perf_summary_*.xlsx") if p != summary_path)

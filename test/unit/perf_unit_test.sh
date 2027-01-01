@@ -919,6 +919,10 @@ ttop_cpid="$(cat "$TTOP/top_c.pid" 2>/dev/null || true)"
 ttop_hpid="$(cat "$TTOP/top_h.pid" 2>/dev/null || true)"
 check "pm_run_top: top と top -H の両サブプロセスが起動している" '[ -n "$ttop_cpid" ] && [ -n "$ttop_hpid" ] && kt_alive "$ttop_cpid" && kt_alive "$ttop_hpid"'
 kill -TERM "$ttop_runner" 2>/dev/null
+# (止まらない版でも待ち続けないように、5 秒で打ち切って失敗にする)
+ttop_wait=0
+while kt_alive "$ttop_runner" && [ "$ttop_wait" -lt 50 ]; do sleep 0.1; ttop_wait=$((ttop_wait + 1)); done
+kt_alive "$ttop_runner" && kill -KILL "$ttop_runner" 2>/dev/null
 wait "$ttop_runner" 2>/dev/null
 ttop_rc=$?
 sleep 0.3
@@ -927,6 +931,57 @@ check "pm_run_top: 正常停止時に異常終了の再開 WARN ログを出さ�
 kill "$ttop_jboss" "$ttop_cpid" "$ttop_hpid" 2>/dev/null || true
 wait "$ttop_jboss" 2>/dev/null || true
 rm -rf "$TTOP"
+
+echo "################ pm_run_jstat: 親 PID への単体 SIGTERM で常駐の jstat も孤児化せず停止する (3.3.9)"
+TJST="$(mktemp -d)"
+mkdir -p "$TJST/out" "$TJST/work"
+cat > "$TJST/jstat" << 'EOF'
+#!/bin/sh
+case "$*" in
+  *" 1 1") echo "LGCC"; exit 0 ;;
+esac
+echo "$$" > "$TJST_DIR/jstat.pid"
+exec sleep 300
+EOF
+chmod +x "$TJST/jstat"
+sleep 300 & tjst_jboss=$!
+TJST_DIR="$TJST" FakeJboss="$tjst_jboss" sh -c '
+  . "$1"
+  PM_OUT="$2/out"; PM_W="$2/work"; PM_LOG_FILE="$2/out/collector.log"
+  PERF_JSTAT_INTERVAL=10
+  pm_wait_jboss() { PM_JPID="$FakeJboss"; return 0; }
+  pm_jboss_alive() { kill -0 "$FakeJboss" 2>/dev/null; }
+  pm_find_jboss_pid() { echo "$FakeJboss"; }
+  pm_resolve_tool() { return 0; }
+  pm_tool_desc() { echo "fake jstat"; }
+  pm_tool_exec() ( exec "$TJST_DIR/jstat" "$@" )
+  pm_hsperf_exists() { return 0; }
+  pm_hsperf_shared_check() { return 0; }
+  pm_run_jstat
+' sh "$PM" "$TJST" >/dev/null 2>&1 &
+tjst_runner=$!
+tjst_wait=0
+while [ "$tjst_wait" -lt 40 ]; do
+  [ -s "$TJST/jstat.pid" ] && break
+  sleep 0.1
+  tjst_wait=$((tjst_wait + 1))
+done
+tjst_pid="$(cat "$TJST/jstat.pid" 2>/dev/null || true)"
+check "pm_run_jstat: 常駐の jstat が起動している" '[ -n "$tjst_pid" ] && kt_alive "$tjst_pid"'
+kill -TERM "$tjst_runner" 2>/dev/null
+# (止まらない版でも待ち続けないように、5 秒で打ち切って失敗にする)
+tjst_wait=0
+while kt_alive "$tjst_runner" && [ "$tjst_wait" -lt 50 ]; do sleep 0.1; tjst_wait=$((tjst_wait + 1)); done
+tjst_intime=1
+if kt_alive "$tjst_runner"; then tjst_intime=0; kill -KILL "$tjst_runner" 2>/dev/null; fi
+wait "$tjst_runner" 2>/dev/null
+tjst_rc=$?
+sleep 0.3
+check "pm_run_jstat: SIGTERM で 5 秒以内に exit 0 し、jstat が孤児として残らない" '[ "$tjst_intime" -eq 1 ] && [ "$tjst_rc" -eq 0 ] && ! kt_alive "$tjst_pid"'
+check "pm_run_jstat: 正常停止時に「終了しました。5 秒後に再開」のログを出さない" '! grep -q "が終了しました" "$TJST/out/collector.log" 2>/dev/null'
+kill "$tjst_jboss" "$tjst_pid" 2>/dev/null || true
+wait "$tjst_jboss" 2>/dev/null || true
+rm -rf "$TJST"
 
 echo
 echo "RESULT: PASS=$PASS FAIL=$FAIL"

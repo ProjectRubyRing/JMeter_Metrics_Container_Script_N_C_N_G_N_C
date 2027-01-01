@@ -101,7 +101,7 @@ class ReportFixes3129(unittest.TestCase):
             leak = sheet_text(sheets['メモリリーク調査'])
             self.assertIn('PERF_PACK_HPROF=true', leak)
             self.assertNotIn('PERF_PACK_HEAPDUMP', leak)
-            self.assertIn('perf-metrics.sh 3.3.1 ～ 3.3.8 に追加できます', leak)
+            self.assertIn('perf-metrics.sh 3.3.1 ～ 3.3.9 に追加できます', leak)
             self.assertIn('9 か所に追加・置き換え', leak)
 
             # -To で再起動の前に絞ると、そのときに動いていた (古い) JVM の集計になる
@@ -226,7 +226,7 @@ $o | ConvertTo-Json -Compress
         self.assertEqual(1, v['atLimit'])                      # 5.0 ≧ 4.0 (上限 0 の行は数えない)
         self.assertEqual([3, 8.5, 12.0], v['cpu'])            # 合計の列が 1.0 以上で、両方が数値の行 (2.0・5.0・1.5)
         self.assertEqual([5.0, 5.5, 0], v['trend'])            # 最初の 2 個の平均 5.0 → 最後の 2 個の平均 5.5 (差が最大 9 の 10% 未満 = 横ばい)
-        self.assertEqual([1.0, 4.0, 6.0], v['trough'])         # 先頭 1 個を除き 3 等分: 前半の最小 1、後半の最小 4、最大 6
+        self.assertEqual([1.0, 4.0, 6.0, 6.0], v['trough'])    # 先頭 1 個を除き 3 等分: 前半の最小 1、後半の最小 4、最大 6、後半の最大 6
         self.assertTrue(v['short'])
 
 

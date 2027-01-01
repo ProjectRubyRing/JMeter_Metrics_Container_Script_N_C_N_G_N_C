@@ -4,6 +4,8 @@
     can parse it whatever the file encoding is
   - the program block <#PERFRPT-MAIN ... PERFRPT-MAIN#> does not contain "#>" (it would end the block comment)
   - no tab characters
+  - every character can be saved as CP932 (Windows ANSI in Japanese): PowerShell 5.1 and the ANSI bootstrap accept such a copy,
+    and a character like U+00B5 (micro sign) would be lost in it
   - the SHA-256 in $JfrJavaSha256 is the one of the PerfJfrCsv.java that perf-metrics.sh writes
     (perf-metrics.sh: printf '%s\n' "${PM_JFR_JAVA}"), so -ConvertJfr accepts it
   - the thread-name groups of the report (C# ThreadGroup, used for top -H) are the same patterns, in the
@@ -42,6 +44,10 @@ if '#>' in body:
     problems.append('report: "#>" inside the program block at line %d' % (s[:start + len('<#PERFRPT-MAIN') + body.index('#>')].count(nl) + 1))
 if '\t' in s:
     problems.append('report: tab character at line %d' % (s[:s.index('\t')].count(nl) + 1))
+lost = ['U+%04X at line %d' % (ord(ch), i) for i, line in enumerate(s.split(nl), 1) for ch in line
+        if ord(ch) > 127 and not ch.encode('cp932', 'ignore')]
+if lost:
+    problems.append('report: characters that CP932 does not have: %s' % ', '.join(lost[:5]))
 
 pm = io.open(PERF, encoding='utf-8').read()
 for patch_name in ('pin_method.patch', 'container_link_method.patch'):

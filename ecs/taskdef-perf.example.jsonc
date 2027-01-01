@@ -70,7 +70,7 @@
         { "name": "PERF_INTERVAL",      "value": "10" },              // ①②③④ の既定の間隔 (秒)
         { "name": "PERF_JCMD_INTERVAL", "value": "60" },              // jcmd (ヒープ詳細・スレッド状態) の間隔 (秒)
         { "name": "PERF_TZ",            "value": "Asia/Tokyo" }       // CSV の timestamp 列のタイムゾーン
-        // { "name": "PERF_NMT",          "value": "summary" }        // ネイティブメモリも記録 (JVM が数 % 重くなる)
+        // { "name": "PERF_NMT",          "value": "summary" }        // ネイティブメモリも記録 (JVM が 5〜10% 重くなる)
         // { "name": "PERF_THREADDUMP",   "value": "full" }           // スレッドダンプの全文も保存
         // { "name": "PERF_JFR",          "value": "false" }          // JFR を記録しない
         // { "name": "PERF_METRICS_ENABLED", "value": "false" }       // 性能試験用イメージのまま収集だけ止める

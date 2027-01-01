@@ -337,19 +337,19 @@ param(
 $CmpTitle = $(if ($Title) { $Title + '　比較サマリー' } else { '性能試験メトリクス 比較サマリー' })
 if (-not $Title) { $Title = '性能試験メトリクス レポート' }
 $ErrorActionPreference = 'Stop'
-$Version = '3.13.1'
+$Version = '3.13.2'
 $ScriptDir = $(if ($BootScriptDir) { $BootScriptDir } else { (Get-Location).ProviderPath })
 $DefaultInputDir = Join-Path $ScriptDir 'input'
 $DefaultOutputDir = Join-Path $ScriptDir 'output'
 $DefaultMaxRows = 200000
 $DefaultInteractiveLatestPerService = 6
 $ExcelMaxDataRows = 1048570
-# perf-metrics.sh 3.0.0 ～ 3.3.8 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
+# perf-metrics.sh 3.0.0 ～ 3.3.9 が perf/jfr/ に書く PerfJfrCsv.java の SHA-256 (-ConvertJfr で実行してよいものか確かめる)
 #   1 件目: 3.0.0 ～ 3.3.0 旧版 (2026-12-06 まで) / 2 件目: 3.3.0 以降 / 3 件目: 3.3.1 (チャンク引き継ぎ・CodeCache 境界補正) / 4 件目: 3.3.2 (集計を JVM ごとに分離し jvm_start_ms 列を追加) / 5 件目: 3.3.4 (既存 CSV の保護)
 #   6 件目: 3.3.5 (0 バイトの終了時ダンプを読み飛ばし、書き込み中の最新チャンクで変換を止めない)
 #   7 件目: 3.3.6 (壊れた終了時ダンプを同じ PID のチャンクで置き換える・URL のユーザー情報を伏せる)
-#   8 件目: 3.3.7 (壊れた終了時ダンプを読み飛ばす前に未処理のリポジトリチャンクの存在を確かめる)。3.3.8 は 3.3.7 と同じ
-$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.8'
+#   8 件目: 3.3.7 (壊れた終了時ダンプを読み飛ばす前に未処理のリポジトリチャンクの存在を確かめる)。3.3.8・3.3.9 は 3.3.7 と同じ
+$JfrJavaFrom = 'perf-metrics.sh 3.0.0 ～ 3.3.9'
 $JfrJavaSha256 = @(
     'FF12E2218FF562D8E4F849FF0C749A757FC7E334F068121A845CC4A8BA5CCA7A',
     '7DDD6FD2E4FB43F4B4C329EB4745E4ECE572999B122A5F8B13D4E212E3556446',
@@ -366,7 +366,11 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $Inv = [Globalization.CultureInfo]::InvariantCulture
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
-function Write-Info([string]$Message) { Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message) }
+function Write-Info([string]$Message) { Write-Host ('[' + [DateTime]::Now.ToString('HH:mm:ss', $Inv) + '] ' + $Message) }
+# 表ごとの処理のログは、行数の多い表 (1 万行以上) のときだけ出す。Write-Host は 1 行に 1 ms 以上かかり、タスクごとに 30 行ほど
+# 出していたため、タスクの多い実行ほど遅く、ログも読みにくかった (全体の進み具合は「[進捗 …]」の行で分かる)
+$LogBigRows = 10000
+function Write-BigInfo([int]$rows, [string]$Message) { if ($rows -ge $LogBigRows) { Write-Info $Message } }
 
 #------------------------------------------------------------------------------
 # コンソール進捗表示 (進捗率 0%～100% のログ行 + Write-Progress バー)
@@ -484,7 +488,6 @@ $FMTS = @{ text = $S_TEXT; textc = $S_TEXTC; wrap = $S_WRAP; int = $S_INT; dec1 
 # 値を丸める桁数 (ファイルを小さくするため。表示は書式に従う)
 $ROUND = @{ int = 0; dec1 = 2; dec2 = 3; dec3 = 4; pct = 4 }
 $NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
-$FONT = '<a:latin typeface="Meiryo UI"/><a:ea typeface="Meiryo UI"/><a:cs typeface="Meiryo UI"/>'
 
 $StylesXml = @'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -735,7 +738,7 @@ function Ws-End([string]$orient, [bool]$fit, [bool]$drawing, [string]$repTitle, 
 }
 function Merges([System.Collections.Generic.List[string]]$m) {
     if ($m.Count -eq 0) { return '' }
-    $s = '<mergeCells count="' + $m.Count + '">'; foreach ($x in $m) { $s += '<mergeCell ref="' + $x + '"/>' }; return $s + '</mergeCells>'
+    return '<mergeCells count="' + $m.Count + '"><mergeCell ref="' + [string]::Join('"/><mergeCell ref="', $m.ToArray()) + '"/></mergeCells>'
 }
 function Wrap-Stat($s) {
     if ($null -eq $s) { return $null }
@@ -1602,7 +1605,7 @@ public class PerfRpt {
             t.Rows.Add(row);
         }
         if (invalidTime > 0) warning = string.Format(Inv, "{0}: timestamp/epoch を解釈できない {1} 行をスキップしました", path, invalidTime);
-        if (invalidWidth > 0) warning += string.Format(Inv, " {0}: ヘッダと列数が異なる {1} 行をスキップしました", path, invalidWidth);
+        if (invalidWidth > 0) warning += string.Format(Inv, " {0}: 見出しと列数が異なる {1} 行を読み飛ばしました", path, invalidWidth);
         string rw = ReaderWarnings(path, csv);
         if (rw.Length > 0) warning += " " + rw;
         warning = warning.Trim();
@@ -3731,20 +3734,23 @@ public class PerfRpt {
         return new double[] { fa, la, dir };
     }
 
-    // 時刻順の値の、最初の 10% を除いた残りを 3 等分した最初と最後の部分の最小値と、全体の最大 { 前半の最小, 後半の最小, 最大 }。6 個未満なら null
+    // 時刻順の値の、最初の 10% を除いた残りを 3 等分した最初と最後の部分の最小値・全体の最大・最後の部分の最大
+    // { 前半の最小, 後半の最小, 最大, 後半の最大 }。6 個未満なら null
     public static double[] TroughOf(List<double> l) {
         if (l == null || l.Count < 6) return null;
         int n = l.Count;
         int skip = (int)Math.Floor(n * 0.1);
         int k3 = Math.Max(1, (int)Math.Floor((n - skip) / 3.0));
-        double e = double.MaxValue, la = double.MaxValue, mx = 0.0;
+        double e = double.MaxValue, la = double.MaxValue, mx = 0.0, lm = 0.0;
         for (int i = skip; i < n; i++) {
             double v = l[i];
             if (v > mx) mx = v;
             if (i < skip + k3 && v < e) e = v;
-            if (i >= n - k3 && v < la) la = v;
+            if (i < n - k3) continue;
+            if (v < la) la = v;
+            if (v > lm) lm = v;
         }
-        return new double[] { e, la, mx };
+        return new double[] { e, la, mx, lm };
     }
 
     // 条件を満たした値の数。op: 0 = 等しい、1 = より大きい、2 = 以上、3 = より小さい、4 = 以下
@@ -3863,36 +3869,71 @@ public class PerfRpt {
         return n;
     }
 
-    // ③topスレッド の行を ③top概要 の日時ごとに集計する: { 日時 → 1 位のスレッドの CPU%, 日時 → 上位の合計 } (小数 1 桁に丸める)
+    // ③topスレッド の 1 回の取得 (同じ日時の行) ごとに 1 位のスレッドの CPU% と上位の合計を求め、時刻がいちばん近い ③top概要 の行に
+    // 対応させる: { ③top概要 の日時 → 1 位のスレッドの CPU%, 同 → 上位の合計 } (小数 1 桁に丸める)。
+    // top と top -H は別のプロセスで動くため、取得の時刻は 1～数秒ずれる (同じ日時だけを突き合わせると、ほとんど対応しない)。
+    // 取得間隔 (概要の間隔の中央値。分からなければスレッドの間隔) の半分より離れたものは対応させない
     public static Hashtable[] TopThreadsByTime(IList topRows, int topTimeCol, IList thrRows, int thrTimeCol, int thrValCol) {
-        HashSet<double> times = new HashSet<double>();
-        if (topRows != null && topTimeCol >= 0) {
-            for (int i = 0; i < topRows.Count; i++) {
-                object[] r = RowAt(topRows, i);
-                if (r == null || topTimeCol >= r.Length) continue;
-                object tv = Unwrap(r[topTimeCol]);
-                if (tv is double) times.Add((double)tv);
-            }
-        }
+        double[] times = DistinctTimes(topRows, topTimeCol);
         Dictionary<double, double> top1 = new Dictionary<double, double>(), sum = new Dictionary<double, double>();
-        List<double> order = new List<double>();
-        if (thrRows != null && thrTimeCol >= 0 && thrValCol >= 0) {
+        if (times.Length > 0 && thrRows != null && thrTimeCol >= 0 && thrValCol >= 0) {
             for (int i = 0; i < thrRows.Count; i++) {
                 object[] r = RowAt(thrRows, i);
                 if (r == null || thrTimeCol >= r.Length || thrValCol >= r.Length) continue;
                 object tv = Unwrap(r[thrTimeCol]);
-                if (!(tv is double) || !times.Contains((double)tv)) continue;
-                double v;
-                if (!TryNum(r[thrValCol], out v)) continue;
-                double k = (double)tv, cur;
-                if (!top1.TryGetValue(k, out cur)) { order.Add(k); top1[k] = v; sum[k] = v; continue; }
+                double v, cur;
+                if (!(tv is double) || !TryNum(r[thrValCol], out v)) continue;
+                double k = (double)tv;
+                if (!top1.TryGetValue(k, out cur)) { top1[k] = v; sum[k] = v; continue; }
                 if (v > cur) top1[k] = v;
                 sum[k] = sum[k] + v;
             }
         }
+        double[] frames = new double[top1.Count];
+        top1.Keys.CopyTo(frames, 0);
+        Array.Sort(frames);
+        double step = MedianStep(times);
+        if (step <= 0) step = MedianStep(frames);
+        Dictionary<double, double> near = new Dictionary<double, double>();   // ③top概要 の日時 → 対応させた ③topスレッド の日時
+        foreach (double f in frames) {
+            int ix = Array.BinarySearch(times, f);
+            if (ix < 0) {
+                ix = ~ix;
+                if (ix >= times.Length || (ix > 0 && f - times[ix - 1] <= times[ix] - f)) ix--;
+            }
+            double gap = Math.Abs(times[ix] - f), old;
+            if (gap > step / 2 + 1e-9) continue;
+            if (!near.TryGetValue(times[ix], out old) || gap < Math.Abs(times[ix] - old)) near[times[ix]] = f;
+        }
         Hashtable h1 = new Hashtable(), h2 = new Hashtable();
-        foreach (double k in order) { h1[k] = Math.Round(top1[k], 1); h2[k] = Math.Round(sum[k], 1); }
+        foreach (KeyValuePair<double, double> p in near) { h1[p.Key] = Math.Round(top1[p.Value], 1); h2[p.Key] = Math.Round(sum[p.Value], 1); }
         return new Hashtable[] { h1, h2 };
+    }
+
+    // 日時の列の値を、重複なく昇順に並べる
+    static double[] DistinctTimes(IList rows, int timeCol) {
+        HashSet<double> seen = new HashSet<double>();
+        if (rows != null && timeCol >= 0) {
+            for (int i = 0; i < rows.Count; i++) {
+                object[] r = RowAt(rows, i);
+                if (r == null || timeCol >= r.Length) continue;
+                object tv = Unwrap(r[timeCol]);
+                if (tv is double) seen.Add((double)tv);
+            }
+        }
+        double[] a = new double[seen.Count];
+        seen.CopyTo(a);
+        Array.Sort(a);
+        return a;
+    }
+
+    // 昇順の日時の、間隔の中央値 (2 個未満なら 0)
+    static double MedianStep(double[] sorted) {
+        if (sorted.Length < 2) return 0;
+        double[] d = new double[sorted.Length - 1];
+        for (int i = 0; i < d.Length; i++) d[i] = sorted[i + 1] - sorted[i];
+        Array.Sort(d);
+        return d[d.Length / 2];
     }
 
     // ③topスレッド のスレッド (名前・TID) ごとの CPU% の最大 { 名前, TID, 最大 } (初めに出てきた順。同じ最大値は先に出てきた行)
@@ -4335,8 +4376,8 @@ function Expand-PerfArchive([string]$file) {
                 if ($null -ne $za) { $za.Dispose() }
             }
         } else {
-            $tarExe = 'tar'
-            if ($env:SystemRoot -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\tar.exe'))) { $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe' }
+            $tarExe = Resolve-TarExe
+            if ($tarExe -eq '') { throw "展開に使う tar が見つかりません: $file" }
             # 作業ディレクトリ .work は展開しない (perf-metrics.sh 3.1.0 までの pack は、/tmp に書けないときの .work と
             # jboss-cli の FIFO (cli.in) も入れていた。Windows の tar.exe は FIFO を作れずに失敗するため)
             if ($MemoryLeakAnalysis) {
@@ -4472,8 +4513,9 @@ function Resolve-TarExe() {
         $winTar = Join-Path $env:SystemRoot 'System32\tar.exe'
         if (Test-Path -LiteralPath $winTar) { return $winTar }
     }
-    $cmd = Get-Command 'tar' -CommandType Application -ErrorAction SilentlyContinue
-    if ($null -ne $cmd) { return $cmd.Source }
+    # (PATH に tar が 2 つ以上あると Get-Command は配列を返すため、先に見つかる 1 つだけを使う)
+    $cmd = Get-Command 'tar' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $cmd) { return [string]$cmd.Source }
     return ''
 }
 function Test-SiblingPackArchive([string]$arcPath, [string]$arcName, [string]$parentDir, [string[]]$sibDirs) {
@@ -4804,7 +4846,9 @@ function Build-Sheet($t, [string]$name, [string]$title, [string]$note, [int]$fre
     $tx = [bool[]]::new($n); $rd = [int[]]::new($n)
     for ($i = 0; $i -lt $n; $i++) {
         $s = $specs[$i]
-        $sh.C[$s.Id] = Add-Col $sh $s.Cat $s.Label $s.Key $s.Fmt $s.W $s
+        # (Add-Col と同じ。列の数だけ呼ぶため、ここでは関数を通さない)
+        $sh.Cols.Add([pscustomobject]@{ Cat = $s.Cat; Label = $s.Label; Key = $s.Key; Fmt = $s.Fmt; W = $s.W; Spec = $s })
+        $sh.C[$s.Id] = $sh.Cols.Count
         $o = $OPS[$s.Op]; if ($null -eq $o) { throw "未定義の計算: $($s.Op)" }
         $op[$i] = [int]$o
         $ix = [System.Collections.Generic.List[int]]::new()
@@ -5035,12 +5079,19 @@ function Add-CsvSection($sections, $t, [string]$title, [string]$note, [object[]]
 }
 $SEC_STYLE = @{ text = $S_TEXT; textc = $S_TEXTC; wrap = $S_WRAP; key = $S_KEY; bold = $S_WRAPB; big = $S_BIG; int = $S_INT; dec1 = $S_DEC1; dec2 = $S_DEC2; dec3 = $S_DEC3; pct = $S_PCT; dt = $S_DT; dts = $S_DTS; dtms = $S_DTMS; intb = $S_INTB; dec1b = $S_DEC1B; dec2b = $S_DEC2B; pctb = $S_PCTB; muted = $S_MUTED; note = $S_NOTEW; sevh = $S_SEVH; sevm = $S_SEVM; sevl = $S_SEVL; code = $S_CODE }
 # 書式の末尾の +N は右へ N 列を結合 (+ だけなら右端まで)。値は @{ V = 値; F = 書式 } で 1 セルだけ書式を変えられる
+# (書式・位置・列数の組み合わせはどのタスクでもほぼ同じため、結果を残しておく)
+$SecSpanCache = @{}
 function Sec-Span([string]$fm, [int]$pos, [int]$nc) {
+    $ck = $fm + '|' + $pos + '|' + $nc
+    $hit = $SecSpanCache[$ck]
+    if ($null -ne $hit) { return $hit }
     $m = [regex]::Match($fm, '^([a-z0-9]+)(\+([0-9]*))?$')
     $base = $m.Groups[1].Value; $span = 0
     if ($m.Groups[2].Success) { if ($m.Groups[3].Value -eq '') { $span = $nc - $pos } else { $span = [int]$m.Groups[3].Value } }
     if ($pos + $span -gt $nc) { $span = [Math]::Max(0, $nc - $pos) }
-    return @($base, $span)
+    $hit = @($base, $span)
+    $SecSpanCache[$ck] = $hit
+    return $hit
 }
 # セクションを XML の行にする。$r は開始行 ([ref])。結合範囲は $merges に足す
 function Sec-Xml($sec, [double[]]$widths, [ref]$r, [System.Collections.Generic.List[string]]$merges) {
@@ -5053,7 +5104,7 @@ function Sec-Xml($sec, [double[]]$widths, [ref]$r, [System.Collections.Generic.L
     if ($sec.Note -ne '') {
         [void]$cb.Clear()
         [void]$cb.Append((StrC ('A' + $row) $sec.Note $S_NOTEW))
-        for ($j = 2; $j -le $nc; $j++) { [void]$cb.Append((EmptyC ($COLN[$j] + $row) $S_NOTEW)) }
+        [void]$cb.Append([PerfRpt]::EmptyCells($COLN, 2, $nc, $row, $S_NOTEW))
         [void]$sb.Append((Row $row $cb.ToString() (Note-Ht $sec.Note $total $nc)))
         if ($nc -gt 1) { $merges.Add('A' + $row + ':' + $COLN[$nc] + $row) }
         $row++
@@ -5072,8 +5123,7 @@ function Sec-Xml($sec, [double[]]$widths, [ref]$r, [System.Collections.Generic.L
         for ($i = 0; $i -lt $nh -and $i -lt $fms.Count; $i++) {
             $pos = $posL[$i]; $e = $pos + $spans[$i]
             [void]$cb.Append((StrC ($COLN[$pos] + $row) $sec.Head[$i] $S_HDR))
-            for ($j = $pos + 1; $j -le $e; $j++) { [void]$cb.Append((EmptyC ($COLN[$j] + $row) $S_HDR)) }
-            if ($e -gt $pos) { $merges.Add($COLN[$pos] + $row + ':' + $COLN[$e] + $row) }
+            if ($e -gt $pos) { [void]$cb.Append([PerfRpt]::EmptyCells($COLN, $pos + 1, $e, $row, $S_HDR)); $merges.Add($COLN[$pos] + $row + ':' + $COLN[$e] + $row) }
             $wd = 0.0; for ($j = $pos; $j -le $e; $j++) { $wd += $widths[$j - 1] }
             $hh = [PerfRpt]::HeadHt([string]$sec.Head[$i], $wd, ($e - $pos + 1), $hh)
         }
@@ -5156,18 +5206,6 @@ $LineStyles = @(
     @('000000', 22225, 'solid'), @('595959', 15875, 'dash'), @('8C8C8C', 15875, 'sysDot'),
     @('262626', 12700, 'lgDash'), @('A6A6A6', 15875, 'dashDot'), @('404040', 12700, 'sysDash'), @('7F7F7F', 12700, 'lgDashDot')
 )
-function C-Title([string]$t, [int]$sz) {
-    return '<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="' + $sz + '" b="1"><a:solidFill><a:srgbClr val="000000"/></a:solidFill>' + $FONT + '</a:defRPr></a:pPr><a:r><a:rPr lang="ja-JP" altLang="en-US" sz="' + $sz + '" b="1"><a:solidFill><a:srgbClr val="000000"/></a:solidFill>' + $FONT + '</a:rPr><a:t>' + (X $t) + '</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
-}
-function Ax-Title([string]$t, [bool]$horizontal = $false) {
-    $bp = $(if ($horizontal) { '<a:bodyPr/>' } else { '<a:bodyPr rot="-5400000" vert="horz"/>' })
-    return '<c:title><c:tx><c:rich>' + $bp + '<a:lstStyle/><a:p><a:pPr><a:defRPr sz="800" b="0"><a:solidFill><a:srgbClr val="404040"/></a:solidFill>' + $FONT + '</a:defRPr></a:pPr><a:r><a:rPr lang="ja-JP" altLang="en-US" sz="800" b="0"><a:solidFill><a:srgbClr val="404040"/></a:solidFill>' + $FONT + '</a:rPr><a:t>' + (X $t) + '</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
-}
-function Tx-Pr([int]$sz, [string]$rot) {
-    return '<c:txPr><a:bodyPr' + $(if ($rot -ne '') { ' rot="' + $rot + '" vert="horz"' } else { '' }) + '/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="' + $sz + '"><a:solidFill><a:srgbClr val="404040"/></a:solidFill>' + $FONT + '</a:defRPr></a:pPr><a:endParaRPr lang="ja-JP"/></a:p></c:txPr>'
-}
-$AXLN = '<c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="808080"/></a:solidFill></a:ln></c:spPr>'
-$GRID = '<c:majorGridlines><c:spPr><a:ln w="6350"><a:solidFill><a:srgbClr val="E0E0E0"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>'
 function Axis-Num([object]$v, [bool]$positiveOnly = $false) {
     return [PerfRpt]::AxisNum($v, $positiveOnly)
 }
@@ -5876,7 +5914,7 @@ function Convert-Jfr([string]$dir, [string]$interval) {
     $jd = Join-Path $dir 'jfr'
     $src = Join-Path $jd 'PerfJfrCsv.java'
     if (-not (Test-Path -LiteralPath $src)) { Write-Warning "JFR の変換プログラムがありません: $src"; return $null }
-    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.3.8 が書いたものと同じか確かめる
+    # 入力に含まれるプログラムを実行するため、perf-metrics.sh 3.0.0 ～ 3.3.9 が書いたものと同じか確かめる
     $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
     if ($JfrJavaSha256 -notcontains $hash) {
         Write-Warning ("$src が $JfrJavaFrom の PerfJfrCsv.java と一致しません (SHA-256 $hash)。安全のため変換しません。コンテナで perf-metrics.sh jfr-csv を実行してください")
@@ -6465,7 +6503,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
 
     # ==================== ① jboss-cli ====================
     if ($TB.ContainsKey('cli_datasource')) {
-        Write-Info '集計: ① DB 接続プール'
+        Write-BigInfo $TB['cli_datasource'].Rows.Count '集計: ① DB 接続プール'
         $dsTable = $TB['cli_datasource']
         $typeIndex = $(if ($dsTable.I.ContainsKey('ds_type')) { [int]$dsTable.I['ds_type'] } else { -1 })
         $separateIndex = $(if ($dsTable.I.ContainsKey('no_tx_separate_pool')) { [int]$dsTable.I['no_tx_separate_pool'] } else { -1 })
@@ -6546,7 +6584,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'ds' $sh
     }
     if ($TB.ContainsKey('cli_undertow')) {
-        Write-Info '集計: ① HTTP'
+        Write-BigInfo $TB['cli_undertow'].Rows.Count '集計: ① HTTP'
         $sh = Build-Sheet $TB['cli_undertow'] '①HTTP' 'HTTP リスナー（Undertow、リスナー別の時系列）' ('① jboss-cli の /subsystem=undertow/server=*/http-listener=* など。エラーは Undertow のリスナーが返した HTTP 500 応答の数 (error-count) です (502/503/504 や ALB 等のエラー応答は含まないため、全体のエラーは JMeter やロードバランサーのログでも確認してください)。平均・最大処理時間は、リスナーの record-request-start-time=true のときだけ値が入ります (既定は false のため空欄。応答時間は JMeter の結果で確認してください)。送受信バイト数は Container Insights のネットワーク転送量と重なるため取得していません。') 2 $T1 @(
             (CT), (C 'l' '基本' 'リスナー' 'server / type / listener' 'text' 30 'join' 'server,listener_type,listener'),
             (C 'rq' 'リクエスト（区間）' '件数' 'Δ request-count' 'int' 11 'delta' 'request-count'),
@@ -6564,7 +6602,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'web' $sh
     }
     if ($TB.ContainsKey('cli_session')) {
-        Write-Info '集計: ① セッション'
+        Write-BigInfo $TB['cli_session'].Rows.Count '集計: ① セッション'
         $sh = Build-Sheet $TB['cli_session'] '①セッション' 'HTTP セッション（デプロイメント別の時系列）' '① jboss-cli の /deployment=*/subsystem=undertow。上限 -1 は無制限です。生存時間は期限切れになったセッションの値です (秒)。セッションはヒープを使うため、作成数が多いときはヒープ使用量と合わせて確認してください。' 2 $T1 @(
             (CT), (C 'dep' '基本' 'デプロイメント' 'deployment' 'text' 22 'raw' 'deployment'), (C 'ctx' '基本' 'コンテキスト' 'context-root' 'text' 14 'raw' 'context-root'),
             (C 'act' 'セッション数' 'アクティブ' 'active-sessions' 'int' 10 'raw' 'active-sessions'),
@@ -6582,7 +6620,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'ses' $sh
     }
     if ($TB.ContainsKey('cli_threadpool')) {
-        Write-Info '集計: ① スレッドプール'
+        Write-BigInfo $TB['cli_threadpool'].Rows.Count '集計: ① スレッドプール'
         $sh = Build-Sheet $TB['cli_threadpool'] '①スレッドプール' 'EE・EJB のスレッドプール（プール別の時系列）' '① jboss-cli の /subsystem=ejb3/thread-pool=* と /subsystem=ee/managed-executor-service=*・managed-scheduled-executor-service=*。EJB は「最大到達」= largest-thread-count、EE は max-thread-count です。拒否は EJB だけ、ハング (hung-task-threshold 超過) は EE だけの項目です。HTTP の処理スレッドは「①IOワーカー」を見てください。' 2 $T1 @(
             (CT), (C 'ty' '基本' '種類' 'pool_type' 'text' 12 'raw' 'pool_type'), (C 'pl' '基本' 'プール' 'pool' 'text' 16 'raw' 'pool'),
             (C 'ac' 'スレッド' '実行中' 'active' 'int' 8 'raw' 'active'), (C 'cu' 'スレッド' '現在' 'current' 'int' 7 'raw' 'current'),
@@ -6595,7 +6633,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'tp' $sh
     }
     if ($TB.ContainsKey('cli_io_worker')) {
-        Write-Info '集計: ① IO ワーカー'
+        Write-BigInfo $TB['cli_io_worker'].Rows.Count '集計: ① IO ワーカー'
         $sh = Build-Sheet $TB['cli_io_worker'] '①IOワーカー' 'IO ワーカー（HTTP の処理スレッド、ワーカー別の時系列）' '① jboss-cli の /subsystem=io/worker=*。タスクスレッド = HTTP リクエストを処理するスレッド (スレッド名 default task-N)。使用中が上限に達するとリクエストはキューで待ちます。I/O スレッド数 (既定 CPU 数 × 2) と上限 (既定 CPU 数 × 16) は、JVM が認識した CPU 数から決まります (④ を参照)。' 2 $T1 @(
             (CT), (C 'wk' '基本' 'ワーカー' 'worker' 'text' 10 'raw' 'worker'),
             (C 'bt' 'タスクスレッド' '使用中' 'busy-task-thread-count' 'int' 8 'raw' 'busy-task-thread-count'),
@@ -6613,7 +6651,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'iow' $sh
     }
     if ($TB.ContainsKey('cli_transactions')) {
-        Write-Info '集計: ① トランザクション'
+        Write-BigInfo $TB['cli_transactions'].Rows.Count '集計: ① トランザクション'
         $sh = Build-Sheet $TB['cli_transactions'] '①トランザクション' 'トランザクション（Narayana、時系列）' '① jboss-cli の /subsystem=transactions。「区間」は前回の取得からの増分です。平均コミット時間は統計の有効化以降の平均 (ナノ秒の値をミリ秒に換算) です。中断・タイムアウト・ヒューリスティックが発生した区間は濃淡で表示します。' 1 $T1 @(
             (CT),
             (C 'n' '区間' '開始' 'Δ number-of-transactions' 'int' 8 'delta' 'number-of-transactions'),
@@ -6635,7 +6673,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'tx' $sh
     }
     if ($TB.ContainsKey('cli_jvm')) {
-        Write-Info '集計: ① JVM（jboss-cli）'
+        Write-BigInfo $TB['cli_jvm'].Rows.Count '集計: ① JVM（jboss-cli）'
         $jvNote = $(if ($lite) {
                 '① jboss-cli で読む platform-mbean (スレッド・ヒープ)。応答 0 の行は、その回の問い合わせのどれか (スレッド・ヒープ・データソース) に失敗した回です。読めた値だけを記録しています。' +
                 $(if ($liteRes.HeapBad -gt 0) { 'ヒープの使用は、CSV の heap_used_bytes の列に数値ではない文字が入っているため、heap_max_bytes × heap_used_percent ÷ 100 で求めています。' } else { '' })
@@ -6674,7 +6712,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
 
     # ==================== ② jstat / jcmd / JFR ====================
     if ($TB.ContainsKey('jvm_jstat_gc')) {
-        Write-Info '集計: ② ヒープ・GC（jstat）'
+        Write-BigInfo $TB['jvm_jstat_gc'].Rows.Count '集計: ② ヒープ・GC（jstat）'
         $sh = Build-Sheet $TB['jvm_jstat_gc'] '②ヒープ・GC（jstat）' 'ヒープ・GC・セーフポイント・JIT（jstat、時系列）' ('② jstat' + (MT 'jvm.jstat_option' ' ({0})') + '。容量・使用量は MB、GC の「区間」は前回の行からの増分、GC 時間率 = 区間の GC 時間 ÷ 経過時間 (アプリが止まっていた割合の目安。経過時間は' + $(if ($TB['jvm_jstat_gc'].I.ContainsKey('uptime_s')) { ' JVM の稼働秒の差' } else { '取得時刻の差。1 秒単位のため、区間の値には少し誤差があります' }) + ') です。Concurrent は G1 の並行マーキングの中でアプリを止める停止 (Remark・Cleanup。1 回の並行マーキングで 2 回) の回数・時間で、並行して動く時間は含みません。' + $(if ($TB['jvm_jstat_gc'].I.ContainsKey('SPT')) { 'セーフポイント停止は GC 以外 (コードの最適化の取り消し・スレッドダンプなど) の停止も含みます。Full GC・Old 使用率 85% 以上・GC 時間率 5% 以上・セーフポイント停止率 5% 以上は濃淡で表示します。' } else { 'Full GC・Old 使用率 85% 以上・GC 時間率 5% 以上は濃淡で表示します。' })) 1 $T2 @(
             (CT), (C 'up' '基本' 'JVM 稼働(秒)' 'uptime_s' 'dec1' 10 'raw' 'uptime_s'),
             (C 'hu' 'ヒープ（MB）' '使用（合計）' 'EU+S0U+S1U+OU' 'dec1' 10 'sum' 'EU,S0U,S1U,OU' $KM),
@@ -6719,7 +6757,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'js' $sh
     }
     if ($TB.ContainsKey('jvm_jcmd_heap')) {
-        Write-Info '集計: ② ヒープ（jcmd）'
+        Write-BigInfo $TB['jvm_jcmd_heap'].Rows.Count '集計: ② ヒープ（jcmd）'
         $sh = Build-Sheet $TB['jvm_jcmd_heap'] '②ヒープ（jcmd）' 'ヒープ・メタスペースの詳細（jcmd GC.heap_info、時系列）' ('② jcmd <pid> GC.heap_info' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + '。G1 はリージョン (区画) 単位で管理し、Young・Survivor に使っているリージョン数が分かります。クラス空間 (Compressed Class Space) はメタスペースの一部です。使っている GC に無い項目・この収集データに値の無い項目の列は省いています (JDK 21 の G1 の予約は、perf-metrics.sh 3.2.0 からヒープの範囲のアドレスで求めます)。') 1 $T2 @(
             (CT), (C 'gc' '基本' 'GC' 'gc' 'textc' 8 'raw' 'gc'),
             (C 'ht' 'ヒープ（MB）' '確保' 'heap_total_kb' 'dec1' 9 'scale' 'heap_total_kb' $KM),
@@ -6747,7 +6785,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'jh' $sh
     }
     if ($TB.ContainsKey('jvm_codecache')) {
-        Write-Info '集計: ② コードキャッシュ'
+        Write-BigInfo $TB['jvm_codecache'].Rows.Count '集計: ② コードキャッシュ'
         $sh = Build-Sheet $TB['jvm_codecache'] '②コードキャッシュ' 'コードキャッシュ（JIT でコンパイルしたコードの置き場、セグメント別の時系列）' '② jcmd <pid> Compiler.codecache。満杯になると JIT コンパイルが止まり、処理が遅くなります (満杯の回数 > 0 は要対応)。profiled = 途中段階のコード、non-profiled = 最適化済みのコード、non-nmethods = JVM 内部のコードです。' 2 $T2 @(
             (CT), (C 'sg' '基本' 'セグメント' 'segment' 'text' 22 'raw' 'segment'),
             (C 'sz' '容量（MB）' 'サイズ' 'size_kb' 'dec1' 8 'scale' 'size_kb' $KM),
@@ -6763,7 +6801,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     $nmtOrder = @()
     if ($TB.ContainsKey('jvm_nmt')) {
-        Write-Info '集計: ② ネイティブメモリ（NMT）'
+        Write-BigInfo $TB['jvm_nmt'].Rows.Count '集計: ② ネイティブメモリ（NMT）'
         $t = $TB['jvm_nmt']
         # 最後の時刻のコミット量が大きい順に並べる
         if ($t.I.ContainsKey('category') -and $t.I.ContainsKey('committed_kb')) {
@@ -6787,7 +6825,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'nmt' $sh
     }
     if ($TB.ContainsKey('jvm_thread_states')) {
-        Write-Info '集計: ② スレッド状態（jcmd）'
+        Write-BigInfo $TB['jvm_thread_states'].Rows.Count '集計: ② スレッド状態（jcmd）'
         # 用途は ③JBossスレッド (/proc) と同じ分類 (perf-metrics.sh の tgroup)。Thread.print で数えるのは Java スレッドだけなので、
         # GC のスレッド (Java の状態が無い) は無く、JVM 内部の Java スレッドは jvm と書かれる。3.1.0 までの収集は JIT・JFR も jvm に含む
         $pv = Pivot-Table $TB['jvm_thread_states'] 'group' @('total', 'runnable', 'blocked', 'waiting', 'timed_waiting', 'busy') @('all', 'http-task', 'http-io', 'ee-ejb', 'jboss', 'jit', 'jfr', 'jvm', 'other', 'db-pool-wait')
@@ -6803,12 +6841,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         }
         if ($pv.Groups.Count -eq 0) { $specs = @((CT)) }
         $tsSplit = $pv.Groups.Contains('jit') -or $pv.Groups.Contains('jfr')
-        $sh = Build-Sheet $pv.T '②スレッド状態' 'Java スレッドの状態（jcmd Thread.print、用途別の時系列）' ('② jcmd <pid> Thread.print' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + ' を用途別に数えたもの。処理中 = 待機中でない (スレッドプールのアイドル待ちを除いた) スレッド、ブロック = ロック (synchronized) の取得待ち、DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッドです。用途はスレッド名で分類しています (HTTP 処理 = default task-N、HTTP I/O = default I/O-N。分類は「③JBossスレッド」と同じ)。数えるのは Java スレッドだけで、GC のスレッド・VM Thread は Java の状態を持たないため含みません (CPU は「③JBossスレッド」を見てください)。' + $(if (-not $tsSplit -and $pv.Groups.Contains('jvm')) { 'この収集データ (perf-metrics.sh 3.1.0 まで) では、JIT コンパイラーと JFR のスレッドを「JVM 内部」に含めています。' } else { '' })) 1 $T2 $specs
+        $sh = Build-Sheet $pv.T '②スレッド状態' 'Java スレッドの状態（jcmd Thread.print、用途別の時系列）' ('② jcmd <pid> Thread.print' + (MT 'perf.jcmd_interval' ' ({0} 秒間隔)') + ' を用途別に数えたもの。処理中 = スレッドプールで次の仕事を待っているスレッドを除いた数 (DB の応答待ち・ロックの取得待ちなど、処理の途中で待っているスレッドは含みます)、ブロック = ロック (synchronized) の取得待ち、DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッドです。用途はスレッド名で分類しています (HTTP 処理 = default task-N、HTTP I/O = default I/O-N。分類は「③JBossスレッド」と同じ)。数えるのは Java スレッドだけで、GC のスレッド・VM Thread は Java の状態を持たないため含みません (CPU は「③JBossスレッド」を見てください)。' + $(if (-not $tsSplit -and $pv.Groups.Contains('jvm')) { 'この収集データ (perf-metrics.sh 3.1.0 まで) では、JIT コンパイラーと JFR のスレッドを「JVM 内部」に含めています。' } else { '' })) 1 $T2 $specs
         Add-CF $sh 'ab' 'gt' '0' 1; Add-CF $sh 'dbw' 'gt' '0' 0; Add-CF $sh 'http-task.k' 'gt' '0' 1
         Put 'ts' $sh
     }
     if ($TB.ContainsKey('jfr_gc')) {
-        Write-Info '集計: ② GC（JFR）'
+        Write-BigInfo $TB['jfr_gc'].Rows.Count '集計: ② GC（JFR）'
         $jgcHasStart = $TB['jfr_gc'].I.ContainsKey('jvm_start_ms')
         $jgcMissingStart = 0
         if ($jgcHasStart) { $jgcMissingStart = $PerfRpt::CountBlank($TB['jfr_gc'], 'jvm_start_ms') }
@@ -6833,7 +6871,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'jgc' $sh
     }
     if ($TB.ContainsKey('jfr_stats')) {
-        Write-Info '集計: ② JVM 統計（JFR）'
+        Write-BigInfo $TB['jfr_stats'].Rows.Count '集計: ② JVM 統計（JFR）'
         $sh = Build-Sheet $TB['jfr_stats'] '②JVM統計（JFR）' 'JVM の統計（JFR の定期イベント、時系列）' ('② JFR の定期イベント' + $(if ((M 'perf.jfr_interval') -ne '' -or (M 'perf.jfr_note') -ne '') { ' (' + ((@((MT 'perf.jfr_interval' '{0} 秒間隔'), (M 'perf.jfr_note')) | Where-Object { $_ -ne '' }) -join '、') + ')' } else { '' }) + '。CPU は JVM プロセスの user / system (この JVM が見ている CPU 全体を 100%)、例外 = 作られた Throwable の数 (スタックトレースの作成は重い)、コンテキストスイッチ = OS 全体の 1 秒あたりの切り替え回数。CPU 制限の列は JVM がコンテナと判定したとき (cgroup に上限がある) だけ値が入ります。値の無い列は省いています。') 1 $T2 @(
             (CT),
             (C 'ju' 'CPU（%、全 CPU）' 'JVM user' 'jvm_user_pct' 'dec1' 8 'raw' 'jvm_user_pct'),
@@ -6872,7 +6910,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
 
     # ==================== ③ top / ps / proc ====================
     if ($TB.ContainsKey('os_top_summary')) {
-        Write-Info '集計: ③ top（概要）'
+        Write-BigInfo $TB['os_top_summary'].Rows.Count '集計: ③ top（概要）'
         $roleSum = $null
         # 合算用の内部名と同名の入力列があっても、元の値と計算結果を区別する。
         $prefix = 'cpu.'
@@ -6903,7 +6941,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'tops' $sh
     }
     if ($TB.ContainsKey('os_top_process')) {
-        Write-Info '集計: ③ top（プロセス）'
+        Write-BigInfo $TB['os_top_process'].Rows.Count '集計: ③ top（プロセス）'
         $sh = Build-Sheet $TB['os_top_process'] '③topプロセス' 'top のプロセス一覧（取得ごと）' ('③ ' + $(if ((M 'os.top_source') -ne '') { M 'os.top_source' } else { 'top' }) + '。CPU% は取得間隔の平均 (1 コア = 100%)。役割: jboss = JBoss の JVM、jboss-cli・jstat・jcmd・perf-metrics = 収集処理、standalone.sh = 起動スクリプト、other = その他。オートフィルターで役割・PID を絞り込めます。') 1 $T3 @(
             (CT), (C 'pid' '基本' 'PID' 'pid' 'int' 7 'raw' 'pid'), (C 'rl' '基本' '役割' 'role' 'textc' 12 'raw' 'role'), (C 'us' '基本' 'ユーザー' 'user' 'text' 9 'raw' 'user'),
             (C 'st' '状態' '状態' 'state' 'textc' 5 'raw' 'state'), (C 'pr' '状態' '優先度' 'pr' 'textc' 6 'raw' 'pr'), (C 'ni' '状態' 'nice' 'ni' 'int' 5 'raw' 'ni'),
@@ -6915,7 +6953,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'topp' $sh
     }
     if ($TB.ContainsKey('os_top_threads')) {
-        Write-Info '集計: ③ top（スレッド）'
+        Write-BigInfo $TB['os_top_threads'].Rows.Count '集計: ③ top（スレッド）'
         $sh = Build-Sheet $TB['os_top_threads'] '③topスレッド' 'JBoss の CPU 使用率が高いスレッド（top -H、取得ごとの上位）' ('③ JBoss の JVM のスレッドを CPU 使用率の高い順に' + $(if ((M 'perf.top_threads') -ne '') { ' ' + (M 'perf.top_threads') + ' 件' } else { '記録したもの' }) + ' (1 コア = 100%)。スレッド名は Linux の制限で 15 文字までです。用途はスレッド名から分類しています (C2 / C1 CompilerThre = JIT、GC Thread・G1 = GC、default task = HTTP 処理、default I/O = HTTP I/O)。スレッドダンプ (threaddump/) の nid (16 進) と TID (10 進) で突き合わせられます。') 1 $T3 @(
             (CT), (C 'rk' '基本' '順位' 'rank' 'int' 5 'raw' 'rank'), (C 'tid' '基本' 'TID' 'tid' 'int' 7 'raw' 'tid'),
             (C 'nm' '基本' 'スレッド名' 'thread' 'text' 18 'raw' 'thread'), (C 'gp' '基本' '用途' '(スレッド名から)' 'textc' 9 'tgroup' 'thread'),
@@ -6925,7 +6963,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'topt' $sh
     }
     if ($TB.ContainsKey('os_ps')) {
-        Write-Info '集計: ③ ps'
+        Write-BigInfo $TB['os_ps'].Rows.Count '集計: ③ ps'
         $sh = Build-Sheet $TB['os_ps'] '③ps' 'ps のプロセス一覧（取得ごと）' ('③ ' + $(if ((M 'os.ps_source') -ne '') { M 'os.ps_source' } else { 'ps' }) + '。%CPU は ps の定義どおり「起動からの平均」です (その時点の負荷は「③topプロセス」を見てください)。スレッド数 (NLWP)・経過秒・親プロセスで、収集処理やスクリプトの起動状況を確認できます。') 1 $T3 @(
             (CT), (C 'pid' '基本' 'PID' 'pid' 'int' 7 'raw' 'pid'), (C 'ppid' '基本' '親 PID' 'ppid' 'int' 7 'raw' 'ppid'), (C 'rl' '基本' '役割' 'role' 'textc' 12 'raw' 'role'),
             (C 'us' '基本' 'ユーザー' 'user' 'text' 9 'raw' 'user'), (C 'st' '状態' '状態' 'stat' 'textc' 6 'raw' 'stat'), (C 'nl' '状態' 'スレッド数' 'nlwp' 'int' 8 'raw' 'nlwp'),
@@ -6937,7 +6975,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'ps' $sh
     }
     if ($TB.ContainsKey('os_jboss_threads')) {
-        Write-Info '集計: ③ JBoss スレッド（用途別）'
+        Write-BigInfo $TB['os_jboss_threads'].Rows.Count '集計: ③ JBoss スレッド（用途別）'
         $grpOrder = @('all', 'http-task', 'http-io', 'ee-ejb', 'jboss', 'gc', 'jit', 'jfr', 'vm', 'other')
         $pv = Pivot-Table $TB['os_jboss_threads'] 'group' @('threads', 'running', 'disk_wait', 'cpu_pct', 'nonvol_ctxsw_per_sec') $grpOrder
         $specs = @((CT),
@@ -6953,7 +6991,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Put 'jt' $sh
     }
     if ($TB.ContainsKey('os_jboss_proc')) {
-        Write-Info '集計: ③ FD・TCP'
+        Write-BigInfo $TB['os_jboss_proc'].Rows.Count '集計: ③ FD・TCP'
         $sh = Build-Sheet $TB['os_jboss_proc'] '③FD・TCP' 'JBoss のファイル記述子・TCP 接続・RSS（/proc、時系列）' '③ /proc/<pid>/fd・/proc/net/tcp(6)・/proc/<pid>/status。TCP は JBoss が持っているソケットだけを数えます (受信側 = JBoss が待ち受けているポートへの接続、送信側 = JBoss から DB などへの接続)。TIME_WAIT は持ち主のプロセスが無いためタスク全体の数です。CLOSE_WAIT = 相手が切断したのに JBoss 側でまだ閉じていない接続 (増え続けるならクローズ漏れ)。' 1 $T3 @(
             (CT), (C 'pid' '基本' 'PID' 'pid' 'int' 7 'raw' 'pid'), (C 'th' '基本' 'スレッド' 'threads' 'int' 8 'raw' 'threads'),
             (C 'fd' 'ファイル記述子' '使用中' 'fd_count' 'int' 8 'raw' 'fd_count'), (C 'fl' 'ファイル記述子' '上限' 'fd_limit' 'int' 10 'raw' 'fd_limit'),
@@ -6974,7 +7012,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
 
     # ==================== ③ CPU スケジューリング (proc の収集が書く cpu_sched.csv) ====================
     if ($TB.ContainsKey('cpu_sched')) {
-        Write-Info '集計: ③ CPU スケジューリング'
+        Write-BigInfo $TB['cpu_sched'].Rows.Count '集計: ③ CPU スケジューリング'
         # OS の CPU 数の列が無い CSV は、perf_meta.csv の値を基準線にする
         $cpusMeta = $(if (-not $TB['cpu_sched'].I.ContainsKey('cpus')) { $PerfRpt::D((M 'container.cpus_online')) } else { $null })
         $cpNote = $(if ($lite) {
@@ -7011,8 +7049,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             (C 'ct' 'スロットリング（区間）' '制限された周期' 'Δ cgroup_nr_throttled' 'int' 9 'delta' 'cgroup_nr_throttled'),
             (C 'ctm' 'スロットリング（区間）' '制限時間 ms' 'Δ cgroup_throttled_usec' 'dec1' 9 'delta' 'cgroup_throttled_usec' 0.001),
             (C 'cgv' 'cgroup の CPU の設定' '版' 'cgroup_version' 'int' 6 'raw' 'cgroup_version'),
-            (C 'cgq' 'cgroup の CPU の設定' 'クォータ（µs）' 'cpu_quota_us' 'int' 10 'raw' 'cpu_quota_us'),
-            (C 'cgp' 'cgroup の CPU の設定' '周期（µs）' 'cpu_period_us' 'int' 9 'raw' 'cpu_period_us'),
+            (C 'cgq' 'cgroup の CPU の設定' 'クォータ（μs）' 'cpu_quota_us' 'int' 10 'raw' 'cpu_quota_us'),
+            (C 'cgp' 'cgroup の CPU の設定' '周期（μs）' 'cpu_period_us' 'int' 9 'raw' 'cpu_period_us'),
             (C 'cgs' 'cgroup の CPU の設定' '比率' 'cpu_shares' 'int' 8 'raw' 'cpu_shares')
         )
         Add-CF $sh 'cst' 'ge' '10' 1; Add-CF $sh 'ct' 'gt' '0' 1; Add-CF $sh 'ps' 'ge' '20' 1
@@ -7278,7 +7316,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $rtNote = $(if ($null -ne $rtEst) { 'このレポートではリトルの法則による平均応答時間の推定 (約 ' + (N0 $rtEst) + ' ms) も' + $(if ($null -ne $SM['jvm'] -and $SM['jvm'].C.ContainsKey('rte')) { '主要指標とグラフ' } else { '主要指標' }) + 'に載せています。' } else { '' })
             if ($rrNone.Count -eq $act.Count) {
                 $cmdTxt = $(if ($cliList.Count -gt 0) { ($cliList -join ' 、') } else { '/subsystem=undertow/server=default-server/http-listener=default:write-attribute(name=record-request-start-time,value=true)' })
-                AddF 1 'HTTP' ('Undertow の処理時間は記録していません (record-request-start-time=false。既定値、未記録 ' + (N0 $sumUnrec) + ' 件)。サーバー側の平均・最大処理時間も見る場合は、jboss-cli で ' + $cmdTxt + ' を実行して reload してください (わずかに負荷が増えます。クライアント側の応答時間は JMeter の結果で別途確認してください)。' + $rtNote)
+                AddF 1 'HTTP' ('Undertow の処理時間は記録していません (record-request-start-time が既定値の false のため。対象のリクエストは ' + (N0 $sumUnrec) + ' 件)。サーバー側の平均・最大処理時間も見る場合は、jboss-cli で ' + $cmdTxt + ' を実行して reload してください (わずかに負荷が増えます。クライアント側の応答時間は JMeter の結果で別途確認してください)。' + $rtNote)
             } elseif ($rrUnk.Count -eq $act.Count) {
                 AddF 1 'HTTP' ('Undertow の処理時間を記録する設定 (record_request_start_time) を確認できないため、平均・最大処理時間を集計できませんでした (設定不明 ' + (N0 $sumUnk) + ' 件)。応答時間は JMeter の結果で確認してください。' + $rtNote)
             } else {
@@ -7454,7 +7492,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $opm) {
             if ($opm.Max -ge 0.85) { AddF 2 'ヒープ' ('Old 領域の使用量が最大ヒープの ' + (P0 $opm.Max) + ' に達しました (最大ヒープ ' + (N0 $maxHeapMB) + ' MB' + $maxHeapTag + ')。GC 後も下がらない場合はメモリリーク・ヒープ不足を疑います。') }
         } elseif ($null -ne $op -and $op.Max -ge 0.85 -and -not $isG1) { AddF 2 'ヒープ' ('Old 領域の使用率 (OU÷OC) が最大 ' + (P0 $op.Max) + ' に達しました。GC 後も下がらない場合はメモリリーク・ヒープ不足を疑います。') }
-        if ($null -ne $gtEl -and $null -ne $gt -and ($gt / 1000.0 / $gtEl) -ge 0.05) { AddF 2 'GC' ('期間中の GC 時間率が ' + (P1 ($gt / 1000.0 / $gtEl)) + ' です (目安 5% 未満)。' + $jsTruncNote) }
+        if ($null -ne $gtEl -and $null -ne $gt -and ($gt / 1000.0 / $gtEl) -ge 0.05) { AddF 2 'GC' ('期間中の GC 時間率が ' + (P1 ($gt / 1000.0 / $gtEl)) + ' です (5% 以上で ▲ 注意、目標は 2% 未満)。' + $jsTruncNote) }
         if ($sh.C.ContainsKey('spt') -and $null -ne $sptEl -and $null -ne $spt -and ($spt / 1000.0 / $sptEl) -ge 0.05) { AddF 2 'セーフポイント' ('セーフポイントでアプリが止まっていた時間の割合が ' + (P1 ($spt / 1000.0 / $sptEl)) + ' です (GC 以外の停止を含む)。' + $jsTruncNote) }
         KRow 'ヒープ・GC（jstat）' 'ヒープ使用量' (ColStat $sh 'hu') 'MB' (Val-Tx '容量 最大 ' (ColMax $sh 'hc') ' MB') 'dec1'
         KRow 'ヒープ・GC（jstat）' 'Old 使用量' (ColStat $sh 'ou') 'MB' $(if ($null -ne $opm) { '最大ヒープに対して最大 ' + (P0 $opm.Max) } elseif ($null -ne $op) { 'Old 使用率 (OU÷OC) 最大 ' + (P0 $op.Max) } else { '' }) 'dec1'
@@ -7517,14 +7555,31 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             KRow 'コードキャッシュ' '使用量（合計）' (ColStat $sh 'us' $tg) 'MB' (Join-Val '・' @((Val-Tx 'サイズ ' (ColLast $sh 'sz' $tg) ' MB'), (Val-Tx '使用率 最大 ' $ur '' 'P0'))) 'dec1'
         }
     }
+    # NMT のコミット量の合計のうち、ヒープ (Java Heap) の分とそれ以外の分の、最初 → 最後。-Xms が -Xmx より小さいと、ヒープを広げた分だけ合計が
+    # 増えるため、ヒープの外の増加と分けて示す。RestUp = ヒープ以外の増加の割合 ($null = 分けられない)
+    function Get-NmtSplit($shNm, $firstTotal, $lastTotal) {
+        $o = [pscustomobject]@{ Tx = ''; RestUp = $null }
+        if ($null -eq $firstTotal -or $null -eq $lastTotal -or -not $shNm.C.ContainsKey('nmt:Java Heap')) { return $o }
+        $cH = [int]$shNm.C['nmt:Java Heap'] - 1
+        $h0 = [PerfRpt]::FirstValue($shNm.Rows, $cH, 0, $shNm.Rows.Count - 1); $h1 = ColLast $shNm 'nmt:Java Heap'
+        if ($null -eq $h0 -or $null -eq $h1) { return $o }
+        $r0 = [double]$firstTotal - [double]$h0; $r1 = [double]$lastTotal - [double]$h1
+        $o.Tx = 'うちヒープ ' + (N0 $h0) + ' → ' + (N0 $h1) + ' MB、ヒープ以外 ' + (N0 $r0) + ' → ' + (N0 $r1) + ' MB'
+        if ($r0 -gt 0) { $o.RestUp = ($r1 - $r0) / $r0 }
+        return $o
+    }
     $sh = $SM['nmt']
     if ($null -ne $sh) {
         $tc = ColStat $sh 'tc'
         if ($null -ne $tc) {
             $first = $null; $c0 = [int]$sh.C['tc'] - 1; foreach ($row in $sh.Rows) { if ($null -ne $row[$c0]) { $first = [double]$row[$c0]; break } }
             $last = [double](ColLast $sh 'tc')
-            KRow 'ネイティブメモリ（NMT）' 'コミット（合計）' $tc 'MB' ('最初 ' + (N0 $first) + ' MB → 最後 ' + (N0 $last) + ' MB。大きい順: ' + (($sh.Order | Select-Object -First 4) -join '・')) 'dec1'
-            if ($null -ne $first -and $first -gt 0 -and $sh.Rows.Count -ge 6 -and ($last - $first) / $first -ge 0.2) { AddF 1 'ネイティブメモリ' ('JVM のネイティブメモリ (NMT のコミット量) が期間中に ' + (P0 (($last - $first) / $first)) + ' 増えました (' + (N0 $first) + ' → ' + (N0 $last) + ' MB)。増え続ける場合は「②NMT」シートで増えている分類を確認してください。') }
+            $nmtSp = Get-NmtSplit $sh $first $last
+            KRow 'ネイティブメモリ（NMT）' 'コミット（合計）' $tc 'MB' ('最初 ' + (N0 $first) + ' MB → 最後 ' + (N0 $last) + ' MB' + $(if ($nmtSp.Tx -ne '') { ' (' + $nmtSp.Tx + ')' } else { '' }) + '。大きい順: ' + (($sh.Order | Select-Object -First 4) -join '・')) 'dec1'
+            if ($null -ne $first -and $first -gt 0 -and $sh.Rows.Count -ge 6 -and ($last - $first) / $first -ge 0.2) {
+                AddF 1 'ネイティブメモリ' ('JVM のネイティブメモリ (NMT のコミット量) が期間中に ' + (P0 (($last - $first) / $first)) + ' 増えました (' + (N0 $first) + ' → ' + (N0 $last) + ' MB' + $(if ($nmtSp.Tx -ne '') { '。' + $nmtSp.Tx } else { '' }) + ')。' +
+                    $(if ($null -ne $nmtSp.RestUp -and $nmtSp.RestUp -lt 0.2) { '増えた分の大半はヒープを広げた分で、ヒープ以外に大きな増加はありません。' } else { '増え続ける場合は「②NMT」シートで増えている分類を確認してください。' }))
+            }
         }
     }
     $topLock = ''
@@ -7549,7 +7604,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $dbw -and $dbw -gt 0) { AddF 2 'DB 接続プール' ('DB 接続の空きを待って止まっているスレッドが最大 ' + (N0 $dbw) + ' 本ありました (jcmd Thread.print)。最大プールと、接続を長く保持している処理を確認してください。') }
         $bk = ColMax $sh 'http-task.k'
         if ($null -ne $bk -and $bk -gt 0) { AddF 1 'ロック競合' ('HTTP 処理のスレッドがロック (synchronized) の取得待ちで止まっている時がありました (最大 ' + (N0 $bk) + ' 本)。' + $(if ($topLock -ne '') { 'JFR で最も長く待ったロック: ' + $topLock + '。' } else { '' })) }
-        KRow 'スレッド状態（jcmd）' '処理中のスレッド（全体）' (ColStat $sh 'abz') 'スレッド' '待機中でない処理中の Java スレッド' 'int'
+        KRow 'スレッド状態（jcmd）' '処理中のスレッド（全体）' (ColStat $sh 'abz') 'スレッド' 'スレッドプールで次の仕事を待っているスレッドを除いた数' 'int'
         KRow 'スレッド状態（jcmd）' 'ブロック中のスレッド' (ColStat $sh 'ab') 'スレッド' 'ロック (synchronized) の取得待ち' 'int'
         KRow 'スレッド状態（jcmd）' 'DB 接続待ちのスレッド' (ColStat $sh 'dbw') 'スレッド' 'IronJacamar のプールで空き接続を待っている' 'int'
     }
@@ -7813,8 +7868,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -eq $l) { $l = ColVals $sh $id $null }
         $tr = $PerfRpt::TroughOf($l)
         if ($null -eq $tr) { return $null }
-        return [pscustomobject]@{ Early = $tr[0]; Late = $tr[1]; Max = $tr[2] }
+        return [pscustomobject]@{ Early = $tr[0]; Late = $tr[1]; Max = $tr[2]; LateMax = $tr[3] }
     }
+    # 前半より増えたあと、後半の中では増えていない (後半の最小から最大までが、増加とみなす基準の 4 分の 1 未満)。
+    # 同じ速さで増え続けていれば、後半の中だけでも基準の半分以上は増える
+    function TroughFlat($tr, [double]$absMin, [double]$relMin) { return (($tr.LateMax - $tr.Late) -lt [Math]::Max($absMin, $tr.Late * $relMin) * 0.25) }
     # 文字列の列の、値ごとの件数
     function ColTexts($sh, [string]$id) {
         $h = @{}
@@ -8157,7 +8215,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     if ($null -ne $bGcR -and $bGcR -ge 0.15) { ARow $AnaCpu '改善案' 'GC の CPU を減らす' ('負荷中の JBoss の CPU の ' + (P0 $bGcR) + ' を GC が使っています。ヒープが不足しているかオブジェクトの生成量が多いと GC が CPU を消費し、アプリに回る CPU が減ります。「詳細分析: ヒープメモリ」の推奨設定を先に試してから CPU を見直してください。'); $impC++ }
     if ($null -ne $bJitR -and $bJitR -ge 0.2) { ARow $AnaCpu '改善案' 'ウォームアップを除いて評価' ('負荷中の JBoss の CPU の ' + (P0 $bJitR) + ' を JIT コンパイルが使っており、JVM のウォームアップ中の値を含んでいます。JMeter のランプアップが終わった後の時間帯に -From / -To で絞ると、定常状態の CPU で判断できます。'); $impC++ }
-    if ($impC -eq 0 -and $null -ne $aFinalUnits) { ARow $AnaCpu '改善案' '現在の割り当てを維持' '今回の計測結果からは、CPU の割り当てを変更する必要性は認められません。' }
+    if ($impC -eq 0 -and $null -ne $aFinalUnits) { ARow $AnaCpu '改善案' '現在の割り当てを維持' '今回の計測結果では、CPU の割り当てを変更する必要はありません。' }
     $qcr = @(); $qcl = '高'
     if ($null -eq $aAll) { $qcl = '低'; $qcr += 'JBoss の CPU 使用量のデータがありません' }
     elseif ($noLoad) { $qcl = '低'; $qcr += '負荷中の観測点がありません' }
@@ -8214,7 +8272,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 'JMeter: jmeter -n -t <試験計画>.jmx -l <結果>.jtl (スレッドグループの継続時間 (Duration) を 600 秒以上に)') }
     }
     if ($null -ne $aFinalUnits) {
-        $taskAddTxt = $(if ($null -ne $aTaskRec) { '、タスク ' + (N2 $aTaskRec[0]) + ' vCPU' + (FgPvNote $aTaskRec) + $aSideShort } elseif ($null -ne $aTaskNeed) { '、タスクは合計 ' + (N2 $aTaskNeed) + ' vCPU 必要で Fargate の上限 (32 vCPU) を超過' } else { '' })
+        $taskAddTxt = $(if ($null -ne $aTaskRec) { '、タスク ' + (N2 $aTaskRec[0]) + ' vCPU' + (FgPvNote $aTaskRec) + $aSideShort } elseif ($null -ne $aTaskNeed) { '、タスクの合計 ' + (N2 $aTaskNeed) + ' vCPU は Fargate で選べる上限の 32 vCPU を超過' } else { '' })
         AddF $aCpuLv '詳細分析: CPU' ('推奨コア数 ' + (N2 $aFinalVcpu) + ' vCPU (コンテナの cpu ' + (N0 $aFinalUnits) + ' ユニット' + $taskAddTxt + ')。評価: ' + $aCpuV + ' (負荷中の JBoss の CPU 使用量 95% 値 ' + (N2 $aDem) + ' コア / 取り分 ' + $(if ($null -ne $aShare) { (N2 $aShare) + ' vCPU' } else { '不明' }) + ')。根拠と改善案は下の「詳細分析: CPU」。')
     } elseif ($noLoad) { AddF 1 '詳細分析: CPU' ('推奨コア数を計算できません (' + $noLoadText + ')' + $needSee) }
     else { AddF 1 '詳細分析: CPU' ('推奨コア数を計算できません (JBoss の CPU 使用量のデータがありません)。' + $needSee) }
@@ -8392,7 +8450,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     $aMemLim = DN (CE 'ecs.container_memory_mib'); if ($null -eq $aMemLim) { $aMemLim = DN (M 'ecs.container.Limits.Memory') }
     # (メトリクスのコンテナの memory $mMemLim と $mContMemKnown は、詳細分析: CPU の初めに求めている)
     # aMemSoft = 比べる値が memoryReservation (予約量)。超えてもすぐには止まらず、強制終了の上限はタスクの memory
-    $aMemHow = 'コンテナ定義の memory'; $aMemPre = $false; $aMemSoft = $false
+    # aMemShared = 比べる値がタスクの memory の全体 (コンテナの memory が未指定で、ほかのコンテナの分も分からない)
+    $aMemHow = 'コンテナ定義の memory'; $aMemPre = $false; $aMemSoft = $false; $aMemShared = $false
     if ($null -eq $aMemLim -or $aMemLim -le 0) {
         $aMemLim = $null
         if (-not $mContMemKnown -and $preMemOk -and $null -ne $pre.Mem) {
@@ -8401,13 +8460,13 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         } elseif ($null -ne $aTaskMem -and $aTaskMem -gt 0) {
             $memPreTx = $(if ($aTaskMemSrc -eq '構成の前提' -or $aOthersPre) { ' (構成の前提を含む)' } else { '' })
             if ($null -ne $aOthersMem -and $aOthersMem -gt 0 -and $aOthersMem -lt $aTaskMem) { $aMemLim = $aTaskMem - $aOthersMem; $aMemHow = 'タスクの memory ' + (N0 $aTaskMem) + ' MiB − ほかのコンテナの memory ' + (N0 $aOthersMem) + ' MiB' + $memPreTx }
-            else { $aMemLim = $aTaskMem; $aMemHow = 'タスクの memory (コンテナの memory が未指定のため、ほかのコンテナと共有)' + $memPreTx }
+            else { $aMemLim = $aTaskMem; $aMemShared = $true; $aMemHow = 'タスクの memory。コンテナの memory が未指定のため、ほかのコンテナと共有' + $memPreTx }
         }
     }
     $aFootR = $null; if ($null -ne $aFoot -and $null -ne $aMemLim -and $aMemLim -gt 0) { $aFootR = $aFoot / $aMemLim }
     $aHeapAllowed = $null; if ($null -ne $aNonPart -and $null -ne $aMemLim) { $aHeapAllowed = RDn ($aMemLim * 0.9 - $aNonPart) 128 }
     $aMemV = ''; $aMemLv = 0
-    $memKey = $(if ($aMemSoft) { 'memoryReservation' } else { 'memory' }); $memLimTx = $(if ($aMemSoft) { '予約量' } else { '上限' })
+    $memKey = $(if ($aMemSoft) { 'memoryReservation' } else { 'memory' }); $memLimTx = $(if ($aMemSoft) { '予約量' } else { '上限' }); $memOfTx = $(if ($aMemShared) { 'タスクの memory ' } else { 'コンテナの' + $memLimTx })
     if ($null -ne $aFootR -and $aMemSoft) {
         # 予約量を超えても、タスクの memory に空きがあれば動き続ける。タスクのコンテナの合計が増えると OOM になるため、注意に留める
         if ($aFootR -ge 1.0) { $aMemV = '予約量を超える見込み'; $aMemLv = 2 }
@@ -8490,10 +8549,13 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $t8 = $aFootHow + '。単位の MiB は 1024×1024 バイトで、このレポートのヒープの MB と同じ単位です。'
             if ($null -ne $aFootR) { $t8 += $(if ($aMemSoft) {
                         'コンテナのメモリの予約量 (memoryReservation) ' + (N0 $aMemLim) + ' MiB に対して ' + (P0 $aFootR) + ' (' + $aMemV + ')。予約量を超えてもすぐには止まりませんが、タスクのコンテナの合計がタスクの memory' + $(if ($null -ne $aTaskMem) { ' (' + (N0 $aTaskMem) + ' MiB)' } else { '' }) + ' に達すると、OOM で強制終了されます (終了コード 137)。目安は予約量の 90% 以内です。'
-                    } else { 'コンテナのメモリ上限 ' + (N0 $aMemLim) + ' MiB に対して ' + (P0 $aFootR) + ' (' + $aMemV + ')。上限を超えるとコンテナは OOM で強制終了されます (終了コード 137)。目安は上限の 90% 以内です。' }) + $(if ($null -ne $aHeapAllowed -and $aHeapAllowed -gt 0) { 'このコンテナのメモリで設定できる最大ヒープの目安は約 ' + (N0 $aHeapAllowed) + ' MiB です。' } else { '' }) }
+                    } elseif ($aMemShared) {
+                        'タスクの memory ' + (N0 $aMemLim) + ' MiB (ほかのコンテナと共有) に対して ' + (P0 $aFootR) + ' (' + $aMemV + ')。タスクのコンテナの合計がこの値に達すると、OOM で強制終了されます (終了コード 137)。目安は、ほかのコンテナの分も含めて 90% 以内です。'
+                    } else { 'コンテナのメモリ上限 ' + (N0 $aMemLim) + ' MiB に対して ' + (P0 $aFootR) + ' (' + $aMemV + ')。上限を超えるとコンテナは OOM で強制終了されます (終了コード 137)。目安は上限の 90% 以内です。' }) +
+                    $(if ($null -eq $aHeapAllowed -or $aHeapAllowed -le 0) { '' } elseif ($aMemShared) { 'この JVM だけで使う場合に設定できる最大ヒープの目安は約 ' + (N0 $aHeapAllowed) + ' MiB ですが、ほかのコンテナの分を差し引いて決めてください。' } else { 'このコンテナのメモリで設定できる最大ヒープの目安は約 ' + (N0 $aHeapAllowed) + ' MiB です。' }) }
             ARow $AnaHeap 'メモリ全体' $c4 $t8
         }
-        ARow $AnaHeap '評価' @{ V = $vt; F = (SevF $lvH) } ($(if ($hvWhy.Count -gt 0) { ($hvWhy.ToArray() -join '・') + '。' } else { '' }) + '目安: ライブデータ量が最大ヒープの 25〜33% 以下・GC 時間率 2% 未満・Full GC 0 回・JVM 全体のメモリがコンテナの' + $memLimTx + 'の 90% 以内。')
+        ARow $AnaHeap '評価' @{ V = $vt; F = (SevF $lvH) } ($(if ($hvWhy.Count -gt 0) { ($hvWhy.ToArray() -join '・') + '。' } else { '' }) + '目安: ライブデータ量が最大ヒープの 25〜33% 以下・GC 時間率 2% 未満・Full GC 0 回・JVM 全体のメモリが' + $memOfTx + 'の 90% 以内。')
         if ($null -ne $aXmxRec) {
             $xr = To-Int $aXmxRec; $xrT = N0 $xr   # (設定の -Xms・-Xmx は桁区切り無し、文章の MB は桁区切り付き)
             $c5 = '-Xms' + $xr + 'm -Xmx' + $xr + 'm' + $(if ($null -ne $aMemRec) { '・' + $memKey + ' ' + (N0 $aMemRec) + ' MiB' } else { '' })
@@ -8540,7 +8602,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $aMu -and $null -ne $aMetaMax -and $aMetaMax -gt 0 -and $aMu.Max -ge $aMetaMax * 0.8) { ARow $AnaHeap '改善案' '-XX:MaxMetaspaceSize を増やす' ('メタスペースが上限 ' + (N0 $aMetaMax) + ' MB の ' + (P0 ($aMu.Max / $aMetaMax)) + ' まで使われています。上限に達すると Full GC・OutOfMemoryError: Metaspace になります。デプロイするアプリが多い・再デプロイを繰り返す場合は上限を増やしてください。'); $impH++ }
         if (-not $hasHeapEvidence) {
             ARow $AnaHeap '改善案' 'GC のデータを追加で収集' '負荷中の jstat の累計値を複数回取得するか、GC 後のヒープ使用量の推移を JFR で確認してください。'
-        } elseif ($impH -eq 0) { ARow $AnaHeap '改善案' '現在の設定を維持' '今回の計測範囲では、ヒープの設定を変更する必要性は認められません。' }
+        } elseif ($impH -eq 0) { ARow $AnaHeap '改善案' '現在の設定を維持' '今回の計測結果では、ヒープの設定を変更する必要はありません。' }
         $qcr = @(); $qcl = '高'
         if (-not $hasHeapEvidence) { $qcl = '低'; $qcr += 'ヒープの評価に使える GC の計測値が不足しています' }
         elseif ($null -eq $shJg) { $qcl = '中'; $qcr += 'GC ごとのデータ (JFR) が無く、ライブデータ量を jstat の取得間隔ごとの値から推定しています' }
@@ -8598,7 +8660,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             'コンテナ内 (手動で作る): { echo "# jcmd VM.version"; jcmd <PID> VM.version; echo "# jcmd VM.command_line"; jcmd <PID> VM.command_line; echo "# jcmd VM.flags"; jcmd <PID> VM.flags; } > <perf>/jvm_info.txt') @{}
     }
     if ($null -ne $aFootR -and $aFootR -ge 0.8 -and -not $TB.ContainsKey('jvm_nmt')) {
-        ANeed 'ヒープ' $(if ($aFootR -ge 0.9) { 3 } else { 2 }) 'jvm_nmt.csv（PERF_NMT=summary）' 'メモリの上限に近いため、ヒープ以外 (スレッド・コードキャッシュ・GC・ダイレクトバッファなど) の内訳が必要です。NMT は JVM が数 % 重くなるため、確認の試験でだけ有効にしてください。' @(
+        ANeed 'ヒープ' $(if ($aFootR -ge 0.9) { 3 } else { 2 }) 'jvm_nmt.csv（PERF_NMT=summary）' 'メモリの上限に近いため、ヒープ以外 (スレッド・コードキャッシュ・GC・ダイレクトバッファなど) の内訳が必要です。NMT は JVM が 5〜10% 重くなるため、確認の試験でだけ有効にしてください。' @(
             'タスク定義: environment に {"name": "PERF_NMT", "value": "summary"} (JBoss を -XX:NativeMemoryTracking=summary 付きで起動し、<perf>/jvm_nmt.csv を書きます)',
             'コンテナ内 (その場の確認。NMT が有効な JVM のみ): jcmd <PID> VM.native_memory summary scale=MB') @{
             Item = 'ネイティブメモリの内訳（NMT）'
@@ -8745,6 +8807,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $inLast = $PerfRpt::GD($dsTable, $lastDs, 'InUseCount')
             $lam = $null; if ($null -ne $au -and $au -gt 0 -and $null -ne $ucBusy) { $lam = $ucBusy.Avg / ($au / 1000.0) }
             $hitMax = ($d.AtMax -gt 0) -or ($muUseR -ge 1)
+            # 待ち時間の合計から、必要な接続数が上限を超えると分かるか (待ちの件数が 0 件でも)
+            $needOver = ($null -ne $dMax -and $dMax -gt $poolCap -and $null -ne $d.Bw -and $d.Bw.Max -ge 0.1)
             # 評価と推奨の最大プール
             $dv = ''; $dlv = 0; $recMax = $curMax; $why = ''
             $step = [Math]::Max(2.0, [Math]::Ceiling($curMax * 0.25))
@@ -8754,7 +8818,8 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $recMax = $curMax + $step; if ($null -ne $dMax) { $recMax = [Math]::Max($recMax, [Math]::Ceiling($dMax * 1.2)) }
                 $why = $(if ($d.Wait -gt 0) { '空き接続を待った回数は ' + (N0 $d.Wait) + ' 回です' } else { '接続の取得に失敗しました' }) + $(if ($d.Fail -gt 0) { '。取得失敗は ' + (N0 $d.Fail) + ' 件です' })
             } elseif ($hitMax) {
-                $dv = '上限に到達'; $dlv = 1; $recMax = $curMax + $step
+                # (必要な接続数が上限を超えると分かるときは、推奨値を必要な数より小さくしない)
+                $dv = '上限に到達'; $dlv = 1; $recMax = $curMax + $step; if ($needOver) { $recMax = [Math]::Max($recMax, [Math]::Ceiling($dMax * 1.2 / $d.PoolCount)) }
                 $why = '使用中が計測時点の' + $d.CapName + 'に達しました'
             } elseif ($useR -ge 0.8) {
                 $dv = '余裕が少ない'; $dlv = 1; $recMax = [Math]::Max($curMax + 1, [Math]::Ceiling($peakUse * 1.25 / $d.PoolCount))
@@ -8804,7 +8869,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 if ($null -ne $acM) { $t2 += 'アクティブ接続の最大は ' + (N0 $acM) + '。' }
                 if ($null -ne $avS) { $t2 += $(if ($d.HasSplit) { 'サブプール考慮後の取得可能枠（推定）' } else { '取得可能' }) + 'の最小は ' + (N0 $avS.Min) + '。' }
             }
-            if ($null -ne $d.Uc) { $t2 += '区間の平均使用接続数 (接続を使っていた時間 ÷ 経過時間): 最大 ' + (N2 $d.Uc.Max) + $(if ($null -ne $ucBusy) { '・使っていた区間の平均 ' + (N2 $ucBusy.Avg) } else { '' }) + '。' }
+            if ($null -ne $d.Uc) { $t2 += '区間の平均使用接続数 (接続を使っていた時間 ÷ 経過時間): 最大 ' + (N2 $d.Uc.Max) + $(if ($d.Uc.Max -gt $poolCap) { ' (区間の長さは秒単位の取得時刻から求めるため、上限を少し超えることがあります)' } else { '' }) + $(if ($null -ne $ucBusy) { '・使っていた区間の平均 ' + (N2 $ucBusy.Avg) } else { '' }) + '。' }
             if ($noStat) { ARow $dsRows '同時使用' '不明 (統計が無効)' '期間中はプールの統計が無効でした。接続を使ったかどうかを確認できないため、使用状況は載せていません。' }
             elseif ($null -eq $peakUse) { ARow $dsRows '同時使用' '不明 (データ不足)' ('使用中の接続数（InUseCount）を取得できず、期間内の最大使用数も確認できません。' + $t2) }
             else { ARow $dsRows '同時使用' ('最大 ' + (N0 $peakUse) + ' 本・ピーク使用率 ' + (P0 $useR)) $t2 }
@@ -8857,15 +8922,20 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             ARow $dsRows '評価' @{ V = $dv; F = (SevF $dlv) } ($why + '。目安は、待ちと取得失敗がともに 0 件で、同時使用のピークが上限の 80% 未満であることです。')
             if ($dv -notlike '判断できません*') {
                 $cmdPath = '/subsystem=datasources/' + $(if ($dtype -eq 'xa') { 'xa-data-source' } else { 'data-source' }) + '=' + (Cli-Name $d.Name)
-                $c6 = 'max-pool-size=' + (N0 $recMax) + $(if ($null -ne $minRec) { '・min-pool-size=' + (N0 $minRec) } else { '' }) + $(if ($recMax -eq $curMax -and $null -eq $minRec) { ' (現状維持)' } else { '' })
-                $t6 = 'jboss-cli: ' + $cmdPath + ':write-attribute(name=max-pool-size,value=' + (To-Int $recMax) + ')' + $(if ($null -ne $minRec) { '、' + $cmdPath + ':write-attribute(name=min-pool-size,value=' + (To-Int $minRec) + ')、' + $cmdPath + ':write-attribute(name=pool-prefill,value=true)' } else { '' }) + ' (結果に reload-required と出たら reload)。'
-                if ($d.PoolCount -gt 1) { $t6 += ' max-pool-size はサブプールごとの設定値です。変更後の接続数の合計上限は ' + (N0 ($recMax * $d.PoolCount)) + ' 本です。' }
+                # (最大プールを変えなくてよいときは、max-pool-size を設定するコマンドを載せない)
+                $keepMax = ($recMax -eq $curMax)
+                $c6 = 'max-pool-size=' + (N0 $recMax) + $(if ($keepMax) { ' (現状維持)' } else { '' }) + $(if ($null -ne $minRec) { '・min-pool-size=' + (N0 $minRec) } else { '' })
+                $cmd6 = @($(if (-not $keepMax) { $cmdPath + ':write-attribute(name=max-pool-size,value=' + (To-Int $recMax) + ')' }),
+                    $(if ($null -ne $minRec) { $cmdPath + ':write-attribute(name=min-pool-size,value=' + (To-Int $minRec) + ')' }),
+                    $(if ($null -ne $minRec) { $cmdPath + ':write-attribute(name=pool-prefill,value=true)' }) | Where-Object { $_ })
+                $t6 = $(if ($keepMax) { '最大プールは現在の ' + (N0 $curMax) + ' のままとします。' + $capNote } else { '' }) + $(if ($cmd6.Count -gt 0) { 'jboss-cli: ' + ($cmd6 -join '、') + ' (結果に reload-required と出たら reload)。' } else { '' })
+                if ($d.PoolCount -gt 1) { $t6 += ' max-pool-size はサブプールごとの設定値です。' + $(if ($keepMax) { '接続数の合計上限は ' } else { '変更後の接続数の合計上限は ' }) + (N0 ($recMax * $d.PoolCount)) + ' 本です。' }
                 ARow $dsRows '推奨設定' $c6 $t6
             }
             $impD = 0
             if ($recMax -gt $curMax) {
                 $t7 = '最大プールを ' + (N0 $curMax) + ' → ' + (N0 $recMax) + ' にします (' + $why + ')。' + $capNote
-                if ($null -ne $dMax -and ($d.Wait -gt 0 -or $d.Fail -gt 0)) { $t7 += 'この試験の負荷では、待っていたスレッドを含めて同時に約 ' + (N0 ([Math]::Ceiling($dMax))) + ' 本 (区間の平均) の接続が必要でした。' }
+                if ($null -ne $dMax -and ($d.Wait -gt 0 -or $d.Fail -gt 0 -or $needOver)) { $t7 += 'この試験の負荷では、待っていたスレッドを含めて同時に約 ' + (N0 ([Math]::Ceiling($dMax))) + ' 本 (区間の平均) の接続が必要でした。' }
                 if ($preProxy) {
                     $t7 += '増やす前に、接続先の RDS Proxy (構成の前提' + $(if ($preShared) { '。アプリ DB・インフラ DB とも同じエンドポイント' } else { '' }) + ') に集まる接続の合計 (全 ECS サービス・全タスク・全データソースのプールの上限の合計) を見積もってください。Proxy が DB に張る接続は MaxConnectionsPercent (既定 100%) × Aurora の max_connections (Aurora Serverless v2 は最大 ACU で決まり、変更は再起動で反映) までで、足りない分は Proxy で DB 接続の貸し出しを待ちます (ConnectionBorrowTimeout、既定 120 秒)。DB が遅いことが原因の待ちは、プールを増やしても解消せず DB の負荷が増えるだけです。'
                 } else { $t7 += '増やす前に、DB の最大接続数 (RDS の max_connections など) が各タスク・各サブプールの上限の合計以上あるか、DB の CPU・待機に余裕があるかを確認してください。DB が遅いことが原因の待ちは、プールを増やしても解消せず DB の負荷が増えるだけです。' }
@@ -8885,7 +8955,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($dv -eq '判断できません (データ不足)') {
                 ARow $dsRows '改善案' '使用数と待ち件数を再計測' '統計を有効にし、InUseCount と WaitCount を複数回取得してから、プールの上限を見直してください。'
             } elseif ($impD -eq 0 -and -not $d.StatsOff) {
-                ARow $dsRows '改善案' '現在の設定を維持' $(if ($d.HasSplit) { '使用率は合計上限に対する値です。プールの設定を変更する際は、サブプール別の使用状況と期間中の待ちを確認してください。' } else { $(if ($capNote -ne '') { $capNote + '接続の保持時間と待ちの原因を確認してください。' } else { '計測できた範囲では、空き接続の待ちはなく、同時使用数にも余裕があります。' }) })
+                ARow $dsRows '改善案' '現在の設定を維持' $(if ($d.HasSplit) { '使用率は合計上限に対する値です。プールの設定を変更する際は、サブプール別の使用状況と期間中の待ちを確認してください。' } else { $(if ($capNote -ne '') { '最大プールを増やしても効果がないため、接続の保持時間と待ちの原因を確認してください。' } else { '計測できた範囲では、空き接続の待ちはなく、同時使用数にも余裕があります。' }) })
             }
             $qcr = @(); $qcl = '高'
             if ($d.StatsOff) { $qcl = '低'; $qcr += 'プールの統計が無効です' }
@@ -9034,17 +9104,17 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             }
         }
     }
-    # ③top概要 に ③topスレッド (os_top_threads.csv) の時刻ごとの 1 位・上位合計 CPU% を差し込み、グラフ化する
+    # ③top概要 に ③topスレッド (os_top_threads.csv) の 1 回の取得ごとの 1 位・上位合計 CPU% を差し込み、グラフ化する
     $shTop0 = $SM['tops']; $shTopt0 = $SM['topt']
     if ($null -ne $shTop0 -and $null -ne $shTopt0 -and $shTop0.C.ContainsKey('t') -and $shTopt0.C.ContainsKey('t') -and $shTopt0.C.ContainsKey('cpu')) {
-        # (③top概要 にある日時ごとの 1 位・合計。行ごとの集計と小数 1 桁への丸めは C# で行う)
+        # (③top概要 の各行に、時刻がいちばん近い ③topスレッド の 1 位・合計を対応させる。集計と小数 1 桁への丸めは C# で行う)
         $ctTop = [int]$shTop0.C['t'] - 1; $ctT = [int]$shTopt0.C['t'] - 1; $ccT = [int]$shTopt0.C['cpu'] - 1
         $ttBy = $PerfRpt::TopThreadsByTime($shTop0.Rows, $ctTop, $shTopt0.Rows, $ctT, $ccT)
         $top1By = $ttBy[0]; $topSumBy = $ttBy[1]
         if ($top1By.Count -gt 0) {
             $afterTop = $(if ($shTop0.C.ContainsKey('po')) { 'po' } elseif ($shTop0.C.ContainsKey('pc')) { 'pc' } elseif ($shTop0.C.ContainsKey('pj')) { 'pj' } else { 'st' })
-            Add-ValCol $shTop0 't1' $afterTop '上位スレッド CPU（%、1 コア = 100）' '1 位スレッド' 'os_top_threads max(cpu_pct)' 'dec1' 10 $top1By '同じ時刻の os_top_threads.csv (top -H) の cpu_pct の最大値 (最も CPU を使った 1 スレッド)。'
-            Add-ValCol $shTop0 'tsum' 't1' '上位スレッド CPU（%、1 コア = 100）' '上位合計' 'os_top_threads sum(cpu_pct)' 'dec1' 9 $topSumBy '同じ時刻の os_top_threads.csv (top -H) に記録された上位スレッドの cpu_pct の合計。'
+            Add-ValCol $shTop0 't1' $afterTop '上位スレッド CPU（%、1 コア = 100）' '1 位スレッド' 'os_top_threads max(cpu_pct)' 'dec1' 10 $top1By '時刻がいちばん近い (取得間隔の半分以内の) os_top_threads.csv (top -H) の cpu_pct の最大値 (最も CPU を使った 1 スレッド)。'
+            Add-ValCol $shTop0 'tsum' 't1' '上位スレッド CPU（%、1 コア = 100）' '上位合計' 'os_top_threads sum(cpu_pct)' 'dec1' 9 $topSumBy '時刻がいちばん近い (取得間隔の半分以内の) os_top_threads.csv (top -H) に記録された上位スレッドの cpu_pct の合計。'
             $shTop0.Src = @(@($shTop0.Src) + 'os_top_threads.csv' | Select-Object -Unique)
         }
     }
@@ -9127,7 +9197,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 if ($null -ne $d.Fail -and $d.Fail -gt 0) {
                     $t2Parts += '取得失敗 (blocking-timeout を超えてアプリに例外が返ったもの) が ' + (N0 $d.Fail) + ' 件'
                 }
-                $t2 = ($t2Parts -join '、') + 'ありました。'
+                $t2 = ($t2Parts -join '、'); $t2 += $(if ($t2.EndsWith(')')) { ' ' } else { '' }) + 'ありました。'
                 if ($null -ne $d.Fail -and $d.Fail -le 0) { $t2 += '取得失敗 (blocking-timeout を超えてアプリに例外が返ったもの) はありません。' }
                 elseif ($null -eq $d.Fail) { $t2 += '取得失敗は未計測です。' }
                 if ($null -ne $d.MaxWait) { $t2 += '最大待ち時間は ' + (N0 $d.MaxWait) + ' ms です。' }
@@ -9136,7 +9206,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             Add-Chart ($dn + '：待ち・取得失敗（区間）') '区間の発生件数' '#,##0' @((Sr '待ち発生（Δ WaitCount）' $sh 'wd' $g), (Sr '取得失敗' $sh 'fd' $g)) -desc ($DsWaitNote + $t2)
             $need = $(if ($null -ne $d.Demand) { $d.Demand.Max } else { $null })
             $t3 = SD '平均使用接続数' $sh 'uc' $g ''; if ($t3 -ne '') { $t3 += ' でした (区間に接続を使っていた時間の合計 ÷ 経過時間)。' }
-            if ($null -ne $d.Bw -and $d.Bw.Max -gt 0) { $t3 += '平均待ちスレッド数は最大 ' + (N2 $d.Bw.Max) + (PeakP $sh 'bw' $g) + ' で、その区間は平均してそれだけのスレッドが空き接続を待っていました。' }
+            if ($null -ne $d.Uc -and $mxp -gt 0 -and $d.Uc.Max -gt $mxp) { $t3 += '区間の長さは秒単位の取得時刻から求めるため、平均使用接続数が最大プールを少し超えることがあります。' }
+            if ($null -ne $d.Bw -and $d.Bw.Max -gt 0 -and $d.Bw.Max -lt 0.005) { $t3 += '平均待ちスレッド数はほぼ 0 です (空き接続の待ちはほとんどありません)。' }
+            elseif ($null -ne $d.Bw -and $d.Bw.Max -gt 0) { $t3 += '平均待ちスレッド数は最大 ' + (N2 $d.Bw.Max) + (PeakP $sh 'bw' $g) + ' で、その区間は平均してそれだけのスレッドが空き接続を待っていました。' }
             elseif ($null -ne $d.Bw) { $t3 += '平均待ちスレッド数は 0 (待ちなし) です。' }
             if ($null -ne $need -and $mxp -gt 0) { $t3 += '同時に必要だった接続数の目安 (区間ごとの「平均使用 + 平均待ち」の最大) は ' + (N1 $need) + ' で、最新の' + $d.CapName + ' ' + (N0 $mxp) + ' の ' + (P0 ($need / $mxp)) + ' です。' }
             Add-Chart ($dn + '：平均待ちスレッド数・平均使用接続数') 'スレッド / 接続' '#,##0.0' @((Sr '平均待ちスレッド数' $sh 'bw' $g), (Sr '平均使用接続数' $sh 'uc' $g)) -desc $t3
@@ -9367,7 +9439,17 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $t4 = SD 'メタスペースの使用' $sh 'mu' $null ' MB'
         if ($t4 -ne '') {
             $t4 += ' でした。最初 ' + (N1 (FirstV $sh 'mu')) + ' MB → 最後 ' + (N1 (ColLast $sh 'mu')) + ' MB'
-            $t4 += $(if ((TrDir $sh 'mu') -eq 'up') { ' で、期間中も増えています (クラスのロードが続いています。再デプロイ・動的なクラスの生成を確認してください)。' } else { ' で、安定しています (起動後のクラスのロードは落ち着いています)。' })
+            # (起動直後のクラスのロードで増えた分を、負荷中の増加と書かない。メモリリークの兆候と同じく、最初の 10% を除いた前半・後半の最小値と、16 MB・5% の基準、
+            #  後半の中で横ばいかで見分ける)
+            $trMu = Trough $sh 'mu'
+            $muUp = $(if ($null -ne $trMu) { $trMu.Late - $trMu.Early } else { 0.0 })
+            $muTx = $(if ($null -ne $trMu) { '最初の 10% を除くと、前半の最小 ' + (N1 $trMu.Early) + ' MB → 後半の最小 ' + (N1 $trMu.Late) + ' MB' } else { '' })
+            if ($muUp -ge 8 -and $muUp -ge $trMu.Early * 0.025 -and (TroughFlat $trMu 16 0.05)) { $t4 += ' で、期間の途中まで増え、後半はほぼ横ばいです (' + $muTx + ')。起動後のクラスのロードは落ち着いています。' }
+            elseif ($muUp -ge 16 -and $muUp -ge $trMu.Early * 0.05) { $t4 += ' で、負荷中も増えています (' + $muTx + ')。クラスのロードが続いているため、再デプロイや、動的なクラスの生成が無いか確認してください。' }
+            elseif ($muUp -ge 8 -and $muUp -ge $trMu.Early * 0.025) { $t4 += ' で、負荷中もわずかに増えています (' + $muTx + ')。より長い試験で、頭打ちになるか確認してください。' }
+            elseif ((TrDir $sh 'mu') -ne 'up') { $t4 += ' で、安定しています (起動後のクラスのロードは落ち着いています)。' }
+            elseif ($muTx -ne '') { $t4 += ' です。増えたのは期間の初めだけで、その後はほぼ横ばいです (' + $muTx + ')。' }
+            else { $t4 += ' で、期間中に増えています (取得の回数が少ないため、起動直後だけの増加かどうかは分かりません)。' }
         }
         Add-Chart 'メタスペース（MB）' 'MB' '#,##0' @((Sr '使用' $sh 'mu'), (Sr '容量' $sh 'mc'), (Sr 'CCS 使用' $sh 'cu')) -desc $t4
         $t5 = SD '1 区間のセーフポイント停止' $sh 'spt' $null ' ms'
@@ -9458,7 +9540,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $t2 = SD '処理中のスレッド (全体)' $sh 'abz' $null ''
         $bzTx = Join-Val '・' @((Val-Tx 'HTTP 処理は最大 ' (ColMax $sh 'http-task.b') ''), (Val-Tx 'EE・EJB は最大 ' (ColMax $sh 'ee-ejb.b') ''))
         if ($t2 -ne '') {
-            $t2 += $(if ($bzTx -ne '') { '。うち ' + $bzTx } else { '' }) + ' でした。処理中 = 待機中でない (スレッドプールのアイドル待ちを除いた) スレッドで、同時に処理していた量の目安です。'
+            $t2 += $(if ($bzTx -ne '') { '。うち ' + $bzTx } else { '' }) + ' でした。処理中 = スレッドプールで次の仕事を待っているスレッドを除いた数で、同時に処理していた量の目安です (DB の応答待ち・ロックの取得待ちのスレッドも含みます)。'
         }
         Add-Chart '処理中のスレッド（用途別）' 'スレッド' '#,##0' $s1 -desc $t2
         $dbwm = ColMax $sh 'dbw'; $hkm = ColMax $sh 'http-task.k'; $abm = ColMax $sh 'ab'
@@ -9496,8 +9578,9 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             $t2 = ''; $nf = FirstV $shN 'tc'; $nl = ColLast $shN 'tc'
             if ($null -ne $nf -and $null -ne $nl) {
                 $ng = $(if ([double]$nf -gt 0) { ([double]$nl - [double]$nf) / [double]$nf } else { 0.0 })
-                $t2 = '合計 (コミット) は最初 ' + (N0 $nf) + ' MB → 最後 ' + (N0 $nl) + ' MB (' + $(if ($ng -ge 0) { '+' } else { '' }) + (P0 $ng) + ')。大きい順: ' + (@($shN.Order | Select-Object -First 4) -join '・') + '。'
-                $t2 += $(if ($ng -ge 0.2) { '増え続ける場合は、増えている分類 (Thread = スレッドの増加、Internal・Other = ダイレクトバッファなど) を「②NMT」で確認してください。' } else { '大きな増加はありません。' })
+                $nmtSp = Get-NmtSplit $shN $nf $nl
+                $t2 = '合計 (コミット) は最初 ' + (N0 $nf) + ' MB → 最後 ' + (N0 $nl) + ' MB (' + $(if ($ng -ge 0) { '+' } else { '' }) + (P0 $ng) + ')' + $(if ($nmtSp.Tx -ne '') { ' で、' + $nmtSp.Tx + ' です' } else { '' }) + '。大きい順: ' + (@($shN.Order | Select-Object -First 4) -join '・') + '。'
+                $t2 += $(if ($ng -lt 0.2) { '大きな増加はありません。' } elseif ($null -ne $nmtSp.RestUp -and $nmtSp.RestUp -lt 0.2) { '増えた分の大半はヒープを広げた分で、ヒープ以外に大きな増加はありません。' } else { '増え続ける場合は、増えている分類 (Thread = スレッドの増加、Internal・Other = ダイレクトバッファなど) を「②NMT」で確認してください。' })
             }
             Add-Chart 'ネイティブメモリ（コミット、MB）' 'MB' '#,##0' $s1 -desc $t2
         }
@@ -9722,7 +9805,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         Add-Chart 'CPU の待ち（PSI）・スロットリング' '' '#,##0.0' @((Sr 'PSI some avg10 (%)' $sh 'ps'), (Sr 'PSI full avg10 (%)' $sh 'pf'), (Sr 'スロットリング ms' $sh 'ctm')) -desc $t4
         $pmSr = Sr '待ち時間（区間 ms）' $sh 'pm'
         if ($null -ne $pmSr) {
-            $tPm = (SD 'PSI some 待ち時間 (区間)' $sh 'pm' $null ' ms') + '・期間合計 ' + (N1 (Z (ColSum $sh 'pm'))) + ' ms でした。'
+            $tPm = (SD 'PSI some 待ち時間 (区間)' $sh 'pm' $null ' ms') + '・期間合計 ' + (N0 (Z (ColSum $sh 'pm'))) + ' ms でした。'
             Add-Chart 'CPU の待ち時間（PSI、区間 ms）' 'ミリ秒' '#,##0.0' @($pmSr) -desc $tPm
         }
         $ctSr = Sr '制限された周期' $sh 'ct'
@@ -9743,7 +9826,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         ) -omit @('jvm_start_ms') -limit 50
     }
     if ($AT.ContainsKey('jfr_contention')) {
-        Add-CsvSection $secJfrTop $AT['jfr_contention'] 'ロック・待ちの上位（待ち時間の合計が長い順）' 'monitor-enter = synchronized のロック待ち (jdk.JavaMonitorEnter)、thread-park = java.util.concurrent のロック・セマフォなどの待ち (jdk.ThreadPark。タスク待機中のスレッドプールの待ちは除いています)。JFR の既定の設定では、20 ms 以上の待ちだけが記録されます。待った場所 = JDK 以外で最初のメソッド。合計はスレッドごとの待ち時間の合計です。' @(
+        Add-CsvSection $secJfrTop $AT['jfr_contention'] 'ロック・待ちの上位（待ち時間の合計が長い順）' 'monitor-enter = synchronized のロック待ち (jdk.JavaMonitorEnter)、thread-park = java.util.concurrent のロック・セマフォなどの待ち (jdk.ThreadPark。スレッドプールが次の仕事を待っているだけの時間は除いています)。JFR の既定の設定では、20 ms 以上の待ちだけが記録されます。待った場所 = JDK 以外で最初のメソッド。合計はスレッドごとの待ち時間の合計です。' @(
             @('rank', '順位', 'int'), @('kind', '種類', 'textc'), @('count', '回数', 'int'),
             @('total_ms', '合計（ms）', 'dec1'), @('max_ms', '最大（ms）', 'dec1'), $avgMs,
             @('class', 'ロックの種類（クラス）', 'wrap'), @('site', '待った場所', 'wrap')
@@ -9861,12 +9944,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $secCmp = New-Sec 'CPU 数の比較' '取り分・推奨値・JVM 認識・OS CPU 数を並べて比べます (「グラフ」シートの棒グラフの元データ)。' @('項目', '値', '単位', '補足') @('key', 'dec2', 'textc', 'wrap+')
         if ($null -ne $jgShare) { Sec-Add $secCmp @('コンテナの取り分', $jgShare, 'vCPU', $shareSrcDesc.Trim()) }
         $recNum = DN $rec
-        if ($null -ne $recNum -and $recNum -gt 0 -and ($res -eq '要' -or $res -eq '要検討')) { Sec-Add $secCmp @('推奨値 (ActiveProcessorCount)', (Cell-Num ([double]$recNum)), '個', ('-XX:ActiveProcessorCount=' + $rec)) }
-        elseif ($null -ne $aApcSet -and $aApcSet -gt 0 -and ($res -eq '設定済み' -or $res -eq '要確認')) { Sec-Add $secCmp @('設定値 (ActiveProcessorCount)', (Cell-Num ([double]$aApcSet)), '個', ('起動引数 -XX:ActiveProcessorCount=' + (N0 $aApcSet))) }
+        if ($null -ne $recNum -and $recNum -gt 0 -and ($res -eq '要' -or $res -eq '要検討')) { Sec-Add $secCmp @('推奨値 (ActiveProcessorCount)', (V2 (Cell-Num ([double]$recNum)) 'int'), '個', ('-XX:ActiveProcessorCount=' + $rec)) }
+        elseif ($null -ne $aApcSet -and $aApcSet -gt 0 -and ($res -eq '設定済み' -or $res -eq '要確認')) { Sec-Add $secCmp @('設定値 (ActiveProcessorCount)', (V2 (Cell-Num ([double]$aApcSet)) 'int'), '個', ('起動引数 -XX:ActiveProcessorCount=' + (N0 $aApcSet))) }
         if ($null -ne $aFinalVcpu -and $aFinalVcpu -gt 0) { Sec-Add $secCmp @('推奨コア数（詳細分析）', (Cell-Num ([double]$aFinalVcpu)), 'vCPU', '負荷中 95% 値から算出した必要コア数') }
-        if ($null -ne $jgJvm -and $jgJvm -gt 0) { Sec-Add $secCmp @('JVM 認識 CPU 数', (Cell-Num ([double]$jgJvm)), '個', $(if ($resDerived) { $aJvmHow } else { 'availableProcessors / VM.info' })) }
+        if ($null -ne $jgJvm -and $jgJvm -gt 0) { Sec-Add $secCmp @('JVM 認識 CPU 数', (V2 (Cell-Num ([double]$jgJvm)) 'int'), '個', $(if ($resDerived) { $aJvmHow } else { 'availableProcessors / VM.info' })) }
         $osCpusNum = DN (JE 'os.cpus_online')
-        if ($null -ne $osCpusNum -and $osCpusNum -gt 0) { Sec-Add $secCmp @('OS オンライン CPU 数', (Cell-Num ([double]$osCpusNum)), '個', $(if ($resDerived) { 'perf_meta.csv の container.cpus_online' } else { 'os.cpus_online' })) }
+        if ($null -ne $osCpusNum -and $osCpusNum -gt 0) { Sec-Add $secCmp @('OS オンライン CPU 数', (V2 (Cell-Num ([double]$osCpusNum)) 'int'), '個', $(if ($resDerived) { 'perf_meta.csv の container.cpus_online' } else { 'os.cpus_online' })) }
         if ($null -ne $aQuotaCores -and $aQuotaCores -gt 0) { Sec-Add $secCmp @('cgroup CPU 上限', (Cell-Num ([double]$aQuotaCores)), 'コア', $(if ($resDerived) { 'cpu_sched.csv の cpu_quota_us ÷ cpu_period_us' } else { 'cgroup.cpu_quota_cores' })) }
         if ($secCmp.Rows.Count -ge 2) { $secCpu.Add($secCmp) }
         $sec = New-Sec '判定の裏付け（性能試験中の実測）' '取り分より JBoss の CPU 使用量が大きい・実行可能なスレッドが CPU 数を超える・非自発的な切り替えが多いときは、CPU 数を前提にしたスレッド (GC・JIT・HTTP I/O) が CPU を奪い合っています。' @('項目', '最大', '95% 値', '平均', '最小', '単位', '説明') @('key', 'dec2', 'dec2', 'dec2', 'dec2', 'textc', 'wrap')
@@ -9874,18 +9957,26 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             @('JBoss の CPU 使用量', 'jc', 'コア', '③CPUスケジューリング: JBoss のプロセスの CPU 時間 ÷ 経過時間'),
             @('うちアプリ', 'ap', 'コア', 'HTTP 処理・HTTP I/O・EE・その他のスレッド'),
             @('うち GC', 'gc', 'コア', 'GC のスレッド (ParallelGCThreads・ConcGCThreads は CPU 数から決まる)'),
-            @('うち JIT', 'jit', 'コア', 'JIT コンパイラのスレッド (CICompilerCount は CPU 数から決まる)'),
+            @('うち JIT', 'jit', 'コア', 'JIT コンパイラーのスレッド (CICompilerCount は CPU 数から決まる)'),
             @('実行可能なスレッド（VM 全体）', 'pr', 'スレッド', '/proc/stat の procs_running。CPU 数を超えると待ちが発生'),
             @('JBoss の実行中のスレッド', 'jr', 'スレッド', '取得した瞬間に実行中 (R) だった JBoss のスレッド'),
             @('CPU の steal', 'st', '%', 'ほかの VM に CPU を取られた時間の割合'),
             @('CPU の待ち（PSI some avg10）', 'ps', '%', 'CPU を待ったスレッドがあった時間の割合 (取得できる環境のみ)')
         )
-        foreach ($e in $ev) { $s = $cpuEv[$e[1]]; if ($null -ne $s) { Sec-Add $sec @($e[0], (Cell-Num $s.Max), (Cell-Num $s.P95), (Cell-Num $s.Avg), (Cell-Num $s.Min), $e[2], $e[3]) } }
+        # (コアは小数 2 桁。スレッドの数は整数で、95% 値と平均だけ小数 1 桁。% と 回/秒 は小数 1 桁で表示する)
+        $evFmt = @{ 'スレッド' = @('int', 'dec1', 'dec1', 'int'); '%' = @('dec1', 'dec1', 'dec1', 'dec1'); '回/秒' = @('dec1', 'dec1', 'dec1', 'dec1') }
+        function EvAdd($st, [string]$name, [string]$unit, [string]$note) {
+            if ($null -eq $st) { return }
+            $vs = @((Cell-Num $st.Max), (Cell-Num $st.P95), (Cell-Num $st.Avg), (Cell-Num $st.Min)); $ef = $evFmt[$unit]
+            if ($null -ne $ef) { for ($q = 0; $q -lt 4; $q++) { $vs[$q] = V2 $vs[$q] $ef[$q] } }
+            Sec-Add $sec @($name, $vs[0], $vs[1], $vs[2], $vs[3], $unit, $note)
+        }
+        foreach ($e in $ev) { EvAdd $cpuEv[$e[1]] $e[0] $e[2] $e[3] }
         $shJ = $SM['jt']
-        if ($null -ne $shJ) { $s = ColStat $shJ 'av'; if ($null -ne $s) { Sec-Add $sec @('非自発的なコンテキストスイッチ', ([Math]::Round($s.Max, 1)), ([Math]::Round($s.P95, 1)), ([Math]::Round($s.Avg, 1)), ([Math]::Round($s.Min, 1)), '回/秒', '③JBossスレッド: 実行中に CPU の実行権を奪われた回数 (JBoss 全体)') } }
+        if ($null -ne $shJ) { EvAdd (ColStat $shJ 'av') '非自発的なコンテキストスイッチ' '回/秒' '③JBossスレッド: 実行中に CPU の実行権を奪われた回数 (JBoss 全体)' }
         if ($sec.Rows.Count -gt 0) { $secCpu.Add($sec) }
         $sec = New-Sec 'CPU 数から自動で決まる値（この JVM の実際の値）' 'JVM・JBoss は起動時に CPU 数を見て、次のスレッド数などを決めます。CPU 数を多く見積もると、取り分に対してスレッドが多すぎて CPU を奪い合います。' @('項目', '値', '決まり方') @('key', 'wrap+1', 'wrap+')
-        foreach ($k in @(@('jvm.ActiveProcessorCount', '-1 = 指定なし (JVM が CPU 数を自分で決める)'), @('jvm.ParallelGCThreads', 'GC の並列スレッド。CPU 8 個までは CPU 数と同じ'), @('jvm.ConcGCThreads', 'G1 の並行マーキングのスレッド (ParallelGCThreads の約 1/4)'), @('jvm.CICompilerCount', 'JIT コンパイラのスレッド (CPU 数の対数に比例)'), @('jvm.gc', 'GC の種類。指定が無いと、CPU が 1 個またはメモリが 1,792 MB 未満のときは Serial GC、それ以外は G1 が選ばれる'), @('jvm.UseContainerSupport', 'コンテナの cgroup の上限を JVM が読むか (既定 true)'), @('jvm.MaxHeapSize', '最大ヒープ (バイト)'))) {
+        foreach ($k in @(@('jvm.ActiveProcessorCount', '-1 = 指定なし (JVM が CPU 数を自分で決める)'), @('jvm.ParallelGCThreads', 'GC の並列スレッド。CPU 8 個までは CPU 数と同じ'), @('jvm.ConcGCThreads', 'G1 の並行マーキングのスレッド (ParallelGCThreads の約 1/4)'), @('jvm.CICompilerCount', 'JIT コンパイラーのスレッド (CPU 数の対数に比例)'), @('jvm.gc', 'GC の種類。指定が無いと、CPU が 1 個またはメモリが 1,792 MB 未満のときは Serial GC、それ以外は G1 が選ばれる'), @('jvm.UseContainerSupport', 'コンテナの cgroup の上限を JVM が読むか (既定 true)'), @('jvm.MaxHeapSize', '最大ヒープ (バイト)'))) {
             if ($JE.Contains($k[0])) { Sec-Add $sec @(($k[0] -replace '^jvm\.', ''), ((JE $k[0]) + '  ' + ([string]$JEN[$k[0]] -replace '\) jvm_info\.txt の VM\.flags$', ')')), $k[1]) }
         }
         $shI = $SM['iow']
@@ -9919,10 +10010,10 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $cmpInfo -and $cmpInfo.Sec.Rows.Count -ge 2) {
             $mxC = 0.0; $allIC = $true; $partsC = @()
             foreach ($rv in $cmpInfo.Sec.Rows) {
-                $dv = [double]$rv[1]
+                $dv = [double]$(if ($rv[1] -is [hashtable]) { $rv[1]['V'] } else { $rv[1] })
                 if ($dv -gt $mxC) { $mxC = $dv }
                 if ([Math]::Abs($dv - [Math]::Round($dv)) -gt 0.000001) { $allIC = $false }
-                $partsC += [string]$rv[0] + ' ' + (N2 $dv) + ' ' + [string]$rv[2]
+                $partsC += [string]$rv[0] + ' ' + $(if ([string]$rv[2] -eq '個') { N0 $dv } else { N2 $dv }) + ' ' + [string]$rv[2]
             }
             $cDesc = ($partsC -join '・') + '。'
             if ($res -ne '') { $cDesc += '判定: ' + $res + $(if ($rec -ne '' -and ($res -eq '要' -or $res -eq '要検討')) { ' (推奨: -XX:ActiveProcessorCount=' + $rec + ')' } else { '' }) + '。' }
@@ -10031,7 +10122,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
     }
     # ---- 構成の前提とメトリクスの照合 (評価に使った値。前提を使うときだけ) ----
     #   項目ごとに、構成の前提・メトリクス (取得した値と出典)・評価に使った値 (メトリクス / 構成の前提 / メトリクス（前提と異なる）)
-    $preDiffItems = [System.Collections.Generic.List[string]]::new()
+    $preDiffItems = [System.Collections.Generic.List[string]]::new(); $preDiffNames = [System.Collections.Generic.List[string]]::new()
     $preOnB = ($null -ne $script:Premise -and [bool](Premise-Prop $script:Premise 'Enabled'))
     if ($preOnB) {
         function PreF([double]$x, [string]$f) { return $x.ToString($f, $Inv) }
@@ -10045,7 +10136,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 'ref' { '参考 (照合のみ)' }
                 default { '－' }
             }
-            if ($kind -eq 'diff') { $preDiffItems.Add($item + $(if ($diffTx -ne '') { ' (' + $diffTx + ')' } else { '' })) }
+            if ($kind -eq 'diff') { $preDiffNames.Add($item); $preDiffItems.Add($item + $(if ($diffTx -ne '') { ' (' + $diffTx + ')' } else { '' })) }
             Sec-Add $prSec @($item, $(if ($pTx -ne '') { $pTx } else { '－' }), $(if ($mTx -ne '') { $mTx } else { 'なし' }), $u)
         }
         if ($null -ne $pre) {
@@ -10067,13 +10158,16 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             elseif ($null -ne $preUnits -and $mContCpuKnown -and $null -eq $mContUnits) { $k = 'diff' }
             elseif ($null -ne $preUnits -and $null -ne $aShare -and $aShareFile -in @('cpu_env.csv', 'collector.log') -and [Math]::Abs([double]$aShare - $preUnits / 1024) -gt 0.01) { $k = 'diff' }
             elseif ($mTx -ne '') { $k = 'metric' }
-            PreRow ('このコンテナ (' + $sideLbl + ') の cpu') (Premise-CpuText $pre.Cpu) $mTx $k $(if ($k -eq 'diff') { '前提 ' + (Premise-CpuText $pre.Cpu).Split(' ')[0] + ' vCPU' } else { '' })
+            PreRow ('このコンテナ (' + $sideLbl + ') の cpu') (Premise-CpuText $pre.Cpu) $mTx $k $(if ($k -eq 'diff') {
+                    '前提 ' + (PreF $pre.Cpu '0.###') + $(if ($null -ne $mContUnits -and [Math]::Abs($mContUnits - $preUnits) -ge 1) { ' / メトリクス ' + (PreF ($mContUnits / 1024) '0.###') + ' vCPU' }
+                        elseif ($mContCpuKnown -and $null -eq $mContUnits) { ' vCPU / メトリクス 未指定' } else { ' vCPU / メトリクス 取り分 ' + (N2 $aShare) + ' vCPU' })
+                } else { '' })
             # このコンテナの memory
             $mMemSrc = $(if ((CE 'ecs.container_memory_mib') -ne '') { 'cpu_env.csv' } elseif ($ceEcs) { 'cpu_env.csv' } else { 'perf_meta.csv' })
             $mTx = $(if ($null -ne $mMemLim) { (N0 $mMemLim) + ' MiB (' + $mMemSrc + ')' } elseif ($mContMemKnown) { '未指定 (' + $mMemSrc + ')' } else { '' })
             $k = $(if ($aMemPre) { 'premise' } elseif ($null -ne $pre.Mem -and $mContMemKnown -and ($null -eq $mMemLim -or [Math]::Abs($mMemLim - $pre.Mem) -ge 0.5)) { 'diff' } elseif ($mTx -ne '') { 'metric' } else { 'none' })
             if ($mTx -eq '' -and $lite -and $null -ne $mContUnits) { $mTx = 'なし (ECS タスクメタデータに memory の上限がありません。memoryReservation だけを指定したコンテナは、このようになります)' }
-            PreRow ('このコンテナ (' + $sideLbl + ') の memory') ((Premise-MemText $pre.Mem) + $(if ($pre.MemSoft -and $null -ne $pre.Mem) { '（memoryReservation = 予約量）' } else { '' })) $mTx $k $(if ($k -eq 'diff') { '前提 ' + (N0 $pre.Mem) + ' MiB' } else { '' })
+            PreRow ('このコンテナ (' + $sideLbl + ') の memory') ((Premise-MemText $pre.Mem) + $(if ($pre.MemSoft -and $null -ne $pre.Mem) { '（memoryReservation = 予約量）' } else { '' })) $mTx $k $(if ($k -eq 'diff') { '前提 ' + (N0 $pre.Mem) + $(if ($null -ne $mMemLim) { ' / メトリクス ' + (N0 $mMemLim) + ' MiB' } else { ' MiB / メトリクス 未指定' }) } else { '' })
             # ほかのコンテナ (タスクのサイズ・タスクの memory の見積もり)
             $mTx = ''
             if ($clist -ne '') {
@@ -10084,7 +10178,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             # ヒープ
             $mTx = $(if ($null -ne $maxHeapMB -and $maxHeapSrc -ne 'premise') { (N0 $maxHeapMB) + ' MB (' + $aXmxHow + ')' } elseif ($preHeapNote -ne '') { $preHeapNote } else { '' })
             $k = $(if ($maxHeapSrc -eq 'premise') { 'premise' } elseif ($null -ne $pre.Xmx -and (($null -ne $maxHeapMB -and -not $preHeapOk) -or $preHeapNote -ne '')) { 'diff' } elseif ($null -ne $maxHeapMB) { 'metric' } else { 'none' })
-            PreRow '最大ヒープ (-Xmx)' $(if ($null -ne $pre.Xmx) { (Premise-HeapText $pre.Xmx) + ' (' + (N0 $pre.Xmx) + ' MB)' } else { '' }) $mTx $k $(if ($k -eq 'diff') { '前提 -Xmx' + (Premise-HeapText $pre.Xmx) } else { '' })
+            PreRow '最大ヒープ (-Xmx)' $(if ($null -ne $pre.Xmx) { (Premise-HeapText $pre.Xmx) + ' (' + (N0 $pre.Xmx) + ' MB)' } else { '' }) $mTx $k $(if ($k -eq 'diff') { '前提 ' + (N0 $pre.Xmx) + $(if ($null -ne $maxHeapMB) { ' / メトリクス ' + (N0 $maxHeapMB) + ' MB' } else { ' MB' }) } else { '' })
             $xmsDirect = ($aXmsHow -like '起動引数*' -or $aXmsHow -like 'jvm_info*')
             $mTx = $(if ($xmsDirect) { (N0 $aXms) + ' MB (' + $aXmsHow + ')' } elseif ($null -ne $hcMin) { 'ヒープの確保量 (committed) の最小 ' + (N0 $hcMin) + ' MB (推定)' } else { '' })
             $k = 'none'
@@ -10093,7 +10187,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             elseif ($xmsDirect -and $null -ne $pre.Xms -and [Math]::Abs($aXms - $pre.Xms) -gt [Math]::Max(16.0, $pre.Xms * 0.05)) { $k = 'diff' }
             elseif ($xmsDirect) { $k = 'metric' }
             elseif ($null -ne $hcMin) { $k = 'estimate' }
-            PreRow '初期ヒープ (-Xms)' $(if ($null -ne $pre.Xms) { (Premise-HeapText $pre.Xms) + ' (' + (N0 $pre.Xms) + ' MB)' } else { '' }) $mTx $k $(if ($k -eq 'diff') { '前提 -Xms' + (Premise-HeapText $pre.Xms) } else { '' })
+            PreRow '初期ヒープ (-Xms)' $(if ($null -ne $pre.Xms) { (Premise-HeapText $pre.Xms) + ' (' + (N0 $pre.Xms) + ' MB)' } else { '' }) $mTx $k $(if ($k -eq 'diff') { '前提 ' + (N0 $pre.Xms) + $(if ($xmsDirect) { ' / メトリクス ' + (N0 $aXms) + ' MB' } elseif ($null -ne $hcMin) { ' / メトリクス 確保量の最小 ' + (N0 $hcMin) + ' MB' } else { ' MB' }) } else { '' })
             $heapExp = [bool](Premise-Prop $script:Premise 'HeapExplicit')
             $mTx = ''
             if ([string]$CEN['jvm.MaxHeapSize'] -ne '') { $mTx = 'MaxHeapSize の決まり方: ' + [string]$CEN['jvm.MaxHeapSize'] + ' (cpu_env.csv)' }
@@ -10201,11 +10295,11 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
                 $tr = Trough $cd[0] $cd[1]
                 if ($null -eq $tr) { continue }
                 $d = $tr.Late - $tr.Early
-                $lv = 0
-                if ($d -ge $absMin -and $d -ge $tr.Early * $relMin) { $lv = $upLv }
+                $lv = 0; $flat = $false
+                if ($d -ge $absMin -and $d -ge $tr.Early * $relMin) { $flat = TroughFlat $tr $absMin $relMin; $lv = $(if ($flat) { 1 } else { $upLv }) }
                 elseif ($d -ge $absMin * 0.5 -and $d -ge $tr.Early * $relMin * 0.5) { $lv = 1 }
-                $whyTxt = $(if ($lv -ge 2) { $whyUp } elseif ($lv -eq 1) { $(if ($whySlight -ne '') { $whySlight } else { 'わずかに増えています。負荷や一時的な変動によるものか、より長い試験で増え続けるかを確かめてください。' }) } else { $whyFlat })
-                $lkRows.Add([pscustomobject]@{ Name = $name; Tx = (LkTx $tr.Early $tr.Late $unit $dec) + ' (' + $cd[2] + ')'; Lv = $lv; Why = $whyTxt })
+                $whyTxt = $(if ($flat) { '期間の途中まで増えましたが、後半はほぼ横ばいです。起動・ウォームアップや、負荷を上げた分の増加と見られます。より長い試験で、横ばいのままかを確かめてください。' } elseif ($lv -ge 2) { $whyUp } elseif ($lv -eq 1) { $(if ($whySlight -ne '') { $whySlight } else { 'わずかに増えています。負荷や一時的な変動によるものか、より長い試験で増え続けるかを確かめてください。' }) } else { $whyFlat })
+                $lkRows.Add([pscustomobject]@{ Name = $name; Tx = (LkTx $tr.Early $tr.Late $unit $dec) + ' (' + $cd[2] + ')'; Lv = $lv; Why = $whyTxt; Flat = $flat })
                 return
             }
         }
@@ -10232,18 +10326,20 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         LkAdd 'ファイル記述子' @(, @($SM['fd'], 'fd', '③FD・TCP')) '' 0 50 0.2 2 '開いているファイル・ソケットが増えています。close 漏れ (ストリーム・接続) を疑います。' 'ファイル記述子は増えていません。'
         $lkMax = -1; foreach ($r in $lkRows) { if ($r.Lv -gt $lkMax) { $lkMax = $r.Lv } }
         $lkUp = @($lkRows | Where-Object { $_.Lv -ge 2 } | ForEach-Object { $_.Name })
-        $lkSlight = @($lkRows | Where-Object { $_.Lv -eq 1 } | ForEach-Object { $_.Name })
+        $lkSlight = @($lkRows | Where-Object { $_.Lv -eq 1 -and -not $_.Flat } | ForEach-Object { $_.Name })
+        $lkFlat = @($lkRows | Where-Object { $_.Flat } | ForEach-Object { $_.Name })
         $lkHas = (@($lkRows | Where-Object { $_.Lv -ge 0 }).Count -gt 0)
         $lkShort = ($null -ne $durSec -and $durSec -lt 3600)
         $lkShortTx = $(if ($lkShort) { '期間が' + (Dur-JpIn $durSec) + 'と短いため、ゆっくりしたリークは見えにくい可能性があります (同じ負荷で 1 時間以上を推奨)。' } else { '' })
         $sec = New-Sec 'メモリリークの兆候（このブックのデータ）' 'このブックのデータで、使われ続けるメモリが増えているかを観点ごとに確かめた結果です。前半・後半 = 期間の最初の 10% (起動・ウォームアップ) を除いた残りを 3 等分した最初と最後の部分で、その中の最小値 (GC の後など、下がったときの値) を比べています。負荷が同じなら、リークしているものは下がったときの値も上がり続けます。' @('観点', '前半の最小 → 後半の最小', '判断', '見方・疑われる原因') @('key', 'wrap', 'sevl+1', 'wrap+')
         if ($lkMax -ge 3) { $ovL = V2 'リークの疑いあり' 'sevh'; $ovT = 'ヒープの GC の後に残る量が増え続けています' + $(if ($lkUp.Count -gt 1) { '（ほかに' + (@($lkUp | Where-Object { -not $_.StartsWith('ヒープ') }) -join '・') + 'も増加）' } else { '' }) + '。下の「原因のプログラムを特定するために必要なメトリクス」の優先度「高」から集め、何が増え、誰が離さないのかを特定します。' }
         elseif ($lkMax -eq 2) { $ovL = V2 '要確認' 'sevm'; $ovT = (@($lkUp) -join '・') + 'が増えています。リークか、負荷・キャッシュによる増加かを、同じ負荷のより長い試験で確かめ、増え続けるなら下のデータを集めます。' }
-        elseif ($lkHas) { $ovL = V2 '兆候なし' 'sevl'; $ovT = $(if ($lkSlight.Count -gt 0) { (@($lkSlight) -join '・') + 'がわずかに増えていますが、リークと判断するほどではありません。' } else { 'この期間では、使われ続けるメモリの増加は見られません。' }) + '短い試験では見えないリークもあるため、長時間の試験で確かめると確実です。' }
+        elseif ($lkHas) { $ovL = V2 '兆候なし' 'sevl'; $ovT = $(if ($lkSlight.Count -gt 0) { (@($lkSlight) -join '・') + 'がわずかに増えていますが、リークと判断するほどではありません。' } else { '' }) +
+                $(if ($lkFlat.Count -gt 0) { (@($lkFlat) -join '・') + 'は期間の途中まで増えましたが、後半はほぼ横ばいです。' } else { '' }) + $(if ($lkSlight.Count + $lkFlat.Count -eq 0) { 'この期間では、使われ続けるメモリの増加は見られません。' } else { '' }) + '短い試験では見えないリークもあるため、長時間の試験で確かめると確実です。' }
         else { $ovL = V2 '判断できない' 'sevl'; $ovT = 'ヒープ・メモリの時系列 (jstat・jboss-cli・JFR・/proc) がありません。' }
         Sec-Add $sec @('総合', '－', $ovL, ($ovT + $lkShortTx))
         foreach ($r in $lkRows) {
-            $jl = switch ($r.Lv) { 3 { V2 '増加（リークの疑い）' 'sevh' } 2 { V2 '増加（要確認）' 'sevm' } 1 { 'わずかに増加' } 0 { '増えていない' } default { '判断できない' } }
+            $jl = switch ($r.Lv) { 3 { V2 '増加（リークの疑い）' 'sevh' } 2 { V2 '増加（要確認）' 'sevm' } 1 { $(if ($r.Flat) { '増加後は横ばい' } else { 'わずかに増加' }) } 0 { '増えていない' } default { '判断できない' } }
             Sec-Add $sec @($r.Name, $r.Tx, $jl, $r.Why)
         }
         $secSum.Add($sec)
@@ -10259,7 +10355,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $nd.Add(@($(if ($heapSusp -or -not $nonHeap) { 3 } else { 2 }), 'クラス別ヒストグラムの時系列（GC.class_histogram）', '何が増えているか: クラスごとのインスタンスの数とバイト数。期間の最初と最後で比べ、増え続けるクラス (特にアプリのパッケージのクラス) を見つけます。', ($(if ($lite) { '方法 2: perf-leak.sh (leak/class_histo.csv)。' } else { '方法 1: PERF_COLLECTORS に leak を足す (jvm_class_histo.csv)。方法 2: perf-leak.sh (leak/class_histo.csv)。' }) + '手で取るとき: jcmd <PID> GC.class_histogram。このブック: なし (perf-metrics.sh の既定の収集では取りません)。')))
         $nd.Add(@($(if ($heapSusp) { 3 } else { 2 }), 'JFR の OldObjectSample（GC ルートへの経路付き）', 'どこから参照されて離されないか (GC ルートからの参照の経路: どの static フィールド・コレクション・スレッドが保持しているか) と、どのコードが作ったか (settings=profile のときの割り当て元のスタックトレース)。ヒープダンプより軽く、試験中に取れます。', ('jcmd <PID> JFR.dump name=' + $(if ($lite) { '<記録名>' } else { 'perf-metrics' }) + ' path-to-gc-roots=true filename=<ファイル>。' + $(if ($lite) { '方法 2 は、記録が無ければ自分で始めて定期的に書き出します。' } else { '方法 1・方法 2 とも定期的に書き出せます。' }) + 'このブック: ' + $(if ($jfrBook) { 'JFR を記録しています。GC ルートへの経路付きの書き出しを足すだけで取れます。' } elseif ($lite) { 'JFR の記録はありません (軽量版の perf-metrics.sh は JFR を記録しません)。' } else { 'JFR の記録はありません (perf-metrics.sh の PERF_JFR=true で記録します)。' }))))
         $nd.Add(@($(if ($hpLv -ge 3) { 3 } else { 2 }), 'ヒープダンプ（増える前と後の 2 回以上）', '誰が保持しているか: Eclipse MAT の Leak Suspects・Dominator Tree で保持サイズの大きいオブジェクトと GC ルートへの経路、2 つのダンプの比較で増えたオブジェクト。最も確実ですが、JVM が止まり、ファイルが大きく、個人情報を含むことがあります。', ('jcmd <PID> GC.heap_dump -gz=1 <ファイル>。' + $(if ($lite) { '' } else { '方法 1: PERF_LEAK_HEAPDUMP_AT、' }) + '方法 2: LEAK_HEAPDUMP_AT で時刻を決めて自動で取れます。このブック: なし。')))
-        $nd.Add(@($(if ($nonHeap -and -not $heapSusp) { 3 } elseif ($nonHeap) { 2 } else { 1 }), 'NMT の差分（VM.native_memory summary.diff）', 'ヒープの外で何が増えたか: Java Heap・Class (メタスペース)・Thread (スレッドのスタック)・Internal・Other (ダイレクトバッファ)・GC などの領域別の増減。RSS が増えるのにヒープが増えないときに使います。', ($(if ($lite) { 'JAVA_EXTRA_OPTS に -XX:NativeMemoryTracking=summary を足して JVM を起動し (JVM が数 % 重くなる)、基準を取ってから差分を保存します (方法 2 は自動)。' } else { 'PERF_NMT=summary で JVM を起動し (JVM が数 % 重くなる)、基準を取ってから差分を保存します (方法 1・方法 2 とも自動)。' }) + 'このブック: ' + $(if ($nmtBook) { 'NMT は有効です (②NMT で分類別コミット量の推移を確認できますが、基準時点からの差分 (summary.diff) は未取得です)。' } else { 'NMT は無効です。' }))))
+        $nd.Add(@($(if ($nonHeap -and -not $heapSusp) { 3 } elseif ($nonHeap) { 2 } else { 1 }), 'NMT の差分（VM.native_memory summary.diff）', 'ヒープの外で何が増えたか: Java Heap・Class (メタスペース)・Thread (スレッドのスタック)・Internal・Other (ダイレクトバッファ)・GC などの領域別の増減。RSS が増えるのにヒープが増えないときに使います。', ($(if ($lite) { 'JAVA_EXTRA_OPTS に -XX:NativeMemoryTracking=summary を足して JVM を起動し (JVM が 5〜10% 重くなる)、基準を取ってから差分を保存します (方法 2 は自動)。' } else { 'PERF_NMT=summary で JVM を起動し (JVM が 5〜10% 重くなる)、基準を取ってから差分を保存します (方法 1・方法 2 とも自動)。' }) + 'このブック: ' + $(if ($nmtBook) { 'NMT は有効です (②NMT で分類別コミット量の推移を確認できますが、基準時点からの差分 (summary.diff) は未取得です)。' } else { 'NMT は無効です。' }))))
         $nd.Add(@($(if ((LkLv 'メタスペース') -ge 2 -or (LkLv 'ロード済みのクラス数') -ge 2) { 3 } else { 1 }), 'クラスローダーの内訳（VM.classloader_stats・VM.metaspace show-loaders）', 'どのクラスローダーがクラスを溜めているか (再デプロイで古いデプロイメントのクラスローダーが残る、動的に作られるクラスが増え続ける)。', 'jcmd <PID> VM.classloader_stats・jcmd <PID> VM.metaspace show-loaders を時間をおいて 2 回。このブック: なし。'))
         $nd.Add(@($(if ((LkLv 'スレッド数') -ge 2) { 3 } else { 1 }), 'スレッドダンプの時系列（Thread.print）', 'どのスレッドが増えているか (スレッド名・作った処理)。止められないスレッドプール・Timer を特定します。', ($(if ($lite) { '' } else { 'perf-metrics.sh threaddump、または PERF_THREADDUMP=full (全文を定期的に保存)。' }) + 'jcmd <PID> Thread.print -l を時間をおいて 2 回以上。このブック: ' + $(if ($null -ne $SM['ts']) { 'スレッドの状態の集計 (②スレッド状態) はあります。名前ごとの全文はありません。' } else { 'なし。' }))))
         $nd.Add(@($(if ((LkLv 'ファイル記述子') -ge 2) { 3 } else { 1 }), 'ファイル記述子の一覧の時系列（/proc/<PID>/fd）', 'どのファイル・ソケットが閉じられずに増えているか (ファイル名・接続先)。', ('ls -l /proc/<PID>/fd を時間をおいて 2 回以上。このブック: ' + $(if ($null -ne $SM['fd']) { '数の推移 (③FD・TCP) はあります。一覧はありません。' } else { 'なし。' }))))
@@ -10315,11 +10411,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $secSum.Add($sec)
     }
     $sec = New-Sec '主要指標' '最大・95% 値・平均・最小は取得値の統計です。平均は各取得値の単純平均で、収集間隔や件数による重み付けはしていません。値が 1 つの行は期間全体の値です。' @('分類', '指標', '最大', '95% 値', '平均', '最小', '単位', '備考') @('key', 'wrap', 'dec1', 'dec1', 'dec1', 'dec1', 'textc', 'wrap')
-    $BF = @{ int = 'intb'; dec1 = 'dec1b'; dec2 = 'dec2b'; pct = 'pctb' }
+    $BF = @{ int = 'intb'; dec1 = 'dec1b'; dec2 = 'dec2b'; pct = 'pctb' }; $kpNone = @{ V = ''; F = 'muted' }
     foreach ($k in $KP) {
         $fm = $k[6]; $fb = $BF[$fm]; if ($null -eq $fb) { $fb = 'dec1b' }
-        if ($k[5] -eq 0) { Sec-Add $sec @($k[0], $k[1], (V2 (Cell-Num $k[2]) $fb), (V2 '' 'muted'), (V2 '' 'muted'), (V2 '' 'muted'), $k[3], $k[4]) }
-        else { $s = $k[2]; Sec-Add $sec @($k[0], $k[1], (V2 (Cell-Num $s.Max) $fb), (V2 (Cell-Num $s.P95) $fm), (V2 (Cell-Num $s.Avg) $fm), (V2 (Cell-Num $s.Min) $fm), $k[3], $k[4]) }
+        # (値は V2 (Cell-Num 値) 書式 と同じ。指標の数 × 4 回になるため、ここでは関数を通さない)
+        if ($k[5] -eq 0) { Sec-Add $sec @($k[0], $k[1], @{ V = [PerfRpt]::Rnd($k[2], 8); F = $fb }, $kpNone, $kpNone, $kpNone, $k[3], $k[4]) }
+        else { $s = $k[2]; Sec-Add $sec @($k[0], $k[1], @{ V = [PerfRpt]::Rnd($s.Max, 8); F = $fb }, @{ V = [PerfRpt]::Rnd($s.P95, 8); F = $fm }, @{ V = [PerfRpt]::Rnd($s.Avg, 8); F = $fm }, @{ V = [PerfRpt]::Rnd($s.Min, 8); F = $fm }, $k[3], $k[4]) }
     }
     $secSum.Add($sec)
     if ($dsSum.Count -gt 0) {
@@ -10381,7 +10478,18 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $ovLv = $(if ($c3 -gt 0) { 3 } elseif ($c2 -gt 0) { 2 } else { 0 })
         $reqAll = $httpRequests; $errAll = $httpErrors
         # 文の最初の「。」まで (所見の 1 文目を要旨に使う)
-        function OvCut([string]$s) { $p = $s.IndexOf('。'); if ($p -gt 0) { return $s.Substring(0, $p) }; return $s }
+        # 最初の文だけを返す (かっこの中の「。」では切らない)
+        function OvCut([string]$s) {
+            $dep = 0
+            for ($i = 0; $i -lt $s.Length; $i++) {
+                switch -CaseSensitive ($s[$i]) {
+                    { $_ -eq '(' -or $_ -eq '（' } { $dep++ }
+                    { $_ -eq ')' -or $_ -eq '）' } { if ($dep -gt 0) { $dep-- } }
+                    '。' { if ($dep -eq 0 -and $i -gt 0) { return $s.Substring(0, $i) } }
+                }
+            }
+            return $s
+        }
         # シリアル値 → -From / -To に渡せる日時
         function OvDt([double]$x) { return [DateTime]::FromOADate($x).ToString('yyyy-MM-dd HH:mm:ss', $Inv) }
         $gcR = $bGcR
@@ -10577,7 +10685,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
             if ($null -ne $aLive) { $x += '、ライブデータは約 ' + (N0 $aLive) + ' MB (' + (P0 $liveR) + ')' }
             if ($null -ne $gRate) { $x += '、GC 時間率は ' + (P1 $gRate) }
             if ($null -ne $fullCount) { $x += '、Full GC は ' + (N0 $fullCount) + ' 回' }
-            if ($null -ne $aFootR) { $x += '、JVM 全体のメモリはコンテナの' + $memLimTx + 'の ' + (P0 $aFootR) }
+            if ($null -ne $aFootR) { $x += '、JVM 全体のメモリは' + $memOfTx + 'の ' + (P0 $aFootR) }
             $x += ' です。'
             if ($null -ne $aXmxRec -and [Math]::Abs($aXmxRec - $aXmx) -ge 1) { $x += '推奨は -Xms' + (To-Int $aXmxRec) + 'm -Xmx' + (To-Int $aXmxRec) + 'm' + $(if ($null -ne $aMemRec) { '、コンテナの ' + $memKey + ' ' + (N0 $aMemRec) + ' MiB' } else { '' }) + ' です。' }
             elseif ($null -ne $aMemRec) { $x += 'コンテナの ' + $memKey + ' の推奨は ' + (N0 $aMemRec) + ' MiB です。' }
@@ -10699,9 +10807,12 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($res -eq '要' -and $rec -ne '') { ActAdd 3.0 ($(if ($lite) { 'JAVA_EXTRA_OPTS' } else { 'PREPEND_JAVA_OPTS' }) + ' に -XX:ActiveProcessorCount=' + $rec + ' を追加 (JVM のスレッド数を取り分に合わせる。JVM オプションの追加だけで試せます' + (IoLimTx (DN $rec) $true) + $(if ($null -ne $aApcNew -and (DN $rec) -ne $aApcNew -and ($aCpuV -eq '不足' -or $aCpuV -eq '余裕が少ない')) { '。CPU の割り当てを ' + (N2 $aFinalVcpu) + ' vCPU に増やす場合は -XX:ActiveProcessorCount=' + (N0 $aApcNew) } else { '' }) + ')') }
         if ($aHeapV -eq '不足' -and $null -ne $aXmxRec) { ActAdd 2.7 ('最大ヒープを ' + (N0 $aXmx) + ' → ' + (N0 $aXmxRec) + ' MB にする (-Xms も同じ値にする' + $gcGoal + ')') }
         foreach ($p in $dgDsList) { if ($p.Fail -le 0 -and $p.Wait -gt 0 -and $p.RecMax -gt $p.CurMax) { ActAdd 2.6 ('「' + $p.Name + '」の max-pool-size を ' + (N0 $p.CurMax) + ' → ' + (N0 $p.RecMax) + ' にする (空き接続の待ち ' + (N0 $p.Wait) + ' 件' + $(if ($null -ne $p.Au -and $p.Au -ge 50) { '。合わせて接続の保持時間 (平均 ' + (N0 $p.Au) + ' ms) の短縮も' } else { '' }) + ')') } }
+        # (待ちは無いが上限に達したプール。複数あっても 1 行にまとめ、ほかの助言を一覧から押し出さない)
+        $hitDs = @($dgDsList | Where-Object { $_.Fail -le 0 -and -not ($_.Wait -gt 0) -and $_.HitMax -and $_.RecMax -gt $_.CurMax } | ForEach-Object { '「' + $_.Name + '」の max-pool-size を ' + (N0 $_.CurMax) + ' → ' + (N0 $_.RecMax) })
+        if ($hitDs.Count -gt 0) { ActAdd 1.9 ((@($hitDs | Select-Object -First 3) -join '、') + $(if ($hitDs.Count -gt 3) { '、ほか ' + ($hitDs.Count - 3) + ' 個' } else { '' }) + ' にする (使用中の接続が最大プールに達したため。先に DB の接続数の余裕を確認)') }
         if ($aHeapV -eq '余裕が少ない' -and $null -ne $aXmxRec -and $aXmxRec -gt $aXmx + 1) { ActAdd 2.5 ('最大ヒープを ' + (N0 $aXmx) + ' → ' + (N0 $aXmxRec) + ' MB にする (-Xms も同じ値にする' + $gcGoal + ')') }
         if ($aCpuV -eq '不足' -or $aCpuV -eq '余裕が少ない' -or $aCpuV -like '取り分が不明*') {
-            $actTaskTxt = $(if ($null -ne $aTaskRec) { ' (タスクは ' + (N2 $aTaskRec[0]) + ' vCPU 以上' + (FgPvNote $aTaskRec) + ')' } elseif ($null -ne $aTaskNeed) { ' (該当する Fargate タスク構成なし: タスク分割を検討)' } else { '' })
+            $actTaskTxt = $(if ($null -ne $aTaskRec) { ' (タスクは ' + (N2 $aTaskRec[0]) + ' vCPU 以上' + (FgPvNote $aTaskRec) + ')' } elseif ($null -ne $aTaskNeed) { '。タスクの合計は Fargate で選べる上限の 32 vCPU を超えるため、タスクの分割か、タスク数を増やすことも検討' } else { '' })
             ActAdd 2.4 ('コンテナの cpu を ' + (N0 $aFinalUnits) + ' ユニット (' + (N2 $aFinalVcpu) + ' vCPU) にする' + $actTaskTxt + $(if ($null -ne $gcR -and $gcR -ge 0.15) { '。ヒープの見直しで GC の CPU が減ってから最終的な値を決めると無駄がありません' } else { '' }))
         }
         if ($ioSc -ge 2) { ActAdd 2.3 ('HTTP の処理スレッドの上限 (task-max-threads) と、時間のかかる処理 (DB の待ちなど) を確認') }
@@ -10718,7 +10829,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         if ($null -ne $durSec -and $durSec -lt 600) { ActAdd 1.0 '10 分以上の定常負荷で再試験し、結果の再現性を確認' }
         $hiNeed = @($AnaNeed | Where-Object { $_.Pri -ge 3 })
         if ($needOn -and $hiNeed.Count -gt 0) { ActAdd 0.9 ('「追加を推奨するメトリクス」の優先度「高」の項目を集める (' + (@($hiNeed | Select-Object -First 3 | ForEach-Object { ([string]$_.Item -split '（')[0] }) -join '、') + ')') }
-        if ($preDiffItems.Count -gt 0) { ActAdd 1.7 ('構成の前提と違う値 (' + (@($preDiffItems | Select-Object -First 3 | ForEach-Object { ([string]$_ -split ' \(')[0] }) -join '・') + ') を確認する (試験環境のタスク定義・JVM オプションが前提どおりか。前提が古い場合は出力条件画面で前提を直す)') }
+        if ($preDiffItems.Count -gt 0) { ActAdd 1.7 ('構成の前提と違う値 (' + (@($preDiffNames | Select-Object -First 3 | ForEach-Object { $_ -replace ' \((?:フロント|バック)\) ', '' }) -join '・') + $(if ($preDiffNames.Count -gt 3) { ' など ' + $preDiffNames.Count + ' 項目' } else { '' }) + ') を確認する (試験環境のタスク定義・JVM オプションが前提どおりか。前提が古い場合は出力条件画面で前提を直す)') }
         if ($null -ne $leakEval -and $leakEval.Lv -ge 2) { ActAdd $(if ($leakEval.Lv -ge 3) { 2.8 } else { 1.8 }) ('メモリリークの原因を特定する: 「メモリリーク調査」シートの方法 1 (PERF_COLLECTORS に leak) か方法 2 (perf-leak.sh) で、クラス別ヒストグラムの時系列と GC ルートへの経路付きの JFR を集める (増えている: ' + (@($leakEval.Up) -join '・') + ')') }
         if ($null -ne $leakAna -and $leakAna.OverallLevel -ge 2) {
             $lkActDesc = if ($leakAna.HasHprof) {
@@ -10948,7 +11059,7 @@ function Build-Report([string]$dir, [string]$outPath, $who) {
         $subFrac = 0.50 + (0.45 * ([double]($idx - 1) / [Math]::Max(1, $Book.Count)))
         Update-TaskSubProgress $subFrac ("シート書き出し中 ({0}/{1}): {2}" -f $idx, $Book.Count, $b.Name) $false
         switch ($b.Kind) {
-            'table' { Write-Info ("シートを書いています: {0} ({1:N0} 行)" -f $b.Name, $b.Obj.Rows.Count); Write-TableSheet $zip $b.Obj $idx }
+            'table' { Write-BigInfo $b.Obj.Rows.Count ("シートを書いています: {0} ({1:N0} 行)" -f $b.Name, $b.Obj.Rows.Count); Write-TableSheet $zip $b.Obj $idx }
             'summary' {
                 $sub = $(if ($who.Label -ne '') { $who.Label + '　　' } else { '' }) + 'タスク ' + $who.LogId + '　　' + $range
                 $note = '時刻は' + $tzNote + ' で表示しています。' + $(if ($filtered) { '期間を指定しています (' + (Get-RangeArgText) + ')。' } else { '' }) + '作成: ' + (Get-Date -Format 'yyyy/MM/dd HH:mm') + '　New-PerfMetricsReport.ps1 ' + $Version
@@ -11063,7 +11174,7 @@ P|・時刻は既定で、レポートを作成した PC のタイムゾーン�
 P|・シート名の ① ～ ④ は収集の区分です。① jboss-cli (JBoss の統計)、② jstat・jcmd・JFR (JVM)、③ top・ps・/proc (OS から見たプロセス・スレッド・CPU の待ち)、④ CPU 数の判定 (-XX:ActiveProcessorCount)。
 P|・各データシートは 4 行目が分類、5 行目が見出し、6 行目が元の CSV の列名です。6 行目にオートフィルターがあります。グラフは「グラフ」シートにまとめ、時間軸を全グラフで揃えています。
 P|・「グラフ」シートの各グラフの下の「概況」は、そのグラフのデータ (最大・平均・最大になった時刻・期間の前後の変化) と、所見・詳細分析の判定から、読み取れる状況を自動で文章にしたものです。Y 軸の目盛りは値の大きさに合わせて小数の桁数を変えています (例: 0.00・0.02・0.04 … は 0.02 刻み。CPU のコアなら 0.02 コア = CPU 1 個の 2%)。
-P|・「区間」は前回の取得からの増分です。値が取れなかった回 (jboss-cli が応答しなかった回など) は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。累計カウンタが減った場合 (サーバーの再起動・統計のクリア) は、その回の値をそのまま増分として扱います (ただし HTTP リスナーではリセット直後の基準を破棄し、次の計測から増分を再開します)。「毎秒」は区間の増分 ÷ 経過秒です (値が取れなかった回をはさんだときは、その間を含めた秒数)。
+P|・「区間」は前回の取得からの増分です。値が取れなかった回 (jboss-cli が応答しなかった回など) は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。累計のカウンターが減った場合 (サーバーの再起動・統計のクリア) は、その回の値をそのまま増分として扱います (ただし HTTP リスナーではリセット直後の基準を破棄し、次の計測から増分を再開します)。「毎秒」は区間の増分 ÷ 経過秒です (値が取れなかった回をはさんだときは、その間を含めた秒数)。
 P|・95% 値は、期間中の取得値を小さい順に並べたときに 95% の位置にある値です (一時的なスパイク（突出値）に引きずられない「ほぼ最大」)。
 P|・評価と概要は、構成の前提 (ECS のタスク・コンテナの cpu と memory・ヒープ・ALB・RDS Proxy・Aurora) も使います。メトリクスで取得できた値を優先し、取得できない値だけ前提の値で評価します。使った値と前提との違いはサマリーの「構成の前提とメトリクスの照合」にあります (-NoPremise を付けたときは前提を使いません)。
 B|
@@ -11209,7 +11320,7 @@ function Write-LegendSheet([int]$sheetIdx, $book, [string]$usedNote) {
 #------------------------------------------------------------------------------
 $LeakPerfMetricsVersion = '3.3.1'
 # 方法 1 の断片を追加できる perf-metrics.sh の版の上限 (場所の目印 (1)〜(9) がこの版にもあり、追加した後も sh -n と test/unit の単体試験が通ることを確かめた版)
-$LeakPerfMetricsApplies = '3.3.8'
+$LeakPerfMetricsApplies = '3.3.9'
 $LeakSampleMethod1 = @'
 # ===== (1) 設定の説明: 先頭の【設定】の一覧の PERF_NMT の行の後に追加 =====
 #   PERF_LEAK_INTERVAL       600              leak (メモリリーク調査) の GC.class_histogram の間隔 (秒)
@@ -11779,9 +11890,6 @@ function Build-LeakCodeRows([string]$code, [object[]]$notes) {
     }
     return , $rows
 }
-function Add-LeakCodeRows($sec, [string]$code, [object[]]$notes) {
-    foreach ($r in (Build-LeakCodeRows $code $notes)) { Sec-Add $sec $r }
-}
 $script:LeakMethod1Rows = $null
 $script:LeakMethod2Rows = $null
 
@@ -11811,7 +11919,7 @@ function New-LeakGuideSecs($lg) {
         $(if ($jfrOn) { '記録中の JFR (記録名 perf-metrics) を、GC ルートへの経路付きで書き出すだけで OldObjectSample (長く生き残ったオブジェクトのサンプル) が取れます。割り当て元のスタックトレースは settings=profile (PERF_JFR_SETTINGS=profile) のときに入ります。' } else { 'JFR を記録していないか、記録の状態が分かりません。' + $(if ($lgLite) { '' } else { '方法 1 は PERF_JFR=true (既定) で記録します。' }) + '方法 2 は、記録が無ければ最初の書き出しのときに自分で記録 (settings=profile) を始めます。' }))
     $lgNmtHow = $(if ($lgLite) { 'JAVA_EXTRA_OPTS に -XX:NativeMemoryTracking=summary を足して' } else { 'PERF_NMT=summary で' })
     Sec-Add $s @('NMT', $(if ($lgNmtOn) { $lg.Nmt } elseif ($lgLite) { '無効' } elseif ($lg.Nmt -ne '') { $lg.Nmt } else { '無効 (PERF_NMT=off)' }),
-        $(if ($lgNmtOn) { 'NMT が有効なため、ヒープ以外のメモリの増加の内訳 (VM.native_memory summary.diff) が取れます。' } else { 'ヒープ以外のメモリ (RSS) が増えるときは ' + $lgNmtHow + '有効にします (JVM の起動時にだけ有効にでき、JVM が数 % 重くなります)。' }))
+        $(if ($lgNmtOn) { 'NMT が有効なため、ヒープ以外のメモリの増加の内訳 (VM.native_memory summary.diff) が取れます。' } else { 'ヒープ以外のメモリ (RSS) が増えるときは ' + $lgNmtHow + '有効にします (JVM の起動時にだけ有効にでき、JVM が 5〜10% 重くなります)。' }))
     $hpTx = @()
     if ($null -ne $lg.XmxMB) { $hpTx += ('最大ヒープ ' + (N0 $lg.XmxMB) + ' MB') }
     if ($null -ne $lg.LiveMB) { $hpTx += ('GC の後に残る量 (ライブデータ量) ' + (N0 $lg.LiveMB) + ' MB') }
@@ -11826,8 +11934,8 @@ function New-LeakGuideSecs($lg) {
     Cmd $s '{ "name": "PERF_LEAK_INTERVAL", "value": "600" },' '方法 1: クラス別ヒストグラムの間隔 (秒)。毎回 Full GC (アプリの停止) を伴うため、試験中は 300 秒以上にします。'
     Cmd $s '{ "name": "PERF_LEAK_HEAPDUMP_AT", "value": "60 360" },' '方法 1: ヒープダンプを取る時刻 (収集の開始からの分、空白区切り)。ウォームアップの後 (60 分) と、増えた後 (360 分) の 2 回を比べます。空なら取りません。試験の長さに合わせて変えます。'
     Cmd $s '{ "name": "PERF_JFR_SETTINGS", "value": "profile" },' '方法 1: JFR の OldObjectSample に、割り当て元のスタックトレース (どのコードが作ったか) を入れます。default より少し重くなります (default でも GC ルートへの経路は取れます)。'
-    Cmd $s '{ "name": "PERF_NMT", "value": "summary" },' 'RSS が増え、ヒープが増えていないとき: ヒープ以外のメモリの増加の内訳 (NMT の差分) も leak/ に保存します。JVM が数 % 重くなります。'
-    } else { Cmd $s '{ "name": "JAVA_EXTRA_OPTS", "value": "-XX:NativeMemoryTracking=summary" },' 'RSS が増え、ヒープが増えていないとき: NMT を有効にし、ヒープ以外のメモリの増加の内訳 (NMT の差分) を保存します。JVM が数 % 重くなります。' }
+    Cmd $s '{ "name": "PERF_NMT", "value": "summary" },' 'RSS が増え、ヒープが増えていないとき: ヒープ以外のメモリの増加の内訳 (NMT の差分) も leak/ に保存します。JVM が 5〜10% 重くなります。'
+    } else { Cmd $s '{ "name": "JAVA_EXTRA_OPTS", "value": "-XX:NativeMemoryTracking=summary" },' 'RSS が増え、ヒープが増えていないとき: NMT を有効にし、ヒープ以外のメモリの増加の内訳 (NMT の差分) を保存します。JVM が 5〜10% 重くなります。' }
     Cmd $s '{ "name": "PERF_LEAK_ENABLED", "value": "true" },' '方法 2 (perf-leak.sh を入れたイメージ): エントリポイントが perf-leak.sh start を実行します (「3-2. 方法 2: 組み込み方」)。'
     Cmd $s '{ "name": "LEAK_INTERVAL", "value": "600" },' '方法 2: クラス別ヒストグラムの間隔 (秒)。'
     Cmd $s '{ "name": "LEAK_HEAPDUMP_AT", "value": "60 360" }' '方法 2: ヒープダンプを取る時刻 (取得の開始からの分)。'
@@ -11982,7 +12090,7 @@ function New-LeakGuideSecs($lg) {
     Sec-Add $s @('Full GC (ヒストグラム)', 'GC.class_histogram は -all を付けないと毎回 Full GC を行い、その間アプリが止まります (ヒープの大きさによって数百 ms〜数秒)。性能試験の応答時間に影響するため、間隔は 300 秒以上 (既定 600 秒) にし、性能を評価する試験とは分けるか、取得の時刻を JMeter の結果と突き合わせて除きます。')
     Sec-Add $s @('ヒープダンプ', '書き終わるまで JVM が止まります (数 GB のヒープで数十秒以上)。ファイルはヒープの使用量に近い大きさ (-gz=1 で圧縮) で、利用者の個人情報・パスワード・セッションの中身が含まれることがあります。本番のデータでは取らない・解析が終わったら削除する・共有しない、を守ります。pack は既定でヒープダンプを含めません。EFS の空き容量にも注意します。')
     Sec-Add $s @('JFR の GC ルートへの経路', ('path-to-gc-roots=true の書き出しは、経路をたどる間アプリが少し止まることがあります。書き出しの回数は ' + $(if ($lgLite) { '' } else { 'PERF_LEAK_JFR_EVERY・' }) + 'LEAK_JFR_EVERY で調整します。'))
-    Sec-Add $s @('NMT', ($(if ($lgLite) { '-XX:NativeMemoryTracking=summary' } else { 'PERF_NMT=summary' }) + ' は JVM の起動時にしか有効にできず、JVM が数 % 重くなり、メモリも少し増えます。確認の試験でだけ有効にします。'))
+    Sec-Add $s @('NMT', ($(if ($lgLite) { '-XX:NativeMemoryTracking=summary' } else { 'PERF_NMT=summary' }) + ' は JVM の起動時にしか有効にできず、JVM が 5〜10% 重くなり、メモリも少し増えます。確認の試験でだけ有効にします。'))
     Sec-Add $s @('ECS Exec', 'AWS ECS Exec は readonlyRootFilesystem: true をサポートしません。標準運用は自動の収集 (「1-1」) で行い、手で取る (「1-2」) のは、承認された非本番の試験用タスク定義で readonlyRootFilesystem を false にしたときだけです。')
     Sec-Add $s @('jcmd の接続', 'jcmd は JVM と同じユーザー (または root) から、/tmp を使って接続します (readonlyRootFilesystem: true のときは /tmp に書き込み可能なボリュームのマウントが必要。perf-metrics.sh と同じ条件)。')
     Sec-Add $s @('試験の長さ', ('リークは時間とともに増えるため、同じ負荷を 1 時間以上 (できれば数時間) 続けると判断しやすくなります。キャッシュが温まる途中の増加 (しばらくすると頭打ち) とリーク (負荷が続く限り増え続ける) を区別するため、後半でも増え続けるかを見ます。' + $(if ($null -ne $lg.DurMin -and $lg.DurMin -lt 60) { ' (このタスクの期間は ' + (N0 $lg.DurMin) + ' 分です)' } else { '' })))
@@ -16098,6 +16206,12 @@ function CmpTxt($v, [string]$fmt) {
     if ($fmt -eq 'int' -or $fmt -eq 'dec1') { return N1 $x }
     return N2 $x
 }
+# 単位を付けた値の文 (「1.84 コア」「51.3%」)
+function CmpTxtU($v, $df) {
+    $s = CmpTxt $v $df.Fmt; $u = Unit-Text $df
+    if ($df.Fmt -eq 'pct' -or $u -eq '－') { return $s }
+    return $s + $(if ($u -eq '%') { '%' } else { ' ' + $u })
+}
 function F2([double]$x) { if ($x -le 0 -and $x -gt -0.005) { $x = 0.0 }; return $x.ToString('0.00', $Inv) }
 function Dts([double]$serial) { return [DateTime]::FromOADate($serial).ToString('MM/dd HH:mm', $Inv) }
 function Period-Text($a, $b) {
@@ -17357,8 +17471,12 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
     # 構成の前提: タスクのブックに書いた前提 (比較サマリーの再出力でも、ブックを作ったときの前提で確認する)。
     # 前提の無い以前のブックだけのときは、この実行の前提 (既定値。-NoPremise なら使わない)
     $cmpPre = $null; $cmpPreKinds = @{}
+    $lastPre = $null
     foreach ($d in $digests) {
         if (-not $d.PSObject.Properties['Premise'] -or $null -eq $d.Premise) { continue }
+        # (同じ実行で作ったタスクは同じ前提のオブジェクトを使うため、文字にして比べるのは違うものだけでよい)
+        if ($null -ne $lastPre -and [object]::ReferenceEquals($d.Premise, $lastPre)) { continue }
+        $lastPre = $d.Premise
         $cmpPreKinds[(ConvertTo-DigestJson (ConvertTo-PremiseText $d.Premise))] = 1
         if ($null -eq $cmpPre) { $cmpPre = $d.Premise }
     }
@@ -17592,7 +17710,9 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
                     [pscustomobject]@{ N = '平均'; Ref = ("'" + $gnEsc + "'!`$" + $COLN[4] + '$' + $r + ':$' + $COLN[3 + $svcN] + '$' + $r); M = (& $mx $avg); I = (& $isInt $avg) },
                     [pscustomobject]@{ N = '中央値'; Ref = ("'" + $gnEsc + "'!`$" + $COLN[4 + $svcN] + '$' + $r + ':$' + $COLN[3 + 2 * $svcN] + '$' + $r); M = (& $mx $med); I = (& $isInt $med) }
                 )
-                $desc = '中央値は ' + ($parts -join '・') + $(if ((Unit-Text $df) -ne '－' -and $df.Fmt -ne 'pct') { ' (' + (Unit-Text $df) + ')' } else { '' }) + '。'
+                # (値のあるサービスが 1 つだけのときは、比べるものが無いことを書く)
+                if ($pm.Count -eq 1 -and $svcN -ge 2) { $desc = 'この指標を取得できたサービスは ' + [string]$pm[0][0] + ' だけです (中央値 ' + (CmpTxtU $pm[0][1] $df) + ')。' }
+                else { $desc = '中央値は ' + ($parts -join '・') + $(if ((Unit-Text $df) -ne '－' -and $df.Fmt -ne 'pct') { ' (' + (Unit-Text $df) + ')' } else { '' }) + '。' }
                 if ($med.Count -ge 2) {
                     if ($hl.Max -lt $df.Floor) { $desc += 'どのサービスも小さい値で、差はほとんどありません。' }
                     elseif ($hl.Same) { $desc += 'どのサービスも同じ値です。' }
@@ -17637,7 +17757,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
                     }
                 }
                 if ($df.Chart -lt 2 -or -not $shL.C.ContainsKey('m_' + $df.Id)) { continue }
-                $vals = @(); $far = @(); $pv = [System.Collections.Generic.List[object]]::new()
+                $vals = @(); $far = @(); $pv = [System.Collections.Generic.List[object]]::new(); $svcMulti = $false
                 # 棒の色: サービスごとに濃いグレー・薄いグレーを交互に (同じサービスのタスクが同じ色)
                 $pts = @(); $si = -1; $prev = $null
                 foreach ($t in $cp.Tasks) { if ($t.Svc -ne $prev) { $si++; $prev = $t.Svc }; $pts += $(if ($si % 2 -eq 0) { '595959' } else { 'BFBFBF' }) }
@@ -17645,6 +17765,7 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
                     if (-not $t.V.ContainsKey($df.Id)) { continue }
                     $v = [double]$t.V[$df.Id]; $vals += Cell-Num $v; $pv.Add(@($t.Disp, $v))
                     $x = $gIx[$t.Comp + '|' + $t.Svc].St[$df.Id]
+                    if ($null -ne $x -and $x.N -ge 2) { $svcMulti = $true }
                     if ($null -ne $x -and $x.N -ge 2 -and [Math]::Max($v, $x.Med) -ge $df.Floor) {
                         if ($x.Med -eq 0 -and $v -ne 0) { $far += $t.Disp + ' (中央値 0)' }
                         elseif ($x.Med -ne 0 -and [Math]::Round([Math]::Abs($v / $x.Med - 1), 4) -ge $FMIN) { $far += $t.Disp + ' (中央値の ' + (F2 ($v / $x.Med)) + ' 倍)' }
@@ -17655,11 +17776,11 @@ function Write-CmpBook($digests, [string]$outPath, [string[]]$missing, [string]$
                 $m = 0.0; $allI = $true; foreach ($v in $vals) { if ($v -gt $m) { $m = $v }; if ([Math]::Abs($v - [Math]::Round($v)) -gt 0.000001) { $allI = $false } }
                 $ser = @([pscustomobject]@{ N = $df.Label; Ref = ("'タスク一覧'!`$" + $COLN[$mc] + '$' + $cp.R1 + ':$' + $COLN[$mc] + '$' + $cp.R2); M = $m; I = $allI; Pts = $pts })
                 $hl = Hi-Lo $pv
-                if ($vals.Count -eq 1) { $desc = 'この指標を取得できたタスクは 1 個だけです (' + (CmpTxt $hl.Max $df.Fmt) + ')。' }
-                elseif ($hl.Same) { $desc = 'タスク ' + $vals.Count + ' 個。すべて同じ値 (' + (CmpTxt $hl.Max $df.Fmt) + ') です。' }
-                else { $desc = 'タスク ' + $vals.Count + ' 個。最も高いのは ' + $hl.Hi + ' (' + (CmpTxt $hl.Max $df.Fmt) + ')、最も低いのは ' + $hl.Lo + ' (' + (CmpTxt $hl.Min $df.Fmt) + ') です。' }
+                if ($vals.Count -eq 1) { $desc = 'この指標を取得できたタスクは 1 個だけです (' + (CmpTxtU $hl.Max $df) + ')。' }
+                elseif ($hl.Same) { $desc = 'タスク ' + $vals.Count + ' 個。すべて同じ値 (' + (CmpTxtU $hl.Max $df) + ') です。' }
+                else { $desc = 'タスク ' + $vals.Count + ' 個。最も高いのは ' + $hl.Hi + ' (' + (CmpTxtU $hl.Max $df) + ')、最も低いのは ' + $hl.Lo + ' (' + (CmpTxtU $hl.Min $df) + ') です。' }
                 if ($far.Count -gt 0) { $desc += 'サービスの中央値から 50% 以上離れたタスク: ' + (@($far | Select-Object -First 5) -join '、') + $(if ($far.Count -gt 5) { ' ほか ' + ($far.Count - 5) + ' 個' } else { '' }) + '。' }
-                elseif ($vals.Count -ge 2) { $desc += 'サービスの中央値から 50% 以上離れたタスクはありません。' }
+                elseif ($svcMulti) { $desc += 'サービスの中央値から 50% 以上離れたタスクはありません。' }
                 Add-BarChart $df.Label $(if ($df.Fmt -eq 'pct') { '' } else { Unit-Text $df }) $df.Fmt $ser ("'タスク一覧'!`$" + $COLN[$dc] + '$' + $cp.R1 + ':$' + $COLN[$dc] + '$' + $cp.R2) $desc $(if ($nCT -gt 4) { '-2700000' } else { '' }) ($nCT -le 12)
             }
         }
@@ -17983,7 +18104,7 @@ $GuideText = @'
 ②ヒープ・GC（jstat）|②||jvm_jstat_gc.csv|jvm_jstat_gc.csv があるとき|G1 は Old の容量が使用量に合わせて伸び縮みするため、Old の逼迫は「Old ÷ 最大ヒープ」で見ます。Full GC は要対応です。
 ②ヒープ（jcmd）|②||jvm_jcmd_heap.csv|jvm_jcmd_heap.csv があるとき|使っている GC に無い項目・この収集データに値の無い項目の列は省きます (JDK 21 の G1 の予約は、perf-metrics.sh 3.2.0 からヒープの範囲のアドレスで求めます)。
 ②コードキャッシュ|②||jvm_codecache.csv|jvm_codecache.csv があるとき|満杯の回数が 1 以上なら、JIT コンパイルが止まり処理が遅くなっています (要対応)。
-②NMT|②||jvm_nmt.csv|PERF_NMT=summary で収集したとき|NMT は JVM が 5〜10% 程度重くなるため、確認の試験でだけ有効にします。
+②NMT|②||jvm_nmt.csv|PERF_NMT=summary で収集したとき|NMT は JVM が 5〜10% 重くなるため、確認の試験でだけ有効にします。
 ②スレッド状態|②||jvm_thread_states.csv|jvm_thread_states.csv があるとき|用途はスレッド名で分類しています (「③JBossスレッド」と同じ分類)。数えるのは Java スレッドだけで、GC のスレッドは含みません。DB 接続待ちのスレッドが 1 以上なら、接続プールの不足を示します。
 ②GC（JFR）|②||jfr_gc.csv|jfr_gc.csv があるとき (perf-metrics.sh jfr-csv、または -ConvertJfr)|最長停止 200 ms 以上は、G1 の停止目標 (MaxGCPauseMillis の既定値 200 ms) を超えています。
 ②JVM統計（JFR）|②||jfr_stats.csv|jfr_stats.csv があるとき|値の無い列は省きます。CPU 制限の列は、JVM がコンテナと判定したとき (cgroup に CPU の上限がある) だけ値が入ります。
@@ -18010,7 +18131,7 @@ $GuideText = @'
 詳細分析: ヒープメモリ|詳細分析: ヒープメモリ（現在の設定と改善案）|現在の設定 (-Xms・-Xmx・GC)・実測・GC・ライブデータ量・評価・推奨設定・改善案・判断の確度。|項目・結論・分析・根拠・改善案|最大ヒープはライブデータ量の 3〜4 倍を目安にし、ヒープ + ヒープ以外をコンテナのメモリ上限の 90% 以内に収めます。|JVM 全体のメモリがコンテナの上限以上は要対応 (OOM で強制終了の危険)、予約量 (memoryReservation) 以上は注意です。
 詳細分析: DB 接続プール|詳細分析: DB 接続プール「<データソース>」|データソースごとに、現在の設定・同時使用・待ち・失敗・接続の使い方・必要な接続数・評価・推奨設定 (jboss-cli のコマンド)・改善案・判断の確度。|項目・結論・分析・根拠・改善案|必要な接続数 = 区間ごとの「平均使用接続数 + 平均待ちスレッド数」の最大 (リトルの法則)。|プールを増やす前に、各タスクのプール上限の総計と DB の最大接続数・負荷を確認します。
 追加を推奨するメトリクス|追加を推奨するメトリクス（判断の確度を上げるため）|このレポートのデータだけでは判断できない・推定になっている項目と、それを判断するために追加で集めるデータ。|分析・追加する項目・優先度・理由・取得方法|優先度: 高 = 無いとその分析を判断できない (判断の確度が「低」)、または改善案を実施する前に確認が必要なデータ。中 = いまは推定で判断しており、集めると実測で判断できるデータ。低 = 判断はできており、原因の切り分け・本番の見積もりに役立つデータ。分析ごとに優先度の高い順に並びます。「理由・取得方法」の【取得コマンド】に、コマンドを実行する場所ごとに載せます。「コンテナ内」= ECS Exec でコンテナに入って実行、「タスク定義」= コンテナ定義の environment、「PC」= このスクリプトを動かす Windows、「AWS CLI」= AWS の CLI。|コマンドの <PID>・<perf>・<クラスター>・<タスク ID>・<コンテナ名> は、セクションの説明に従って読み替えます (分かる値は「このタスクの値」として載せます。次の試験では新しいタスクの値になります)。収集の区分 (①〜④) は、そのブックにその区分のシートがあるときだけ載せます (例: ④CPU判定 シートの無いブックでは「cpu_env.csv（ActiveProcessorCount の判定材料）」)。-NoRecommendedMetrics を付けると、この欄を出力しません。
-メモリリークの兆候|メモリリークの兆候（このブックのデータ）|このブックのデータで、使われ続けるメモリ (ヒープの GC の後に残る量・RSS・メタスペース・クラス数・スレッド数・ダイレクトバッファ・ファイル記述子) が増えているかを観点ごとに確かめた結果と、総合の判断。-MemoryLeakGuide のときだけ載せます。|観点・前半の最小 → 後半の最小・判断・見方・疑われる原因|前半・後半 = 期間の最初の 10% を除いた残りを 3 等分した最初と最後の部分。その中の最小値 (下がったときの値) を比べます。増加の基準: ヒープ = 最大ヒープの 10% 以上かつ前半の 20% 以上 (詳細分析のメモリリークの確認と同じ)、RSS = 100 MB 以上かつ 10% 以上、メタスペース = 16 MB 以上かつ 5% 以上、クラス数 = 500 以上かつ 3% 以上、スレッド数 = 20 以上かつ 10% 以上、ダイレクトバッファ = 32 MB 以上かつ 20% 以上、ファイル記述子 = 50 以上かつ 20% 以上。どちらもその半分以上は「わずかに増加」です。|負荷の増やし方 (ランプアップ) によっては、リークでなくても前半より後半が大きくなります。同じ負荷を長く続けた試験で判断します。
+メモリリークの兆候|メモリリークの兆候（このブックのデータ）|このブックのデータで、使われ続けるメモリ (ヒープの GC の後に残る量・RSS・メタスペース・クラス数・スレッド数・ダイレクトバッファ・ファイル記述子) が増えているかを観点ごとに確かめた結果と、総合の判断。-MemoryLeakGuide のときだけ載せます。|観点・前半の最小 → 後半の最小・判断・見方・疑われる原因|前半・後半 = 期間の最初の 10% を除いた残りを 3 等分した最初と最後の部分。その中の最小値 (下がったときの値) を比べます。増加の基準: ヒープ = 最大ヒープの 10% 以上かつ前半の 20% 以上 (詳細分析のメモリリークの確認と同じ)、RSS = 100 MB 以上かつ 10% 以上、メタスペース = 16 MB 以上かつ 5% 以上、クラス数 = 500 以上かつ 3% 以上、スレッド数 = 20 以上かつ 10% 以上、ダイレクトバッファ = 32 MB 以上かつ 20% 以上、ファイル記述子 = 50 以上かつ 20% 以上。どちらもその半分以上は「わずかに増加」です。ヒープ以外は、基準を超えていても、後半の中での増加が基準の 4 分の 1 未満なら「増加後は横ばい」とします。|負荷の増やし方 (ランプアップ) によっては、リークでなくても前半より後半が大きくなります。同じ負荷を長く続けた試験で判断します。
 原因のプログラムを特定するために必要なメトリクス|原因のプログラムを特定するために必要なメトリクス|どのクラスが増え、どのコードが作り、どこから参照されて離されないのかを特定するために追加で集めるデータと、その優先度・分かること・取得のしかた。-MemoryLeakGuide のときだけ載せます。|優先度・追加で集めるデータ・分かること（特定できること）・取得のしかた・このブックの状況|優先度は「メモリリークの兆候」から決めます。高い順に並びます。|コマンドと、perf-metrics.sh で集める実装のサンプル (方法 1・方法 2) は「メモリリーク調査」シートにあります。
 メモリリーク分析結果|メモリリーク分析結果（ヒストグラム・ヒープダンプ）|perf/ 配下の GC.class_histogram (.txt) と GC.heap_dump (.hprof / .hprof.gz) を自動分析した総合判定、ヒープ増減、最有力リーク疑い候補 (上位 5 件)。-MemoryLeakAnalysis かつ対象ファイルがあるときだけ載せます。|項目・判定 / 値・詳細・リーク疑い候補|まず総合判定と疑い候補を確認し、クラス別差分・保持サイズ・GC ルート経路の詳細は「メモリリーク分析」シートで確認します。|対象ファイルの無いコンテナには載せません。
 主要指標|主要指標|各シートの主な指標の、最大・95% 値・平均・最小 (値が 1 つの行は期間全体の値)。|分類・指標・最大・95% 値・平均・最小・単位・備考|最大は太字です。95% 値は一時的なスパイク（突出値）に引きずられない「ほぼ最大」です。|－
@@ -18087,7 +18208,7 @@ GC|Young / Full GC の回数・GC 時間率・最長停止。
 接続の使い方|1 回の取得で接続を使っていた平均・最大時間、接続の作成・破棄。
 必要な接続数|区間ごとの「平均使用接続数 + 平均待ちスレッド数」の最大 (リトルの法則: 同時に使う接続数 = 取得の頻度 × 1 回の保持時間)。
 評価|待ちや取得失敗、上限への到達、ピーク使用率から判断します。使用中の本数や待ち件数が分からない場合は、縮小を推奨しません。
-推奨設定|推奨する最大プール・最小プールと、設定する jboss-cli のコマンド。
+推奨設定|推奨する最大プール・最小プールです。変更するときは、設定する jboss-cli のコマンドも載せます (変えなくてよいときは「現状維持」と書きます)。
 改善案|評価に応じた具体的な変更 (最大プール・接続の保持時間の短縮・DB 側の確認など)。
 判断の確度|分析に使ったデータがそろっているか (高・中・低)。
 @SUMITEM|追加を推奨するメトリクス|追加を推奨するメトリクス
@@ -18098,7 +18219,7 @@ GC|Young / Full GC の回数・GC 時間率・最長停止。
 @SUMITEM|メモリリークの兆候|メモリリークの兆候
 観点|確かめた観点。データの無い観点は載せません。
 前半の最小 → 後半の最小|前半と後半の最小値と、その差・増加率、元のシート。
-判断|増加（リークの疑い）・増加（要確認）・わずかに増加・増えていない・判断できない (「総合」は「リークの疑いあり」「要確認」「兆候なし」「判断できない」のどれか)。濃淡は所見の重要度と同じです。
+判断|増加（リークの疑い）・増加（要確認）・わずかに増加・増加後は横ばい・増えていない・判断できない (「増加後は横ばい」= 前半より増えたが、後半の中では増えていない。「総合」は「リークの疑いあり」「要確認」「兆候なし」「判断できない」のどれか)。濃淡は所見の重要度と同じです。
 見方・疑われる原因|増えたときに疑う原因と、次に確かめること。
 総合|観点ごとの判断のうち最も高いもの (ヒープの増加 = リークの疑いあり、ほかの観点の増加 = 要確認)。期間が 1 時間未満のときは、その旨を添えます。
 ヒープ（GC の後に残る量）|GC で回収できない (使われ続ける) オブジェクトの量。詳細分析: ヒープメモリのライブデータ量と同じ値 (②GC（JFR）の GC 直後のヒープ、無ければ ②ヒープ・GC（jstat）の Old 使用量)。Old の回収 (並行マーキング・Full GC) が無いときは判断できません。
@@ -18192,7 +18313,7 @@ JVM 統計（JFR）|スレッドの開始（区間）||②JVM統計（JFR）|区
 コードキャッシュ|使用量（合計）||②コードキャッシュ|コードキャッシュの使用量。備考にサイズ・使用率の最大。
 ネイティブメモリ（NMT）|コミット（合計）||②NMT|JVM が確保したネイティブメモリの合計。備考に最初と最後の値・大きい分類。
 JFR（CPU）|最も CPU を使ったメソッド: *|最も CPU を使ったメソッド: <メソッド>|②JFR上位|JFR の実行サンプルで最も多かったメソッドの割合 (%。記録全体の集計)。
-スレッド状態（jcmd）|処理中のスレッド（全体）||②スレッド状態|待機中でない処理中の Java スレッド数。
+スレッド状態（jcmd）|処理中のスレッド（全体）||②スレッド状態|スレッドプールで次の仕事を待っているスレッドを除いた Java スレッドの数。DB の応答待ち・ロックの取得待ちなど、処理の途中で待っているスレッドは含みます。
 スレッド状態（jcmd）|ブロック中のスレッド||②スレッド状態|ロック (synchronized) の取得待ちのスレッドの数。
 スレッド状態（jcmd）|DB 接続待ちのスレッド||②スレッド状態|IronJacamar のプールで空き接続を待っているスレッドの数。
 ③ top|ロードアベレージ（1 分）||③top概要|ロードアベレージ (1 分)。備考に CPU 数。
@@ -18246,14 +18367,14 @@ CPU を使ったメソッド上位（サンプル数、記録全体）||棒グ�
 スレッドの開始・クラスのロード（区間）|||区間に開始したスレッドとロードしたクラスの数。起動直後・負荷の始めに多く、その後落ち着くのが正常です。|期間の終わりにもスレッドが作られ続ける → スレッドプールを使わずにスレッドを作る処理がある可能性があります。
 コンテキストスイッチ（毎秒、OS 全体）|||OS 全体の 1 秒あたりのコンテキストスイッチの回数。JBoss のスレッドが CPU の実行権を奪われた回数は「③JBossスレッド」の非自発的なコンテキストスイッチで見ます。|－
 Java スレッドの状態（全体）|||実行可能 (RUNNABLE)・ブロック (synchronized のロック待ち)・待機・時間待機のスレッドの数。実行可能には、ソケットの読み込み (DB の応答待ちなど) で止まっているスレッドも含みます。|ブロックが 1 以上 → ロックの競合 (待った場所は「②JFR上位」のロック・待ちの上位で分かります)。
-処理中のスレッド（用途別）||全体と用途ごと (HTTP 処理・HTTP I/O・EE・EJB・JBoss 内部・その他)|処理中 = 待機中でない (スレッドプールのアイドル待ちを除いた) 処理中のスレッド。同時に処理していた量の目安です。|HTTP 処理が「①IOワーカー」の上限に張り付く → HTTP の処理スレッドが足りません。
+処理中のスレッド（用途別）||全体と用途ごと (HTTP 処理・HTTP I/O・EE・EJB・JBoss 内部・その他)|処理中 = スレッドプールで次の仕事を待っているスレッドを除いた数 (DB の応答待ち・ロックの取得待ちのスレッドは含みます)。同時に処理していた量の目安です。|HTTP 処理が「①IOワーカー」の上限に張り付く → HTTP の処理スレッドが足りません。
 DB 接続待ち・ロック待ちのスレッド|||DB 接続待ち = IronJacamar のプールで空き接続を待っているスレッド、ブロック = ロック (synchronized) の取得待ち。0 のままが正常です。|DB 接続待ちが 1 以上 → ▲ 注意 (最大プールと、接続を長く持つ処理を確認します)。
 コードキャッシュの使用量（MB）||セグメントごと|JIT のコンパイルが進むにつれて増え、ウォームアップが終わると横ばいになるのが正常です。|満杯 (「②コードキャッシュ」の満杯の回数が 1 以上) → ■ 要対応 (-XX:ReservedCodeCacheSize を増やします)。使用率 90% 以上は満杯に近い状態で ▲ 注意です (満杯が 1 回以上なら ■ 要対応で、JIT が止まります)。
 ネイティブメモリ（コミット、MB）||合計と、大きい順の分類 (最大 6 つ)|JVM が確保したネイティブメモリ (ヒープを含む) の合計と、分類ごとの量。PERF_NMT=summary のときだけです。|合計が最初から 20% 以上増える → 増えている分類 (Thread = スレッドの増加、Internal・Other = ダイレクトバッファなど) を確認します (● 参考)。
 ロードアベレージ・実行中のタスク|||VM (タスク) 全体の、実行中・実行待ち・I/O 待ちのプロセスの数の平均 (1 分・5 分・15 分) と、取得した瞬間に実行中だったタスク。CPU 数と比べます。|CPU 数を超える → CPU (またはディスク I/O) を待つ処理があります。
 CPU の内訳（%、全 CPU）|||us (アプリ)・sy (カーネル)・wa (I/O 待ち)・st (steal)・id (アイドル) の割合 (VM の全 CPU を 100%)。|us + sy が 90% 以上 (id が 10% 以下) → VM の CPU をほぼ使い切っています。st の 95% 値 10% 以上 → ▲ 注意。wa 10% 以上 → I/O 待ちが多い時間があります。
 プロセス別の CPU（%、1 コア = 100）|||JBoss・収集処理 (jboss-cli・jstat・jcmd・perf-metrics)・その他のプロセスの %CPU (1 コア = 100%。2 コア使えば 200%)。|収集処理が大きい → このレポートのための収集の負荷です (● 参考。収集の間隔を延ばすと減ります)。
-上位スレッドの CPU（%、1 コア = 100）|||「③topスレッド」(top -H) の時刻ごとの 1 位スレッドの %CPU と上位スレッド合計の %CPU (1 コア = 100%)。特定の 1 スレッドへの偏りを見ます。|1 位スレッドが 100% 近くに張り付く → 単一スレッドのボトルネック (JIT・GC・ロック保持など)。スレッド名と TID を「③topスレッド」で確認します。
+上位スレッドの CPU（%、1 コア = 100）|||「③topスレッド」(top -H) の取得ごとの、1 位のスレッドの %CPU と上位スレッドの %CPU の合計 (1 コア = 100%)。特定の 1 スレッドへの偏りを見ます。|1 位スレッドが 100% 近くに張り付く → 単一スレッドのボトルネック (JIT・GC・ロック保持など)。スレッド名と TID を「③topスレッド」で確認します。
 JBoss の CPU（コア、用途別）||全体と用途ごと (HTTP 処理・HTTP I/O・EE・EJB・JBoss 内部・GC・JIT)|JBoss が区間に使った CPU (1.0 = CPU 1 個を使い切った量) と、その用途別の内訳。どの処理が CPU を使っているかを見ます。|GC が全体の 20% 以上 → ▲ 注意 (ヒープ不足・オブジェクトの過剰生成)。全体が取り分に近い → CPU 不足 (サマリーの詳細分析: CPU)。
 JBoss の CPU（コア、補助用途別）||用途ごと (JFR・JVM 内部・その他)|主用途の線に埋もれないよう、JFR・JVM 内部・その他のスレッドが使った CPU (コア) を別軸で表示します。|JFR が大きい → JFR の記録設定や間隔を見直します。JVM 内部が大きい → セーフポイントや VM 操作を確認します。
 JBoss のスレッド数（用途別）||用途ごと|GC・JIT・HTTP I/O のスレッド数は、JVM が認識した CPU 数から決まります (④)。HTTP 処理は負荷に合わせて増えます (上限は task-max-threads)。|GC・JIT のスレッドが取り分に比べて多い → -XX:ActiveProcessorCount の指定を検討します (「④CPU判定」)。
@@ -18282,7 +18403,7 @@ CPU 使用量の実測サマリー（コア）||棒グラフ (集合縦棒)|「�
 割合（%）|全サンプルに対する割合。大きいメソッドほど CPU を使っています。
 メソッド|クラス名.メソッド名。サンプルを取ったときに実行していたメソッド (スタックの先頭) で、JDK の内部のメソッドも含みます (アプリが JDK のメソッドを呼んでいた間は JDK のメソッドに数えます)。
 @AUX|②JFR上位|ロック・待ちの上位|ロック・待ちの上位
-（全体）|ロックの待ち・java.util.concurrent の待ちの、待ち時間の合計が長い順の上位 50 件 (タスク待機中のスレッドプールの待ちは除く。既定の設定では 20 ms 以上の待ちだけが記録されます)。|合計が大きい場所は、同時実行を妨げている箇所です。
+（全体）|ロックの待ち・java.util.concurrent の待ちの、待ち時間の合計が長い順の上位 50 件 (スレッドプールが次の仕事を待っているだけの時間は除く。既定の設定では 20 ms 以上の待ちだけが記録されます)。|合計が大きい場所は、同時実行を妨げている箇所です。
 順位|待ち時間の合計が長い順。
 種類|monitor-enter = synchronized のロック待ち (jdk.JavaMonitorEnter)、thread-park = java.util.concurrent のロック・セマフォなどの待ち (jdk.ThreadPark)。
 回数|待った回数。
@@ -18981,7 +19102,7 @@ ar|RUNNABLE (実行中または CPU 待ち) のスレッド。
 ab|BLOCKED (synchronized のロックの取得待ち) のスレッド。
 aw|WAITING (別のスレッドの通知を待っている) のスレッド。
 atw|TIMED_WAITING (時間を区切って待っている) のスレッド。
-abz|待機中でない (スレッドプールのアイドル待ちを除いた) 処理中のスレッド。
+abz|スレッドプールで次の仕事を待っているスレッドを除いた数 (DB の応答待ち・ロックの取得待ちなど、処理の途中で待っているスレッドは含みます)。
 dbw|IronJacamar のプールで空き接続を待っているスレッド (DB 接続待ち)。
 @COL|②GC（JFR）
 t|GC の開始日時 (JFR のイベントの時刻)。
@@ -19045,8 +19166,8 @@ st|steal (ほかの VM に CPU を取られた時間) の割合。
 pj|JBoss の JVM の %CPU (1 コア = 100%)。
 pc|収集処理 (jboss-cli・jstat・jcmd・perf-metrics) の %CPU の合計 (このレポートのための収集の負荷)。
 po|その他のプロセスの %CPU の合計。
-t1|同じ時刻の「③topスレッド」(os_top_threads.csv) のうち、最も CPU% が高かった 1 スレッドの値 (1 コア = 100%)。
-tsum|同じ時刻の「③topスレッド」(os_top_threads.csv) に記録された上位スレッドの CPU% の合計 (1 コア = 100%)。
+t1|時刻がいちばん近い「③topスレッド」(os_top_threads.csv) の取得のうち、最も CPU% が高かった 1 スレッドの値 (1 コア = 100%)。概要とスレッドは別の top で取得するため、時刻が 1〜数秒ずれます。取得間隔の半分より離れているときは空欄です。
+tsum|時刻がいちばん近い「③topスレッド」(os_top_threads.csv) の取得に記録された、上位スレッドの CPU% の合計 (1 コア = 100%)。
 mt|VM 全体のメモリ (参考。Container Insights で確認できます)。
 mu|VM 全体の使用メモリ (参考)。
 ma|VM 全体の利用可能なメモリ (参考)。
@@ -19117,8 +19238,8 @@ rf|RSS のうちファイル (共有ライブラリ・jar など)。
 cpus|OS から見えるオンラインの CPU 数。列の無い CSV (軽量版の perf-metrics.sh) では、perf_meta.csv の container.cpus_online の値です。
 pid|JBoss の JVM のプロセス ID。途中で変わったときは JBoss が再起動しています。軽量版の perf-metrics.sh の jboss_pid 列があるときだけ。
 cgv|cgroup の版 (1 / 2)。軽量版の perf-metrics.sh の列があるときだけ (下の 3 つも同じ)。
-cgq|cgroup の CPU のクォータ (µs)。空欄は CPU の上限なし。クォータ ÷ 周期 = 使える CPU の上限 (コア)。
-cgp|cgroup の CPU の周期 (µs)。
+cgq|cgroup の CPU のクォータ (μs)。空欄は CPU の上限なし。クォータ ÷ 周期 = 使える CPU の上限 (コア)。
+cgp|cgroup の CPU の周期 (μs)。
 cgs|CPU の配分の比率で、上限ではありません。cgroup v1 は cpu.shares (コンテナ定義の cpu と同じ値)、v2 は cpu.weight の値です。
 jc|JBoss のプロセスが区間に使った CPU 時間 ÷ 経過時間 (コア)。
 ap|アプリのスレッド (HTTP 処理・HTTP I/O・EE・その他) の CPU (コア)。
@@ -19169,7 +19290,7 @@ GC ルート|GC がたどり始める参照 (static フィールド・スレッ�
 Dominator Tree|ヒープ内の参照グラフから「あるオブジェクト X を経由しないと GC ルートに到達できないオブジェクト群」を木構造で表したもの。メモリリークの真の保持元 (解放を妨げている親) を特定できます。|メモリリーク分析
 サブプール|1 つの XA データソースの接続を、トランザクションに参加する用途と参加しない用途で分けて保管する場所です。max-pool-size が 20 なら合計保管上限は 40 本です。CSV の統計はデータソース全体の値です。|①DB接続プール・サマリー
 WaitCount の区間差分 (Δ)|前回の有効な計測から今回までに、接続取得を待ったリクエストの件数です。使用中 (InUseCount)・アクティブ (ActiveCount)・アイドル (IdleCount)・取得可能 (AvailableCount) は今回の計測時点の値です。|①DB接続プール・グラフ・サマリー
-区間|前回の取得から今回の取得までの間。累計のカウンタは前回からの増分 (Δ) を区間の値にします。値が取れなかった回は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。値が減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。|データシート全般
+区間|前回の取得から今回の取得までの間。累計のカウンターは前回からの増分 (Δ) を区間の値にします。値が取れなかった回は飛ばし、次に値が取れた回に、その前に値が取れた回からの増分を載せます。値が減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。|データシート全般
 毎秒|区間の増分 ÷ 経過秒。|データシート全般
 累計|統計の有効化 (または JVM の起動) からの合計・最大。|データシート全般
 95% 値|期間中の取得値を小さい順に並べたとき 95% の位置にある値。一時的なスパイク（突出値）に引きずられない「ほぼ最大」。|サマリー
@@ -19187,7 +19308,7 @@ Humongous|G1 でリージョンの半分以上の大きさのオブジェクト�
 セーフポイント|JVM が全スレッドを一時停止させるタイミング (GC・最適化の取り消し・スレッドダンプなど)。停止はアプリの応答時間に表れます。|②ヒープ・GC（jstat）・②JFR上位
 JIT・コードキャッシュ|JIT = 実行中にメソッドを機械語にコンパイルする仕組み (C1・C2)。コードキャッシュ = コンパイルしたコードの置き場。満杯になると JIT が止まります。|②コードキャッシュ・②JVM統計（JFR）
 メタスペース|クラスの情報を置くヒープ外の領域。|②ヒープ・GC（jstat）・②ヒープ（jcmd）
-NMT (Native Memory Tracking)|JVM のヒープ外を含むメモリの内訳を記録する機能。PERF_NMT=summary で有効になります (JVM が数 % 重くなる)。|②NMT
+NMT (Native Memory Tracking)|JVM のヒープ外を含むメモリの内訳を記録する機能。PERF_NMT=summary で有効になります (JVM が 5〜10% 重くなる)。|②NMT
 RSS|プロセスが実際に使っている物理メモリ。コンテナのメモリ上限と比べます。|③FD・TCP・②JVM統計（JFR）
 JFR (Java Flight Recorder)|JVM の記録機能。GC・CPU・ロック・I/O などのイベントを .jfr に記録します。perf-metrics.sh jfr-csv または -ConvertJfr で CSV にします。|②GC（JFR）・②JVM統計（JFR）・②JFR上位・②JFR記録
 PSI|Pressure Stall Information。CPU を待った時間の割合 (some = 一部のタスクが待った、full = 全タスクが待った)。使える環境だけ。|③CPUスケジューリング
@@ -19431,7 +19552,7 @@ function Gd-ColDesc([string]$sheet, [string]$id, [string]$label, [string]$op) {
         if ($null -ne $cdG) {
             switch ($cdM.Groups[2].Value) {
                 't' { return Tidy-Jp ($cdG + ' の数。') }
-                'b' { return Tidy-Jp ($cdG + ' のうち、待機中でない (処理中の) 数。') }
+                'b' { return Tidy-Jp ($cdG + ' のうち、処理中の数 (スレッドプールで次の仕事を待っているものを除く)。') }
                 'k' { return Tidy-Jp ($cdG + ' のうち、ロック (synchronized) の取得待ちの数。') }
                 'c' { return Tidy-Jp ($cdG + ' が区間に使った CPU (コア)。') }
                 'n' { return Tidy-Jp ($cdG + ' の数。') }
@@ -19938,7 +20059,7 @@ function Write-GuideBook($gwMans, $gwCmp, [string]$gwPath) {
         $gwG = Gd-New 'データシートの項目' (@(18, 16, 18, 24, 11, 30, 56, 28) + $gwBkW) $G_NAVY 'landscape'
         Gd-Title $gwG 'データシートの項目' 'データシート (時系列の表) の列を、レポートの並び順に載せます。分類 = 4 行目、項目 = 5 行目 (見出し)、元の列名・計算式 = 6 行目です。元の CSV に無い列・値の無い列は作られないため、ここにも載せていません。強調表示の条件は、レポートのセルが濃淡で表示される条件です。'
         Gd-Table $gwG (@(@('シート', 'key', 1), @('分類', 'text', 1), @('項目', 'text', 1), @('元の列名・計算式', 'small', 1), @('表示形式', 'center', 1), @('計算方法', 'small', 1), @('説明', 'text', 1), @('強調表示の条件', 'warn', 1)) + $gwBkC) $gwRows 0 $true $true
-        Gd-Para $gwG '「区間」= 前回の取得からの増分 (Δ)、「÷ 経過秒」= 1 秒あたり。累計のカウンタが減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。' $G_FOOT
+        Gd-Para $gwG '「区間」= 前回の取得からの増分 (Δ)、「÷ 経過秒」= 1 秒あたり。累計のカウンターが減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。' $G_FOOT
         GwAdd $gwG 'データシートの各列の分類・見出し・元の列名・計算方法・説明・強調表示の条件 (オートフィルターで絞り込めます)。' '列の意味・単位・計算方法を調べる'
     }
 

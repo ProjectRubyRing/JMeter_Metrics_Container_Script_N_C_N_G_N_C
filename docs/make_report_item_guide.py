@@ -274,7 +274,7 @@ DESC = {
         'ab': 'BLOCKED (synchronized のロックの取得待ち) のスレッド。',
         'aw': 'WAITING (別のスレッドの通知を待っている) のスレッド。',
         'atw': 'TIMED_WAITING (時間を区切って待っている) のスレッド。',
-        'abz': '待機中でない (スレッドプールのアイドル待ちを除いた) 処理中のスレッド。',
+        'abz': 'スレッドプールで次の仕事を待っているスレッドを除いた数 (DB の応答待ち・ロックの取得待ちなど、処理の途中で待っているスレッドは含みます)。',
         'dbw': 'IronJacamar のプールで空き接続を待っているスレッド (DB 接続待ち)。',
     },
     '②GC（JFR）': {
@@ -341,8 +341,8 @@ DESC = {
         'pj': 'JBoss の JVM の %CPU (1 コア = 100%)。',
         'pc': '収集処理 (jboss-cli・jstat・jcmd・perf-metrics) の %CPU の合計 (このレポートのための収集の負荷)。',
         'po': 'その他のプロセスの %CPU の合計。',
-        't1': '同じ時刻の「③topスレッド」(os_top_threads.csv) のうち、最も CPU% が高かった 1 スレッドの値 (1 コア = 100%)。',
-        'tsum': '同じ時刻の「③topスレッド」(os_top_threads.csv) に記録された上位スレッドの CPU% の合計 (1 コア = 100%)。',
+        't1': '時刻がいちばん近い「③topスレッド」(os_top_threads.csv) の取得のうち、最も CPU% が高かった 1 スレッドの値 (1 コア = 100%)。概要とスレッドは別の top で取得するため、時刻が 1〜数秒ずれます。取得間隔の半分より離れているときは空欄です。',
+        'tsum': '時刻がいちばん近い「③topスレッド」(os_top_threads.csv) の取得に記録された、上位スレッドの CPU% の合計 (1 コア = 100%)。',
         'mt': 'VM 全体のメモリ (参考。Container Insights で確認できます)。',
         'mu': 'VM 全体の使用メモリ (参考)。',
         'ma': 'VM 全体の利用可能なメモリ (参考)。',
@@ -445,8 +445,8 @@ DESC = {
         'ctm': '区間に CPU の上限で止められた時間。',
         'pid': 'JBoss の JVM のプロセス ID。途中で変わったときは JBoss が再起動しています。軽量版の perf-metrics.sh の jboss_pid 列があるときだけ (3.13.0)。',
         'cgv': 'cgroup の版 (1 / 2)。軽量版の perf-metrics.sh の列があるときだけ (下の 3 つも同じ、3.13.0)。',
-        'cgq': 'cgroup の CPU のクォータ (µs)。空欄は CPU の上限なし。クォータ ÷ 周期 = 使える CPU の上限 (コア)。',
-        'cgp': 'cgroup の CPU の周期 (µs)。',
+        'cgq': 'cgroup の CPU のクォータ (μs)。空欄は CPU の上限なし。クォータ ÷ 周期 = 使える CPU の上限 (コア)。',
+        'cgp': 'cgroup の CPU の周期 (μs)。',
         'cgs': 'CPU の配分の比率で、上限ではありません。cgroup v1 は cpu.shares (コンテナ定義の cpu と同じ値)、v2 は cpu.weight の値です。',
     },
     '収集ログ': {
@@ -490,7 +490,7 @@ def dynamic_rows(sheet):
         for g in ('http-task', 'http-io', 'ee-ejb', 'jboss', 'jit', 'jfr', 'jvm', 'other'):
             lb, d = GL[g]
             rows.append(dict(id=g + '.t', cat=lb, label='合計', key=g + '.total', fmt='int', calc='取得した値そのまま', desc=d + ' の数。'))
-            rows.append(dict(id=g + '.b', cat=lb, label='処理中', key=g + '.busy', fmt='int', calc='取得した値そのまま', desc=d + ' のうち、待機中でない (処理中の) 数。'))
+            rows.append(dict(id=g + '.b', cat=lb, label='処理中', key=g + '.busy', fmt='int', calc='取得した値そのまま', desc=d + ' のうち、処理中の数 (スレッドプールで次の仕事を待っているものを除く)。'))
             if g in ('http-task', 'ee-ejb'):
                 rows.append(dict(id=g + '.k', cat=lb, label='ブロック', key=g + '.blocked', fmt='int', calc='取得した値そのまま', desc=d + ' のうち、ロック (synchronized) の取得待ちの数。'))
     elif sheet == '③JBossスレッド':
@@ -515,9 +515,9 @@ INSERT = {
     '②ヒープ・GC（jstat）': [('op', dict(id='opm', cat='ヒープ（MB）', label='Old ÷ 最大ヒープ', key='OU÷<最大ヒープ>MB', fmt='pct', op='ratio', src='OU,<最大ヒープ>', f=None, dv=None, cond=True))],
     '③top概要': [
         ('po', dict(id='t1', cat='上位スレッド CPU（%、1 コア = 100）', label='1 位スレッド', key='os_top_threads max(cpu_pct)', fmt='dec1',
-                    calc='同じ時刻の os_top_threads.csv の cpu_pct 最大値', cond=True)),
+                    calc='時刻がいちばん近い os_top_threads.csv の取得の cpu_pct の最大値', cond=True)),
         ('t1', dict(id='tsum', cat='上位スレッド CPU（%、1 コア = 100）', label='上位合計', key='os_top_threads sum(cpu_pct)', fmt='dec1',
-                    calc='同じ時刻の os_top_threads.csv の cpu_pct 合計', cond=True)),
+                    calc='時刻がいちばん近い os_top_threads.csv の取得の cpu_pct の合計', cond=True)),
     ],
     '③CPUスケジューリング': [('jv', dict(id='jcr', cat='JBoss の CPU（対取り分）', label='使用率(%)', key='jboss_cpu_cores÷取り分×100', fmt='dec1',
                                        calc='jboss_cpu_cores ÷ 取り分 (vCPU) × 100', cond=True))],
@@ -537,7 +537,7 @@ def read_report():
         src = f.read().replace('\r\n', '\n')
     version = re.search(r"^\$Version = '([\d.]+)'", src, re.M).group(1)
     blocks = []
-    for part in re.split(r"(?m)^\s*Write-Info '集計: ", src)[1:]:
+    for part in re.split(r"(?m)^\s*Write-(?:Info|BigInfo \$TB\['\w+'\]\.Rows\.Count) '集計: ", src)[1:]:
         end = part.find("Put '")
         b = part[:end] if end >= 0 else part
         m = re.search(r"Build-Sheet \S+ '([^']+)'", b)
@@ -608,9 +608,12 @@ def read_report():
     cmp_defs = [dict(id=m.group(1), cat=m.group(2), label=m.group(3), unit=m.group(4), fmt=m.group(5), dir=int(m.group(6)),
                      chart=int(m.group(7)), floor=float(m.group(8)), desc=m.group(9))
                 for m in CMP_RE.finditer(blk)]
-    # 読めなかった行 (書き方が変わった) は --strict で失敗にする
+    # 読めなかった行・シート (書き方が変わった) は --strict で失敗にする
     cmp_unread = blk.count('(CmpDef ') - len(cmp_defs)
-    return dict(version=version, sheets=sheets, sheet_desc=sd, legend={s['title']: s for s in legend}, cmp=cmp_defs, cmp_unread=cmp_unread)
+    got = {s['name'] for s in sheets}
+    sheets_unread = sorted(set(re.findall(r"Build-Sheet \S+ '([^']+)'", src)) - got)
+    return dict(version=version, sheets=sheets, sheet_desc=sd, legend={s['title']: s for s in legend}, cmp=cmp_defs, cmp_unread=cmp_unread,
+                sheets_unread=sheets_unread)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -951,7 +954,7 @@ SHEETS = [
     ('②', '②ヒープ・GC（jstat）', 'jvm_jstat_gc.csv', 'jvm_jstat_gc.csv があるとき', 'G1 は Old の容量が使用量に合わせて伸び縮みするため、Old の逼迫は「Old ÷ 最大ヒープ」で見ます。Full GC は要対応です。'),
     ('②', '②ヒープ（jcmd）', 'jvm_jcmd_heap.csv', 'jvm_jcmd_heap.csv があるとき', '使っている GC に無い項目の列は省きます。'),
     ('②', '②コードキャッシュ', 'jvm_codecache.csv', 'jvm_codecache.csv があるとき', '満杯の回数が 1 以上なら、JIT コンパイルが止まり処理が遅くなっています (要対応)。'),
-    ('②', '②NMT', 'jvm_nmt.csv', 'PERF_NMT=summary で収集したとき', 'NMT は JVM が 5〜10% 程度重くなるため、確認の試験でだけ有効にします。'),
+    ('②', '②NMT', 'jvm_nmt.csv', 'PERF_NMT=summary で収集したとき', 'NMT は JVM が 5〜10% 重くなるため、確認の試験でだけ有効にします。'),
     ('②', '②スレッド状態', 'jvm_thread_states.csv', 'jvm_thread_states.csv があるとき', '用途はスレッド名で分類しています。DB 接続待ちのスレッドが 1 以上なら、接続プールの不足を示します。'),
     ('②', '②GC（JFR）', 'jfr_gc.csv', 'jfr_gc.csv があるとき (perf-metrics.sh jfr-csv、または -ConvertJfr)', '最長停止 200 ms 以上は、G1 の停止目標 (MaxGCPauseMillis の既定値 200 ms) を超えています。'),
     ('②', '②JVM統計（JFR）', 'jfr_stats.csv', 'jfr_stats.csv があるとき', '値の無い列は省きます。CPU 制限の列は、JVM がコンテナと判定したとき (cgroup に CPU の上限がある) だけ値が入ります。'),
@@ -1015,7 +1018,7 @@ CMP_HOW = [
 ]
 
 GLOSSARY = [
-    ('区間', '前回の取得から今回の取得までの間。累計のカウンタは前回からの増分 (Δ) を区間の値にします。値が減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。', 'データシート全般'),
+    ('区間', '前回の取得から今回の取得までの間。累計のカウンターは前回からの増分 (Δ) を区間の値にします。値が減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。', 'データシート全般'),
     ('毎秒', '区間の増分 ÷ 経過秒。', 'データシート全般'),
     ('累計', '統計の有効化 (または JVM の起動) からの合計・最大。', 'データシート全般'),
     ('95% 値', '期間中の取得値を小さい順に並べたとき 95% の位置にある値。一時的なスパイク（突出値）に引きずられない「ほぼ最大」。', 'サマリー'),
@@ -1030,7 +1033,7 @@ GLOSSARY = [
     ('セーフポイント', 'JVM が全スレッドを一時停止させるタイミング (GC・最適化の取り消し・スレッドダンプなど)。停止はアプリの応答時間に表れます。', '②ヒープ・GC（jstat）・②JFR上位'),
     ('JIT・コードキャッシュ', 'JIT = 実行中にメソッドを機械語にコンパイルする仕組み (C1・C2)。コードキャッシュ = コンパイルしたコードの置き場。満杯になると JIT が止まります。', '②コードキャッシュ・②JVM統計（JFR）'),
     ('メタスペース', 'クラスの情報を置くヒープ外の領域。', '②ヒープ・GC（jstat）・②ヒープ（jcmd）'),
-    ('NMT (Native Memory Tracking)', 'JVM のヒープ外を含むメモリの内訳を記録する機能。PERF_NMT=summary で有効になります (JVM が数 % 重くなる)。', '②NMT'),
+    ('NMT (Native Memory Tracking)', 'JVM のヒープ外を含むメモリの内訳を記録する機能。PERF_NMT=summary で有効になります (JVM が 5〜10% 重くなる)。', '②NMT'),
     ('RSS', 'プロセスが実際に使っている物理メモリ。コンテナのメモリ上限と比べます。', '③FD・TCP・②JVM統計（JFR）'),
     ('JFR (Java Flight Recorder)', 'JVM の記録機能。GC・CPU・ロック・I/O などのイベントを .jfr に記録します。perf-metrics.sh jfr-csv または -ConvertJfr で CSV にします。', '②GC（JFR）・②JVM統計（JFR）・②JFR上位・②JFR記録'),
     ('PSI', 'Pressure Stall Information。CPU を待った時間の割合 (some = 一部のタスクが待った、full = 全タスクが待った)。使える環境だけ。', '③CPUスケジューリング'),
@@ -1064,7 +1067,7 @@ def build(rep, out):
              'New-PerfMetricsReport.ps1 ' + ver + ' が作成する Excel レポート (タスクごとの perf_report_<コンテナ>_<サービス>_<1行目の日時>-<最終行の日時>_<LOG_ID>.xlsx と、'
              'それらを比べる比較サマリー perf_summary_<コンテナ>_<最も古い1行目の日時>-<最も新しい最終行の日時>.xlsx) の、シートと項目の説明です。')
     sh.heading('この説明書について')
-    sh.kv([('対象のレポート', 'New-PerfMetricsReport.ps1 ' + ver + ' (perf-metrics.sh 3.0.0〜3.3.8 の収集結果を Excel にしたもの)', False),
+    sh.kv([('対象のレポート', 'New-PerfMetricsReport.ps1 ' + ver + ' (perf-metrics.sh 3.0.0〜3.3.9 の収集結果を Excel にしたもの)', False),
            ('作成日', today, False),
            ('元のデータ', 'perf-metrics.sh がコンテナの perf/ に出力する CSV・collector.log・perf_meta.csv・jvm_info.txt', False),
            ('作り方', 'docs/make_report_item_guide.py がレポートのスクリプトから列の定義・強調表示の条件・凡例を読み、説明を付けて作成します。', False)])
@@ -1180,7 +1183,7 @@ def build(rep, out):
             rows.append((name, c['cat'], c['label'], c['key'], fm, calc_text(c), d, warn or None))
     sh.table([('シート', 'key'), ('分類', 'text'), ('項目', 'text'), ('元の列名・計算式', 'small'), ('表示形式', 'center'), ('計算方法', 'small'), ('説明', 'text'), ('強調表示の条件', 'warn')],
              rows, group=lambda v: v[0], freeze=True, autofilter=True)
-    sh.para('「区間」= 前回の取得からの増分 (Δ)、「÷経過」= 1 秒あたり。累計のカウンタが減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。', size=9)
+    sh.para('「区間」= 前回の取得からの増分 (Δ)、「÷経過」= 1 秒あたり。累計のカウンターが減ったとき (再起動・統計のクリア) は、その回の値をそのまま増分とします。', size=9)
     sh.para('②NMT・②スレッド状態・③JBossスレッドの分類・用途ごとの列は、データにある分類・用途だけが作られます (この表には取りうるものを載せています)。', size=9)
 
     # ---- 判定基準 ----
@@ -1252,6 +1255,9 @@ def main():
     if rep['cmp_unread']:
         print('CmpDef lines not read: %d' % rep['cmp_unread'], file=sys.stderr)
         missing.append('CmpDef')
+    if rep['sheets_unread']:
+        print('data sheets not read: %s' % ', '.join(rep['sheets_unread']), file=sys.stderr)
+        missing.append('sheets')
     if missing and a.strict:
         sys.exit(1)
 

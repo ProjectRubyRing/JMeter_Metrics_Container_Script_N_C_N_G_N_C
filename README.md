@@ -13,7 +13,7 @@ Windows 11 の PowerShell で **モノトーンの Excel レポート** にし�
 
 Container Insights (拡張) で見られるタスク・コンテナの CPU 使用率 / 使用量・メモリ使用量・ネットワーク / ストレージの転送量・再起動回数は取得しません。
 
-性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.8)。
+性能試験用の実装は **`docker/base/perf-metrics.sh` の 1 ファイル** にまとめてあります (POSIX sh、3.3.9)。
 ビルド引数 `PERF_METRICS_ENABLED=true` でビルドしたイメージだけに入り、エントリポイントが起動時に読み込みます。
 `false` (既定) でビルドすると、イメージから削除されて本番と同じ中身になります。
 
@@ -77,7 +77,7 @@ docker build -t intra-web-front:latest --build-arg BASE_IMAGE=myapp-base:latest 
 
 ```
 [perf-metrics] [start] ======================================================================
-[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.8 / PERF_METRICS_ENABLED=true)
+[perf-metrics] [start]  性能試験用メトリクス収集: 有効  (perf-metrics.sh 3.3.9 / PERF_METRICS_ENABLED=true)
 [perf-metrics] [start]  出力先 : /mnt/logs/<Component_name>/logs/<Service_Name>/mid/<LOG_ID>/perf
 [perf-metrics] [start]  ① jboss-cli : 10 秒間隔  DB 接続プール・HTTP・セッション・スレッドプール・トランザクション・JVM
 [perf-metrics] [start]  ② jstat     : 10 秒間隔  ヒープ・GC・GC 原因・セーフポイント   jcmd: 60 秒間隔  (...)
@@ -268,7 +268,7 @@ collector.log の RESULT 行から読みます。perf_meta.csv に期待され�
 | `-NoRecommendedMetrics` | サマリーの「追加を推奨するメトリクス」の欄を出力しない (この欄を案内する文も、所見・詳細分析・凡例・項目説明書に載せない。CLI 直接実行時の省略時は出力する。対話モードの出力条件画面では既定は出力しない。3.6.0) |
 | `-From` / `-To` | この時刻の範囲のデータだけを使う |
 | `-UseRecordedTime` | 時刻を PC のタイムゾーンに換算せず、コンテナで記録した時刻のまま表示する |
-| `-ConvertJfr` / `-JavaPath` | `perf/jfr/` の `.jfr` を PC の JDK 17 以降で一時フォルダーに変換し、収集済みの CSV より優先して使う。入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.8 のものと一致するときだけ実行する |
+| `-ConvertJfr` / `-JavaPath` | `perf/jfr/` の `.jfr` を PC の JDK 17 以降で一時フォルダーに変換し、収集済みの CSV より優先して使う。入力に含まれる変換プログラムが perf-metrics.sh 3.0.0 ～ 3.3.9 のものと一致するときだけ実行する |
 | `-MaxRows` | 1 シートの最大行数 (既定 200000) |
 | `-Title` / `-Open` | タイトル / 作成後に Excel で開く |
 | `-ChartTimeUnit` | グラフ横軸 (時間軸) の目盛り間隔 (`auto` = 既定・自動 / `1h` = 1時間単位 / `3h` = 3時間単位 / `6h` = 6時間単位 / `12h` = 12時間単位。長期間で目盛りが過密になる場合は目盛りの間隔だけを広げ、実際の間隔をシート冒頭に記載。データは元の計測間隔のまま描画。グラフは常に 1 列レイアウト (既定 18 列幅) で出力し、`1h` 指定時や対象期間が 24 時間を超える場合は期間に応じて横幅を 22〜36 列へさらに広げ、横軸に縦の目盛り線を追加する) |
@@ -370,6 +370,27 @@ Young GC の平均停止、DB 接続プールの使用中・使用率・待ち�
   - **プログラム（ソースクラス）・パッケージ別 増加集計 / クラス別ヒストグラム前後比較**: 無名クラス・インナークラス (`$1`・`$$Lambda` 等) をソースクラス単位へ集約し、パッケージ別・クラス別のインスタンス数とバイト数の前後差分を表示します (複数 ClassLoader にまたがる同名クラス行も正しく合算)。
   - **ヒープダンプ解析（HPROF 1.0.2 / `.hprof.gz` 対応）**: 強参照グラフから Cooper-Harvey-Kennedy 法の Dominator Tree を構築し、保持サイズ (Retained Size) 上位オブジェクト・Static フィールド保持元・GC ルートからの最短参照経路 (`Path to GC Roots`)・増加クラスの直接参照元 (`クラス.フィールド`)・肥大化コレクション (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等のテスト前後要素数増減)・ClassLoader / 重複ロードクラスを抽出します (`WeakReference` / `SoftReference` の弱参照を除外しつつ `ThreadLocalMap$Entry.value` の強参照リークは維持)。250 万オブジェクト超の巨大ヒープダンプではメモリ上限付きのストリーミング解析モードへ自動切替します。
   - **サマリー・比較サマリー・項目説明書との連携**: 対象コンテナのサマリーに「メモリリーク分析結果（ヒストグラム・ヒープダンプ）」と所見・次の一手を追加し、複数タスクの比較サマリーにも「メモリリーク分析結果（対象コンテナ一覧）」を掲載します (`-SummaryFrom` の再出力でも保持)。項目説明書にも全セクション・全列の説明を収録します。
+
+**収集器 3.3.9・レポート 3.13.2 の修正 (2027-01-02)**
+
+数値の集計方法は変わりません (「③top概要」の上位スレッドの 2 列と、下の「DB 接続プールの推奨設定」「メモリリークの兆候」の判断を除く)。
+
+- **「上位スレッドの CPU」のグラフ**　`top` で収集したデータでは、「③top概要」の「1 位スレッド」「上位合計」の列とこのグラフが、作られないか、一部の時刻だけになっていました。概要 (`top`) とスレッド別 (`top -H`) は別のプロセスで動いて取得の時刻が 1〜数秒ずれるのに、同じ時刻のものだけを対応させていたためです。時刻がいちばん近いもの (取得間隔の半分以内) を対応させます。`/proc` から 1 つのプロセスで取得したデータ (同梱の `perf_sample` など) は時刻がそろうため、結果は変わりません。
+- **メタスペースの概況**　起動直後のクラスのロードで増えただけでも「期間中も増えています」と書き、「メモリリークの兆候」の「増えていない」と食い違っていました。兆候と同じ基準 (最初の 10% を除いた前半・後半の最小値) で、「増えたのは期間の初めだけ」「途中まで増え、後半はほぼ横ばい」「負荷中も増えています」を書き分けます。
+- **メモリリークの兆候 (`-MemoryLeakGuide`)**　RSS・メタスペース・クラス数・スレッド数・ダイレクトバッファ・ファイル記述子は、前半より増えていても、後半の中で増えていなければ (増加が基準の 4 分の 1 未満)「増加後は横ばい」とし、「要確認」にしません。以前は、起動とウォームアップを含む短い試験で、増え止まっていても「増え続けています」と書いていました。ヒープの判断は変わりません。
+- **ネイティブメモリ (NMT) の増加**　ヒープの分とヒープ以外の分を分けて示します。`-Xms` が `-Xmx` より小さいと、ヒープを広げた分だけで大きく増えたように見えていました。
+- **タスクの memory をほかのコンテナと共有するとき**　コンテナ定義に `memory` が無く、ほかのコンテナの分も分からないときは、「コンテナの上限」ではなく「タスクの memory」と書きます。最大ヒープの目安には、ほかのコンテナの分を差し引いて決めることを添えます。
+- **DB 接続プールの推奨設定**　最大プールを変えなくてよいときは、同じ値を設定し直すコマンドを載せず、「現状維持」とその理由 (増やしても効果がないときは、接続を使うスレッドの上限) を書きます。使用中が上限に達し、待ち時間の合計から必要な接続数が上限を超えると分かるときは、待ちの件数が 0 件でも、推奨値を必要な接続数の 1.2 倍以上にします。以前は、必要な接続数より小さい値を勧めることがありました。待ちが無くても使用中が上限に達したプールは、「次の一手」にも載せます。
+- **次の一手の「構成の前提と違う値」**　「このコンテナ (フロント) の cpu」のような項目の名前が「このコンテナ」で切れていました。項目の名前を最後まで書き、4 項目以上あるときは数を添えます。要旨と比較サマリーの「構成の前提との差」では、コンテナの cpu・memory とヒープにも、前提とメトリクスの両方の値を並べます (例: 前提 0.996 / メトリクス 0.5 vCPU)。
+- **比較サマリーのグラフの概況**　値に単位を付けました。値のあるサービスが 1 つだけのときは、比べるものが無いことを書きます。どのサービスもタスクが 1 個のときは、「中央値から 50% 以上離れたタスクはありません」と書きません。
+- **文言**　「待機中でない処理中のスレッド」は、DB の応答待ち・ロック待ちを含まないように読めたため、「スレッドプールで次の仕事を待っているスレッドを除いた数」にしました。「変更する必要性は認められません」は「変更する必要はありません」に、NMT の負荷は「5〜10%」にそろえ、CPU の数は「4.00 個」ではなく「4 個」と書きます。
+- **所見・概況の文**　待ちがほぼ 0 のときは「平均待ちスレッド数は最大 0.00 で、それだけのスレッドが待っていました」と書かず、「ほぼ 0」と書きます。平均使用接続数が最大プールを少し超えることがある理由 (区間の長さを秒単位の取得時刻から求めるため) を添えます。GC 時間率の所見には、注意の基準 (5%) と目標 (2%) を並べます。要旨に引用する所見の文は、かっこの途中で切りません。
+- **Shift_JIS で保存したスクリプト**　3.13.0 で足した見出し「クォータ（μs）」「周期（μs）」に、Shift_JIS (CP932) に無い `µ` (U+00B5) を使っていたため、ANSI で保存すると文字が失われていました。`μ` (U+03BC) に変え、`check_report_script.py` で CP932 に無い文字が無いことを確かめます (GitHub Actions の Ubuntu の試験が不合格になっていた原因)。
+- **tar の検索**　`SystemRoot` が空で PATH に `tar` が 2 つ以上あると、tar の場所を正しく求められず、`perf/` と同じ場所にある pack の tar を重複と見分けられませんでした。先に見つかる 1 つを使います (GitHub Actions の Windows の試験が不合格になっていた原因)。
+- **処理時間とログ**　表ごとのログ (「集計: …」「シートを書いています: …」) は、1 万行以上の表のときだけ出します (タスク 1 個あたり約 30 行減ります)。見出しのセル・主要指標の行・比較サマリーの前提の照合で、関数を呼ぶ回数も減らしました。6 タスクで 13.7 → 13.1 秒 (Windows PowerShell 5.1)、12 タスクで 19.4 → 18.2 秒 (PowerShell 7)。同じ PC で交互に 3 回ずつ実行した中央値です。この変更の前後で、ブック 10 冊の中身 (691 ファイル) は同じです。
+- **収集器 3.3.9**　収集プロセス (top・jstat) だけに SIGTERM を送ったときも、常駐の `top`・`top -H`・`jstat` を残さずにすぐ終わります。以前は jstat が終わるまで待ち続けました。`perf-metrics.sh stop` の動作は変わりません。「メモリリーク調査」シートの方法 1 の断片は、3.3.9 にも追加できることを確かめました。
+
+2026-12-29 の変更 (版の表記は 3.13.1・3.3.8 のまま) も、この版に含まれます。セクション・比較の表・グラフの XML の組み立てを PowerShell から C# に移し、収集器の top も SIGTERM で子のプロセスを残さずに終わるようにしたものです。
 
 **レポート 3.13.1 の修正 (2026-12-28)** (収集器は 3.3.8 のまま)
 
@@ -757,7 +778,7 @@ JVM の CPU 数は、JVM が自動で決めた `ParallelGCThreads` (CPU 8 個ま
 | `PERF_TZ` | コンテナの TZ | CSV の timestamp 列のタイムゾーン |
 | `PERF_ENABLE_STATISTICS` | true | standalone.sh に `-Dwildfly.datasources / undertow / transactions .statistics-enabled=true` を足す |
 | `PERF_JFR` / `PERF_JFR_SETTINGS` | true / default | JFR を記録するか / 設定 (default・profile・.jfc) |
-| `PERF_NMT` | off | `summary` で Native Memory Tracking (JVM が数 % 重くなる) |
+| `PERF_NMT` | off | `summary` で Native Memory Tracking (JVM が 5〜10% 重くなる) |
 | `PERF_THREADDUMP` | summary | `full` でスレッドダンプの全文も保存 |
 | `PERF_TOP_THREADS` | 10 | JBoss のスレッド別 CPU の上位件数 |
 | `PERF_JVM_CONTAINERS` | 自動 | ④ タスク内で JVM を動かすコンテナの数 |
@@ -812,7 +833,8 @@ git apply         <このリポジトリ>/patches/container_link_method.patch
 | 2026-12-25 の確認 (Windows 11、レポート 3.12.13) | 「レポート 3.12.13 の修正」(2-5) のあと。`test_report_fixes_31213.py` に 14 件 (大きすぎる `max_pool_size` があっても比較サマリーを作ること・取得していない値を文に書かないこと・取得した指標だけを「CPU の待ち」に挙げること・実測の memory に収まらない前提の `-Xmx` を使わないこと・次の一手の 1 行化・日本語の間の余分な空白が無いこと・長い項目名が切れないこと・全シートで隠れる文字が無いこと (実際の字幅で調べる)・セルの表示が元の値を四捨五入した数字になること・同じ値の行を名前の順に並べること・項目説明書のメモリリークの項目と収集器の版・書き出したブックの zip の構造・C# の CSV の読み取り / 行の計算 / セルの折り返しと行の分割 / ブックの書き出し) を追加。文言と前提の扱いの変更に合わせて `test_report_overview.py`・`test_counter_generations.py` の期待値を直した。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付きで、作成したブックをすべて Excel で開いて修復が無いことも確認)。サンプルの 16 通りの変形と 4 時間分のデータでは、主要指標 426 個を元の CSV から別のプログラムで計算し直し、レポートの値と一致することも確認 (プールの統計が無効なタスクの 5 個は、レポートが意図して空欄にする値)。列や値を崩したデータを含む 278 冊では、文字の切れ・行の高さの不足・表示される数値の桁を機械的に調べ、残っていないことも確認。行の高さは、折り返しのある約 4,400 通りの文章を Excel に自動調整させた高さとも比べ、不足が無いことを確かめた (列幅を 9% 狭めた条件を含む) | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き。2 つに分けて実行した合計)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` 74 OK、`test_report_fixes_31213.py` 14 OK、`Test-PerfInteractive.ps1` **PASS 157 / FAIL 0**、`Test-PerfSummaryRebuild.ps1` **PASS 27 / FAIL 0**、`Test-PerfTimestamp.ps1` **PASS 412 / FAIL 0**、ほか OK (`test_chart_layout.py`・`test_report_fixes_3128.py` の Linux 専用の 1 件ずつはスキップ)。収集器 (変更なし、WSL): `perf_unit_test.sh` **PASS 376 / FAIL 0**、`perf_hook_test.sh` **PASS 186 / FAIL 0** |
 | 2026-12-27 の確認 (Windows 11、レポート 3.13.0) | 「レポート 3.13.0: 軽量版の perf-metrics.sh (3.1.0-lite) への対応」(2-5) のあと。`test_report_fixes_3130.py` に 28 件 (軽量版を WildFly 35・Red Hat OpenJDK 21 で動かした実際の出力 (`test/fixtures/perf_lite`) と、その値を変えたデータで、列の読み替え・④ の判定 (perf-metrics.sh の判定の規則と 1,120 通りの組み合わせで同じ結果)・見出しだけの `cli_datasource.csv`・一部だけ失敗した取得・PID での再起動の検出・予約量とサイドカー・サブプールの注意・軽量版に無いコマンドや設定を案内しないこと・隠れる文字が無いこと、起動の並行化が失敗しても同じ結果になること、`docs/make_report_item_guide.py --strict` が通ること) を追加。前提の memory の文言に合わせて `test_report_overview.py` の期待値を 1 か所直した。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付きで、作成したブックをすべて Excel で開いて修復が無いことも確認)。あわせて、軽量版の 10 タスク分のデータで、CSV から別に計算した 196 個の値がブックの値と一致すること、同梱のサンプル (3.x) では変更前のレポートと比べて意図した文言と行の追加以外は同じ値になることを確認。**未確認**: Fargate で取得した軽量版の出力 | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` **74 OK**、`Test-PerfInteractive.ps1` **PASS 157**、`Test-PerfSummaryRebuild.ps1` **PASS 27**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_fixes_3130.py` **28 OK**、ほかの Python の試験もすべて OK (5.1・7.7。Linux だけで動く 2 件はスキップ)。収集器は変更なし (WSL で `perf_unit_test.sh` **PASS 130** (gawk・mawk・busybox awk のそれぞれ)、`perf_hook_test.sh` **PASS 186**) |
 | 2026-12-28 の確認 (Windows 11、レポート 3.13.1) | 「レポート 3.13.1 の修正」(2-5) のあと。修正後の軽量版 (版の表記は 3.1.0-lite のまま) を WildFly 35・Red Hat OpenJDK 21 で動かし、データソース 2 つの行・`heap_used_bytes`・`available-processors`・`PERF_OUTPUT_DIR` が無いときの出力先・JBoss が先に終わったときと TERM で止めたときの記録を確かめた。その出力 (`test/fixtures/perf_lite_fixed`) をレポートで読み、CSV から別に計算した 20 個の値がブックの値と一致することを確認。`test_report_fixes_3130.py` に 2 件 (修正後の版の実際の出力・見出しだけの `cli_datasource.csv` の理由の書き分け) を追加。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付き) | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` **74 OK**、`Test-PerfInteractive.ps1` **PASS 157**、`Test-PerfSummaryRebuild.ps1` **PASS 27**、`Test-PerfTimestamp.ps1` **PASS 412**、`test_report_fixes_3130.py` **30 OK**、ほかの Python の試験もすべて OK (5.1・7.7。Linux だけで動く 2 件はスキップ) |
-| `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致・スレッドの用途の定義 (C# の ThreadGroup) が perf-metrics.sh の tgroup と同じ (3.9.2) | OK |
+| 2027-01-02 の確認 (Windows 11・WSL、収集器 3.3.9・レポート 3.13.2) | 「収集器 3.3.9・レポート 3.13.2 の修正」(2-5) のあと。`test_report_fixes_3132.py` に 17 件 (時刻のずれた `top` と `top -H` の対応・メタスペースと NMT の増加の書き分け・増えた後に横ばいになった値の兆候の判断・共有するメモリと CPU の数の書き方・プールの推奨設定とその理由・前提と違う項目の名前・比較サマリーの単位・処理中のスレッドの説明・GC 時間率とプールの概況の文・要旨への引用・小さい表のログ・CP932 に無い文字が無いこと・PATH に tar が 2 つ以上あるときの検索) を追加し、3.13.1 では 17 件とも不合格になることを確かめた。`perf_unit_test.sh` に 3 件 (jstat だけを止めたときの停止) を追加。文言と対応の規則の変更に合わせて `test_report_overview.py`・`test_report_fixes_3129.py`・`test_report_fixes_3130.py` の期待値を直した。Windows PowerShell 5.1 と PowerShell 7.7 の両方で全試験 (5.1 は `-Excel` 付き)、WSL の PowerShell 7.6 で GitHub Actions の Ubuntu と同じ試験も実行。Ubuntu の本物の `top` で収集したデータでは、3.13.1 が作らなかった「1 位スレッド」「上位合計」の列とグラフができ、9 回の取得のすべてに値が入ることを確認。収集器は WildFly 35・Red Hat OpenJDK 21 の結合試験 (`run_rootfs_it.sh`) でも動かし、そのデータからレポートを作成できることを確認。配布パッチを当てたコンテナ専用リンク方式では、起動時の組み込み (起動ログ・JVM の引数・`perf/` の作成) を確かめた。**未確認**: Fargate で取得した出力 | `Test-PerfMetricsReport.ps1` **PASS 192 / FAIL 0** (5.1、`-Excel` 付き。2 つに分けて実行した合計)・**PASS 150 / FAIL 0** (7.7)、`test_report_overview.py` **74 OK**、`test_report_fixes_3132.py` **17 OK**、`Test-PerfInteractive.ps1` **PASS 157**、`Test-PerfSummaryRebuild.ps1` **PASS 27**、`Test-PerfTimestamp.ps1` **PASS 412**、ほかの Python の試験もすべて OK (5.1・7.7。Linux だけで動く 2 件はスキップし、WSL で確認)。収集器 (WSL): `perf_unit_test.sh` **PASS 136** (gawk・mawk・busybox awk のそれぞれ)、`perf_hook_test.sh` **PASS 186**、`container_link_smoke_test.sh` **PASS 36**、結合試験 **60 項目 OK** |
+| `test/report/check_report_script.py` | レポートの起動部が ASCII・ブロックコメントの終わり記号なし・PerfJfrCsv.java のハッシュが一致・スレッドの用途の定義 (C# の ThreadGroup) が perf-metrics.sh の tgroup と同じ (3.9.2)・CP932 に無い文字が無い (3.13.2) | OK |
 
 レポートの処理時間 (Windows PowerShell 5.1): 2.5 分の試験結果で約 5 秒、約 12 万行 (1 時間の試験の 24 倍相当のデータ) で約 55 秒 (以前の版での計測)。
 3.12.13 の処理時間は、2-5 の「レポート 3.12.13 の修正」の表にあります (4 時間分のデータで 21.8 → 14.3 秒)。
@@ -854,6 +876,7 @@ python .\test\report\test_report_calculation_regressions.py
 python .\test\report\test_report_fixes_31211.py
 python .\test\report\test_report_fixes_31214.py
 python .\test\report\test_report_fixes_3130.py
+python .\test\report\test_report_fixes_3132.py
 ```
 
 ## 8. 未検証・制約
@@ -862,7 +885,7 @@ python .\test\report\test_report_fixes_3130.py
   WildFly 35.0.1 で行い、ECS タスクメタデータは偽のサーバーで代用しました。Fargate の cgroup・PSI・steal の値の出方は実環境で確認してください。
 - 軽量版の perf-metrics.sh (3.1.0-lite) への対応は、同じ WSL の環境で軽量版を動かした出力 (修正前 `test/fixtures/perf_lite`・2026-12-28 の修正後 `test/fixtures/perf_lite_fixed`) で確かめました。Fargate で取得した出力では確かめていません。
 - 本物の UBI イメージへの procps-ng の導入 (`PERF_PROCPS=auto`) と top / ps の経路は、出力の解析だけを Ubuntu の procps-ng 3.3.17 の出力で試験しました
-  (結合試験は top / ps の無い rootfs で /proc の代替経路を使用)。
+  (結合試験は top / ps の無い rootfs で /proc の代替経路を使用)。top の収集プロセスだけは、Ubuntu の本物の `top`・`top -H` を動かして、CSV の記録と SIGTERM での停止も確かめました (2027-01-02。対象は JBoss ではなく、CPU を使う別のプログラム)。
 - Docker の `--read-only` でのコンテナとしての起動試験 (Docker Desktop) は行っていません。
 - レポートの自動回帰テストは Windows PowerShell 5.1 / PowerShell 7 で実施しています。timestamp 対応時の試験には Excel アプリでの表示確認は含みません。
 - Undertow の処理時間は `record-request-start-time=true` のリスナーだけ記録されます (既定は false。応答時間は JMeter の結果で確認)。

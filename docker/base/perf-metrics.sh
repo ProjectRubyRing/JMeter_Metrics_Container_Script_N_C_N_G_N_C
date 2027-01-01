@@ -103,7 +103,7 @@
 #   PERF_JFR_SETTINGS        default          default | profile | .jfc のパス
 #   PERF_JFR_MAXAGE / PERF_JFR_MAXSIZE  24h / 1g   JFR を残す最大の時間 / 大きさ
 #   PERF_NMT                 off              summary にすると -XX:NativeMemoryTracking=summary を
-#                                             足し、jcmd VM.native_memory を記録する (JVM が数 % 重くなる)
+#                                             足し、jcmd VM.native_memory を記録する (JVM が 5〜10% 重くなる)
 #   PERF_THREADDUMP          summary          off | summary (状態を集計) | full (集計 + 全文を保存)
 #   PERF_TOP_THREADS         10               JBoss のスレッド別 CPU を上位何件記録するか (0 = 取らない)
 #   PERF_TOP_RAW             true             top の出力そのものを os_top.log に残すか
@@ -145,7 +145,8 @@
 #        cpu_env の VM.flags 抽出を 1 回の awk に集約し、proctop の重複マスクを削減。status でヘッダのみの CSV を "-" 表示にする
 # 3.3.8: 起動ログの「mid/current/perf から辿れます」を、出力先がタスク専用ディレクトリ (mid/<LOG_ID>/perf) のときだけ出す。
 #        status の JFR の件数に、記録中の JVM の 0 バイトの終了時の書き出し先を含めず別に示す
-PERF_METRICS_VERSION="3.3.8"
+# 3.3.9: 収集プロセス (top・jstat) だけに SIGTERM を送ったときも、常駐の top・top -H・jstat を残さずにすぐ終わる
+PERF_METRICS_VERSION="3.3.9"
 
 # --- 既定値 (エントリポイントから読み込まれても安全な代入だけ) ------------------
 : "${PERF_METRICS_ENABLED:=false}"
@@ -1716,7 +1717,8 @@ pm_hsperf_shared_check() {
 
 pm_run_jstat() {
     PM_NAME=jstat
-    trap 'exit 0' TERM INT
+    _pm_js_pipe=""
+    trap '[ -n "${_pm_js_pipe:-}" ] && pm_kill_tree "${_pm_js_pipe}"; exit 0' TERM INT
     pm_wait_jboss || exit 0
     if ! pm_resolve_tool jstat; then
         pm_log WARN "② jstat を起動できません (jstat が無く、java に jdk.jcmd モジュールもありません)"
@@ -1745,7 +1747,11 @@ pm_run_jstat() {
             pm_meta jvm jstat_option "-${_pm_opt}"
         fi
         pm_log INFO "② jstat -${_pm_opt} を開始します (pid=${PM_JPID}, ${PERF_JSTAT_INTERVAL} 秒間隔, $(pm_tool_desc))"
-        pm_tool_exec "-${_pm_opt}" -t "${PM_JPID}" "${PERF_JSTAT_INTERVAL}s" 2>> "${PM_W}/jstat.err" | pm_jstat_csv "${PM_OUT}/jvm_jstat_gc.csv"
+        # 常駐の jstat はバックグラウンドで動かして wait で待つ (フォアグラウンドのままだと、SIGTERM を受けても jstat が終わるまで trap が動かない)
+        ( pm_tool_exec "-${_pm_opt}" -t "${PM_JPID}" "${PERF_JSTAT_INTERVAL}s" 2>> "${PM_W}/jstat.err" | pm_jstat_csv "${PM_OUT}/jvm_jstat_gc.csv" ) &
+        _pm_js_pipe=$!
+        wait "${_pm_js_pipe}"
+        _pm_js_pipe=""
         pm_log INFO "② jstat -${_pm_opt} が終了しました。5 秒後に再開します (JVM の再起動・停止の可能性)"
         sleep 5
     done
@@ -3925,7 +3931,8 @@ pm_pack() {
     _pm_dump_glob='*.[hH][pP][rR][oO][fF]'
     set -- "$@" '--exclude=.heap-capture-*' '--exclude=.jfr-csv-*' '--exclude=.jfr-backup-*'
     for _pm_suffix in tmp partial part inprogress; do
-        set -- "$@" "--exclude=${_pm_dump_glob}.${_pm_suffix}" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}"             "--exclude=${_pm_dump_glob}.${_pm_suffix}.*" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}.*"
+        set -- "$@" "--exclude=${_pm_dump_glob}.${_pm_suffix}" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}" \
+            "--exclude=${_pm_dump_glob}.${_pm_suffix}.*" "--exclude=${_pm_dump_glob}.*.${_pm_suffix}.*"
     done
     if [ "${PERF_PACK_HPROF:-false}" != true ]; then
         set -- "$@" "--exclude=${_pm_dump_glob}" "--exclude=${_pm_dump_glob}.*"

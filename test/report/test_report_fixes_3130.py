@@ -380,7 +380,7 @@ class LiteCollector(unittest.TestCase):
             sheets = report.read_sheets(path)
             self.assertNotIn('最大プール（合計）', sheets['①DB接続プール'].values())
             self.assertIn(note, sheets['①DB接続プール']['A2'])
-        self.assertIn('タスクの memory (コンテナの memory が未指定のため、ほかのコンテナと共有)', text_of(sheets['サマリー']))
+        self.assertIn('タスクの memory。コンテナの memory が未指定のため、ほかのコンテナと共有', text_of(sheets['サマリー']))
 
     def test_one_sub_pool_may_be_near_its_limit(self):
         # 4 of 10 connections in all, but 4 of 5 when all of them belong to one of the two sub pools
